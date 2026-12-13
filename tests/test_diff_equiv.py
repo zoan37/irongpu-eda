@@ -838,8 +838,140 @@ def main():
               rc_ws_ok == 0 and rc_ws_v5 == 2 and rc_ws_nr == 2,
               f"(ok={rc_ws_ok}, via5={rc_ws_v5}, noring={rc_ws_nr})")
 
-        # ---- [23-35] Density v2, Foundry-Agnostic DRC Engine, & 3D Antenna (HIP/CUDA) ----
-        if backend != "metal":
+        # WS-2: FuseWindow_D (96/1) forbidden, 45-deg chamfered CoB pad mismatch (standalone --cob-mask!),
+        #       and hierarchical child-cell via trench inside parent GUARD_RING_MK!
+        ws_fw1 = os.path.join(tmp, "ws_fw1.gds")
+        open(ws_fw1, "wb").write(make_gds([
+            (167, 5, [(0, 0), (3932000, 0), (3932000, 2531000), (0, 2531000), (0, 0)]),
+            (96, 1, [(10000, 10000), (15000, 10000), (15000, 15000), (10000, 15000), (10000, 10000)]),
+        ]))
+        rc_fw1 = run_ws_gds(ws_fw1)
+        cob_mask = os.path.join(tmp, "cob_mask.gds")
+        open(cob_mask, "wb").write(make_gds([
+            (37, 0, [(10000, 10000), (20000, 10000), (20000, 20000), (10000, 20000), (10000, 10000)]),
+        ]))
+        cob_chamf = os.path.join(tmp, "cob_chamf.gds")
+        # 45-deg chamfered corner missing triangle (10000,10000)-(12000,10000)-(10000,12000) -> MUST FAIL!
+        open(cob_chamf, "wb").write(make_gds([
+            (37, 0, [(12000, 10000), (20000, 10000), (20000, 20000), (10000, 20000), (10000, 12000), (12000, 10000)]),
+        ]))
+        cmd_cob = ([os.path.join(args.build_dir, "irongpu_metal"), "gds", cob_chamf, "--cob-mask", cob_mask]
+                   if backend == "metal"
+                   else [os.path.join(args.build_dir, "irongpu_gds_audit"), cob_chamf, str(args.gpu), "--cob-mask", cob_mask])
+        rc_cob = subprocess.run(cmd_cob, capture_output=True, text=True, timeout=60).returncode
+        # Hierarchical GUARD_RING_MK child-cell via trench (subcell has 500x5000 Via1, instanced inside parent GUARD_RING_MK!)
+        g_hgr = os.path.join(tmp, "gds_hier_gr.gds")
+        hb = bytearray()
+        hb += gds_rec(0x00, 0x02, struct.pack(">H", 600)) + gds_rec(0x01, 0x02, b"\x00" * 24)
+        hb += gds_rec(0x02, 0x06, b"TESTLIB") + gds_rec(0x03, 0x05, gds_real8(1e-3) + gds_real8(1e-9))
+        hb += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"gr_trench")
+        hb += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 35)) + gds_rec(0x0E, 0x02, struct.pack(">h", 0))
+        hb += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(0,0),(500,0),(500,5000),(0,5000),(0,0)]))
+        hb += gds_rec(0x11, 0x00) + gds_rec(0x07, 0x00)
+        hb += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"chip_top")
+        hb += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 167)) + gds_rec(0x0E, 0x02, struct.pack(">h", 5))
+        hb += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(0,0),(10000,0),(10000,10000),(0,10000),(0,0)]))
+        hb += gds_rec(0x11, 0x00)
+        hb += gds_rec(0x0A, 0x00) + gds_rec(0x12, 0x06, b"gr_trench") + gds_rec(0x10, 0x03, struct.pack(">ii", 2000, 2000)) + gds_rec(0x11, 0x00)
+        hb += gds_rec(0x07, 0x00) + gds_rec(0x04, 0x00)
+        open(g_hgr, "wb").write(bytes(hb))
+        rc_hgr, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_hgr])
+        check("WS-2: FuseWin96/1, ChamfCoB, HierGR",
+              rc_fw1 == 2 and rc_cob == 2 and rc_hgr == 0,
+              f"(fw1={rc_fw1}, cob={rc_cob}, hierGR={rc_hgr})")
+
+        # WS-3: Round-2 GDS Audit & CoB Mask regressions (ALL 3 VENDORS!):
+        #   (a) 20nm diagonal CoB slit across 10x10um pad -> FAIL (2)!
+        #   (b) Hollow sealring edge-crossing CoB pad -> PASS (0)!
+        #   (c) 45-deg 1.0um Metal1 PATH -> OFFGRID FAIL (2)!
+        #   (d) Via1 PATH -> FAIL (2)!
+        #   (e) 2-col AREF of gr_trench escaping GUARD_RING_MK -> FAIL (2)!
+        #   (f) Fake POWER_RAIL_COR cell w/ dummy 34/4 off-grid -> FAIL (2)!
+        #   (g) PAD (37/0) drawn as PATH matching CoB mask -> PASS (0)!
+        cob_slit = os.path.join(tmp, "cob_diag_slit.gds")
+        open(cob_slit, "wb").write(make_gds([
+            (37, 0, [(10000, 10000), (19980, 10000), (10000, 19980), (10000, 10000)]),
+            (37, 0, [(20000, 10020), (20000, 20000), (10020, 20000), (20000, 10020)]),
+        ]))
+        cmd_slit = ([os.path.join(args.build_dir, "irongpu_metal"), "gds", cob_slit, "--cob-mask", cob_mask]
+                    if backend == "metal"
+                    else [os.path.join(args.build_dir, "irongpu_gds_audit"), cob_slit, str(args.gpu), "--cob-mask", cob_mask])
+        rc_slit = subprocess.run(cmd_slit, capture_output=True, text=True, timeout=60).returncode
+
+        cob_ring_m = os.path.join(tmp, "cob_ring_m.gds")
+        open(cob_ring_m, "wb").write(make_gds([(37, 0, [(0, 20000), (2000, 20000), (2000, 30000), (0, 30000), (0, 20000)])]))
+        cob_ring_c = os.path.join(tmp, "cob_ring_c.gds")
+        open(cob_ring_c, "wb").write(make_gds([(37, 0, [(0, 0), (50000, 0), (50000, 50000), (0, 50000), (0, 2000),
+                                                        (2000, 2000), (2000, 48000), (48000, 48000), (48000, 2000), (0, 2000), (0, 0)])]))
+        cmd_ring = ([os.path.join(args.build_dir, "irongpu_metal"), "gds", cob_ring_c, "--cob-mask", cob_ring_m]
+                    if backend == "metal"
+                    else [os.path.join(args.build_dir, "irongpu_gds_audit"), cob_ring_c, str(args.gpu), "--cob-mask", cob_ring_m])
+        rc_ring = subprocess.run(cmd_ring, capture_output=True, text=True, timeout=60).returncode
+
+        def make_path_gds(layer, dtype, width, pts, cell="chip_top"):
+            b = bytearray()
+            b += gds_rec(0x00, 0x02, struct.pack(">H", 600)) + gds_rec(0x01, 0x02, b"\x00" * 24)
+            b += gds_rec(0x02, 0x06, b"TESTLIB") + gds_rec(0x03, 0x05, gds_real8(1e-3) + gds_real8(1e-9))
+            b += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, cell.encode())
+            b += gds_rec(0x09, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", layer)) + gds_rec(0x0E, 0x02, struct.pack(">h", dtype))
+            b += gds_rec(0x0F, 0x03, struct.pack(">i", width))
+            b += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in pts)) + gds_rec(0x11, 0x00)
+            b += gds_rec(0x07, 0x00) + gds_rec(0x04, 0x00)
+            return bytes(b)
+
+        g_p45 = os.path.join(tmp, "gds_r2_p45.gds")
+        open(g_p45, "wb").write(make_path_gds(34, 0, 1000, [(0, 0), (10000, 10000)]))
+        rc_p45, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_p45])
+
+        g_vp = os.path.join(tmp, "gds_r2_viapath.gds")
+        open(g_vp, "wb").write(make_path_gds(35, 0, 260, [(0, 0), (260, 0)]))
+        rc_vp, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_vp])
+
+        # 2-col AREF of gr_trench where 2nd instance escapes GUARD_RING_MK -> MUST FAIL (2)!
+        g_aref = os.path.join(tmp, "gds_r2_aref.gds")
+        ab = bytearray()
+        ab += gds_rec(0x00, 0x02, struct.pack(">H", 600)) + gds_rec(0x01, 0x02, b"\x00" * 24)
+        ab += gds_rec(0x02, 0x06, b"TESTLIB") + gds_rec(0x03, 0x05, gds_real8(1e-3) + gds_real8(1e-9))
+        ab += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"gr_trench")
+        ab += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 35)) + gds_rec(0x0E, 0x02, struct.pack(">h", 0))
+        ab += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(0,0),(500,0),(500,5000),(0,5000),(0,0)]))
+        ab += gds_rec(0x11, 0x00) + gds_rec(0x07, 0x00)
+        ab += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"chip_top")
+        ab += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 167)) + gds_rec(0x0E, 0x02, struct.pack(">h", 5))
+        ab += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(0,0),(10000,0),(10000,10000),(0,10000),(0,0)]))
+        ab += gds_rec(0x11, 0x00)
+        ab += gds_rec(0x0B, 0x00) + gds_rec(0x12, 0x06, b"gr_trench") + gds_rec(0x13, 0x02, struct.pack(">hh", 2, 1))
+        ab += gds_rec(0x10, 0x03, struct.pack(">iiiiii", 2000, 2000, 42000, 2000, 2000, 2000)) + gds_rec(0x11, 0x00)
+        ab += gds_rec(0x07, 0x00) + gds_rec(0x04, 0x00)
+        open(g_aref, "wb").write(bytes(ab))
+        rc_aref, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_aref])
+
+        # Fake POWER_RAIL_COR cell w/ dummy 34/4 off-grid (NOT referenced by gf180mcu_fd_io__cor) -> FAIL (2)!
+        g_cor = os.path.join(tmp, "gds_r2_fakecor.gds")
+        fc = bytearray()
+        fc += gds_rec(0x00, 0x02, struct.pack(">H", 600)) + gds_rec(0x01, 0x02, b"\x00" * 24)
+        fc += gds_rec(0x02, 0x06, b"TESTLIB") + gds_rec(0x03, 0x05, gds_real8(1e-3) + gds_real8(1e-9))
+        fc += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"POWER_RAIL_COR")
+        fc += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 34)) + gds_rec(0x0E, 0x02, struct.pack(">h", 4))
+        fc += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(1,0),(1001,0),(1001,1000),(1,1000),(1,0)]))
+        fc += gds_rec(0x11, 0x00) + gds_rec(0x07, 0x00) + gds_rec(0x04, 0x00)
+        open(g_cor, "wb").write(bytes(fc))
+        rc_fcor, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_cor])
+
+        # PAD (37/0) drawn as PATH matching 10x10um CoB mask -> PASS (0)!
+        cob_path = os.path.join(tmp, "cob_pad_path.gds")
+        open(cob_path, "wb").write(make_path_gds(37, 0, 10000, [(10000, 15000), (20000, 15000)]))
+        cmd_cp = ([os.path.join(args.build_dir, "irongpu_metal"), "gds", cob_path, "--cob-mask", cob_mask]
+                  if backend == "metal"
+                  else [os.path.join(args.build_dir, "irongpu_gds_audit"), cob_path, str(args.gpu), "--cob-mask", cob_mask])
+        rc_cp = subprocess.run(cmd_cp, capture_output=True, text=True, timeout=60).returncode
+
+        check("WS-3: R2 DiagSlit/RingCoB/45Path/AREF/Cor",
+              rc_slit == 2 and rc_ring == 0 and rc_p45 == 2 and rc_vp == 2 and rc_aref == 2 and rc_fcor == 2 and rc_cp == 0,
+              f"(slit={rc_slit},ring={rc_ring},p45={rc_p45},vp={rc_vp},aref={rc_aref},fcor={rc_fcor},padP={rc_cp})")
+
+        # ---- [23-42] Density v2, Foundry-Agnostic DRC Engine (24 Primitives), & 3D Antenna (ALL 3 VENDORS!) ----
+        if True:
             dens_diag = os.path.join(tmp, "dens_diag")
             os.makedirs(dens_diag)
             # 400x400 um die with diamond (200,0)->(400,200)->(200,400)->(0,200) = EXACTLY 50% area!
@@ -850,7 +982,7 @@ def main():
                 (0, 200000, 200000, 0, 0, 4, 0),
             ]
             write_edges_bin(os.path.join(dens_diag, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
-            rc, out = run_tool(backend, args.build_dir, args.gpu, "density", [dens_diag])
+            rc, out = run_tool(backend, args.build_dir, args.gpu, "density", [dens_diag, "--allow-missing-layers"])
             check("DENS-1: 45-deg diamond 50% global+win", rc == 0 and "50.00%" in out, f"(rc={rc})")
 
             dens_half = os.path.join(tmp, "dens_half")
@@ -858,20 +990,81 @@ def main():
             # 800x400 um die with right half 100% filled, left half 0% filled -> 50% global, 0%..100% windows -> MUST FAIL!
             write_edges_bin(os.path.join(dens_half, "Metal1_edges.bin"),
                             rect_ccw_edges(400000, 0, 800000, 400000, 0), 1, 0, 0, 800000, 400000)
-            rc, out = run_tool(backend, args.build_dir, args.gpu, "density", [dens_half])
+            rc, out = run_tool(backend, args.build_dir, args.gpu, "density", [dens_half, "--allow-missing-layers"])
             check("DENS-2: 0%..100% window violation", rc == 1, f"(rc={rc})")
 
             rc, _ = run_tool(backend, args.build_dir, args.gpu, "density", [empty_dir])
             check("DENS-3: Empty dir fails closed", rc == 1, f"(rc={rc})")
 
-            # ---- [26-34] Foundry-Agnostic irongpu_drc_engine (REQUIRED — fail closed if missing!) ----
-            eng_bin = os.path.join(args.build_dir, "irongpu_drc_engine")
+            # DENS-4: Strict fail-closed on missing density layers, corrupt DCF1a file, & 20.1um DCF.1a tail!
+            rc_miss, _ = run_tool(backend, args.build_dir, args.gpu, "density", [dens_diag])
+            dens_dcf = os.path.join(tmp, "dens_dcf_tail"); os.makedirs(dens_dcf)
+            write_edges_bin(os.path.join(dens_dcf, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            write_edges_bin(os.path.join(dens_dcf, "DCF1a_unfilled_edges.bin"),
+                            rect_ccw_edges(0, 0, 20100, 20100, 0), 1, 0, 0, 400000, 400000)
+            rc_dcf, _ = run_tool(backend, args.build_dir, args.gpu, "density", [dens_dcf, "--allow-missing-layers"])
+            dens_cor = os.path.join(tmp, "dens_dcf_corrupt"); os.makedirs(dens_cor)
+            write_edges_bin(os.path.join(dens_cor, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            open(os.path.join(dens_cor, "DCF1a_unfilled_edges.bin"), "wb").write(b"BADMAGIC1234")
+            rc_cor, _ = run_tool(backend, args.build_dir, args.gpu, "density", [dens_cor, "--allow-missing-layers"])
+            check("DENS-4: Strict missing/DCF1a/20.1um",
+                  rc_miss == 1 and rc_dcf == 1 and rc_cor == 1,
+                  f"(miss={rc_miss}, dcf20.1={rc_dcf}, corrupt={rc_cor})")
+
+            # DENS-5: Round-2 Density regressions (ALL 3 VENDORS!):
+            #   (a) Codex pin(20010) 4-slot pinwheel DCF.1a -> FAIL (1)!
+            #   (b) Exact 20.000um DCF.1a square at (1250,1250) -> PASS (0)!
+            #   (c) Corrupt DCF1a (ne=4, np=0) -> fail closed (1)!
+            #   (d) Exact 30.0000% global M1 density (3932000x2531000, x=55..1179655) -> PASS (0)!
+            #   (e) Mixed density dir (COMP_density_edges + Metal1_edges) -> fail closed (1)!
+            d5_pin = os.path.join(tmp, "dens_r2_pin"); os.makedirs(d5_pin)
+            write_edges_bin(os.path.join(d5_pin, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            pin20 = (rect_ccw_edges(0, 0, 40020, 40020, 0) +
+                     rect_cw_hole_edges(9005, 14000, 10005, 32000, 0, flags=1) +
+                     rect_cw_hole_edges(8000, 9005, 26000, 10005, 0, flags=1) +
+                     rect_cw_hole_edges(30015, 8000, 31015, 26000, 0, flags=1) +
+                     rect_cw_hole_edges(14000, 30015, 32000, 31015, 0, flags=1))
+            write_edges_bin(os.path.join(d5_pin, "DCF1a_unfilled_edges.bin"), pin20, 1, 0, 0, 400000, 400000)
+            rc_dpin, _ = run_tool(backend, args.build_dir, args.gpu, "density", [d5_pin, "--allow-missing-layers", "--wafer-space"])
+
+            d5_eq = os.path.join(tmp, "dens_r2_eq20"); os.makedirs(d5_eq)
+            write_edges_bin(os.path.join(d5_eq, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            write_edges_bin(os.path.join(d5_eq, "DCF1a_unfilled_edges.bin"),
+                            rect_ccw_edges(1250, 1250, 21250, 21250, 0), 1, 0, 0, 400000, 400000)
+            rc_deq, _ = run_tool(backend, args.build_dir, args.gpu, "density", [d5_eq, "--allow-missing-layers", "--wafer-space"])
+
+            d5_np0 = os.path.join(tmp, "dens_r2_np0"); os.makedirs(d5_np0)
+            write_edges_bin(os.path.join(d5_np0, "Metal1_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            write_edges_bin(os.path.join(d5_np0, "DCF1a_unfilled_edges.bin"),
+                            rect_ccw_edges(0, 0, 5000, 5000, 0), 0, 0, 0, 400000, 400000)
+            rc_dnp0, _ = run_tool(backend, args.build_dir, args.gpu, "density", [d5_np0, "--allow-missing-layers", "--wafer-space"])
+
+            d5_30 = os.path.join(tmp, "dens_r2_exact30"); os.makedirs(d5_30)
+            # 1179600 / 3932000 = EXACTLY 30.0000000% (tests __int128 exact threshold vs binary64 rounding!)
+            write_edges_bin(os.path.join(d5_30, "Metal1_edges.bin"),
+                            rect_ccw_edges(55, 0, 1179655, 2531000, 0), 1, 0, 0, 3932000, 2531000)
+            rc_d30, _ = run_tool(backend, args.build_dir, args.gpu, "density", [d5_30, "--allow-missing-layers", "--wafer-space"])
+
+            d5_mix = os.path.join(tmp, "dens_r2_mix"); os.makedirs(d5_mix)
+            write_edges_bin(os.path.join(d5_mix, "COMP_density_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            for lyr in ("Poly2", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"):
+                write_edges_bin(os.path.join(d5_mix, f"{lyr}_edges.bin"), diamond, 1, 0, 0, 400000, 400000)
+            rc_dmix, _ = run_tool(backend, args.build_dir, args.gpu, "density", [d5_mix, "--wafer-space"])
+
+            check("DENS-5: R2 Pin20/Eq20/NP0/Exact30%/NoMix",
+                  rc_dpin == 1 and rc_deq == 0 and rc_dnp0 == 1 and rc_d30 == 0 and rc_dmix == 1,
+                  f"(pin={rc_dpin},eq20={rc_deq},np0={rc_dnp0},ex30={rc_d30},mix={rc_dmix})")
+
+            # ---- [26-39] Foundry-Agnostic irongpu_drc_engine (ALL 3 VENDORS — fail closed if missing!) ----
+            eng_bin = os.path.join(args.build_dir, "irongpu_metal" if backend == "metal" else "irongpu_drc_engine")
             assert os.path.isfile(eng_bin), f"Missing required binary: {eng_bin}"
             if True:
                 def run_eng(deck_lines, ldir):
                     dp = os.path.join(ldir, "t.deck")
                     open(dp, "w").write("\n".join(deck_lines) + "\n")
-                    p = subprocess.run([eng_bin, dp, ldir, str(args.gpu)], capture_output=True, text=True, timeout=60)
+                    cmd = ([eng_bin, "drc_engine", dp, ldir] if backend == "metal"
+                           else [eng_bin, dp, ldir, str(args.gpu)])
+                    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                     return p.returncode, p.stdout + p.stderr
 
                 # ENG-1: Wide Metal M1.2b (>10um wide, 250nm gap < 300nm MUST FAIL; narrow 500nm @ 250nm MUST PASS!)
@@ -1120,10 +1313,346 @@ def main():
                       rc_16s == 2 and rc_t409 == 2 and rc_t400 == 0,
                       f"(slot16={rc_16s},tap409={rc_t409},tap400={rc_t400})")
 
-            # ---- [35-36] Antenna3D (REQUIRED — fail closed if missing!) ----
-            a3_bin = os.path.join(args.build_dir, "irongpu_antenna_3d")
+                # ENG-13: New 100%-parity primitives (MAX_AREA w/ DE.3 strip fix, EXACT_DIM, OVERLAP_MIN, ENCLOSING_EDGE,
+                #         PROJECTION_SEP, MAX_EDGE_LEN, SAME_NET_SPACE, SAME_NET_SEP/DIFF_NET_SEP, 32-bit IGNT0001 sidecar!)
+                p24 = os.path.join(tmp, "eng_p24"); os.makedirs(p24)
+                # DE.3: 50x400um strip (20000um^2, min_side=50um<=80um -> PASS) vs 150x150um square (22500um^2 -> FAIL!)
+                write_edges_bin(os.path.join(p24, "NDMY_ok_edges.bin"), rect_ccw_edges(0, 0, 50000, 400000, 0), 1, 0, 0, 500000, 500000)
+                write_edges_bin(os.path.join(p24, "NDMY_bad_edges.bin"), rect_ccw_edges(0, 0, 150000, 150000, 0), 1, 0, 0, 200000, 200000)
+                # EXACT_DIM: 180x1260 eFuse pass vs 200x1260 fail
+                write_edges_bin(os.path.join(p24, "EF_ok_edges.bin"), rect_ccw_edges(0, 0, 180, 1260, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(p24, "EF_bad_edges.bin"), rect_ccw_edges(0, 0, 200, 1260, 0), 1, 0, 0, 4000, 4000)
+                # OVERLAP_MIN: SAB overlaps COMP by 100nm (<220nm -> FAIL) vs 300nm (PASS)
+                write_edges_bin(os.path.join(p24, "OV_A_edges.bin"), rect_ccw_edges(0, 0, 1000, 1000, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(p24, "OV_B_bad_edges.bin"), rect_ccw_edges(900, 0, 2000, 1000, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(p24, "OV_B_ok_edges.bin"), rect_ccw_edges(700, 0, 2000, 1000, 0), 1, 0, 0, 4000, 4000)
+                # ENCLOSING_EDGE: Gate crossing COMP (Poly [300,580] protrudes Y; COMP [0,780] has 200nm right < 240 -> FAIL; [0,880] has 300nm both sides -> PASS!)
+                write_edges_bin(os.path.join(p24, "EE_comp_bad_edges.bin"), rect_ccw_edges(0, 0, 780, 1000, 0), 1, -1000, -1000, 4000, 4000)
+                write_edges_bin(os.path.join(p24, "EE_comp_ok_edges.bin"), rect_ccw_edges(0, 0, 880, 1000, 0), 1, -1000, -1000, 4000, 4000)
+                write_edges_bin(os.path.join(p24, "EE_poly_edges.bin"), rect_ccw_edges(300, -250, 580, 1250, 0), 1, -1000, -1000, 4000, 4000)
+                # 32-bit IGNT0001 net sidecar (>65535 net IDs!) for SAME_NET_SPACE vs DIFF_NET_SPACE
+                write_edges_bin(os.path.join(p24, "NW32_edges.bin"),
+                                rect_ccw_edges(0, 0, 1000, 1000, 0) + rect_ccw_edges(2000, 0, 3000, 1000, 1),
+                                2, 0, 0, 6000, 4000)
+                with open(os.path.join(p24, "NW32_nets.bin"), "wb") as nf:
+                    nf.write(struct.pack("<8sIII", b"IGNT0001", 2, 100001, 100001))  # same 32-bit net!
+                rc_de3_ok, _  = run_eng(["DE.3 MAX_AREA NDMY_ok - 15000000000 80000"], p24)
+                rc_de3_bad, _ = run_eng(["DE.3 MAX_AREA NDMY_bad - 15000000000 80000"], p24)
+                rc_ef_ok, _   = run_eng(["EF.02 EXACT_DIM EF_ok - 180 1260:1260"], p24)
+                rc_ef_bad, _  = run_eng(["EF.02 EXACT_DIM EF_bad - 180 1260:1260"], p24)
+                rc_ov_ok, _   = run_eng(["SB.11 OVERLAP_MIN OV_A OV_B_ok 220 0"], p24)
+                rc_ov_bad, _  = run_eng(["SB.11 OVERLAP_MIN OV_A OV_B_bad 220 0"], p24)
+                rc_ee_ok, _   = run_eng(["DF.6 ENCLOSING_EDGE EE_comp_ok EE_poly 240 0"], p24)
+                rc_ee_bad, _  = run_eng(["DF.6 ENCLOSING_EDGE EE_comp_bad EE_poly 240 0"], p24)
+                rc_sn_ok, _   = run_eng(["NW.2a SAME_NET_SPACE NW32 - 600 0"], p24)
+                rc_dn_ok, _   = run_eng(["NW.2b DIFF_NET_SPACE NW32 - 1400 0"], p24)
+                rc_mel_bad, _ = run_eng(["MDN.13a MAX_EDGE_LEN NDMY_ok - 50000 0"], p24)
+                check("ENG-13: 24-primitive & 32-bit net suite",
+                      rc_de3_ok == 0 and rc_de3_bad == 2 and rc_ef_ok == 0 and rc_ef_bad == 2 and
+                      rc_ov_ok == 0 and rc_ov_bad == 2 and rc_ee_ok == 0 and rc_ee_bad == 2 and
+                      rc_sn_ok == 0 and rc_dn_ok == 0 and rc_mel_bad == 2,
+                      f"(de3={rc_de3_ok}/{rc_de3_bad},ef={rc_ef_ok}/{rc_ef_bad},ov={rc_ov_ok}/{rc_ov_bad},"
+                      f"ee={rc_ee_ok}/{rc_ee_bad},n32={rc_sn_ok}/{rc_dn_ok},mel={rc_mel_bad})")
+
+                # ENG-14: Round-1 full-parity adversarial kernel regressions (ALL 3 VENDORS!):
+                #   (a) 30.1um tail MAX_WIDTH (30000) -> FAIL (2)!
+                #   (b) Legal 45-deg outer chamfer & 45-deg inner miter -> WIDTH/SPACE/SAME_NET_SPACE PASS (0)!
+                #   (c) 1-wide & 2-wide L-shaped Via1 ring corners @ 300nm -> VIA_ARRAY PASS (0)!
+                #   (d) Same-poly wide exterior notch (250nm < 300nm) & tapped wide rail -> WIDE_SPACE FAIL (2)!
+                #   (e) Deep-interior SEPARATION (p2=0) overlap -> FAIL (2)!
+                r14 = os.path.join(tmp, "eng_r14"); os.makedirs(r14)
+                write_edges_bin(os.path.join(r14, "Tail301_edges.bin"), rect_ccw_edges(0, 0, 30100, 30100, 0), 1, 0, 0, 400000, 400000)
+                oct_pts = [(100, 0), (900, 0), (1000, 100), (1000, 900), (900, 1000), (100, 1000), (0, 900), (0, 100)]
+                write_edges_bin(os.path.join(r14, "Oct45_edges.bin"), poly_edges(oct_pts, 0), 1, 0, 0, 4000, 4000)
+                miter_pts = [(0, 0), (1000, 0), (1000, 500), (600, 500), (500, 600), (500, 1000), (0, 1000)]
+                write_edges_bin(os.path.join(r14, "Miter45_edges.bin"), poly_edges(miter_pts, 0), 1, 0, 0, 4000, 4000)
+                # 1-wide L-shape (7 vias) and 2-wide L-shape (16 vias) @ 300nm gap -> NOT a 4x4 array!
+                v_l1 = [(ix * 560, 0, ix * 560 + 260, 260) for ix in range(4)] + [(0, iy * 560, 260, iy * 560 + 260) for iy in range(1, 4)]
+                v_l2 = ([(ix * 560, iy * 560, ix * 560 + 260, iy * 560 + 260) for ix in range(5) for iy in range(2)] +
+                        [(ix * 560, iy * 560, ix * 560 + 260, iy * 560 + 260) for ix in range(2) for iy in range(2, 5)])
+                write_vias_bin(os.path.join(r14, "ViaL1_vias.bin"), v_l1, 0, 0, 5000, 5000)
+                write_vias_bin(os.path.join(r14, "ViaL2_vias.bin"), v_l2, 0, 0, 5000, 5000)
+                # U-shaped wide single polygon: two 12um prongs joined at bottom, separated by 250nm notch!
+                u_pts = [(0, 0), (24250, 0), (24250, 24000), (12250, 24000), (12250, 12000), (12000, 12000), (12000, 24000), (0, 24000)]
+                write_edges_bin(os.path.join(r14, "WideU_edges.bin"), poly_edges(u_pts, 0), 1, 0, 0, 30000, 30000)
+                # Tapped wide rail: 11x20um rail with 200nm tap splitting right edge + neighbor 250nm away!
+                tap_pts = [(0, 0), (11000, 0), (11000, 9900), (11100, 9900), (11100, 10100), (11000, 10100), (11000, 20000), (0, 20000)]
+                write_edges_bin(os.path.join(r14, "WideTap_edges.bin"),
+                                poly_edges(tap_pts, 0) + rect_ccw_edges(11250, 0, 12000, 20000, 1),
+                                2, 0, 0, 20000, 25000)
+                # Deep-interior SEPARATION p2=0 overlap!
+                write_edges_bin(os.path.join(r14, "BigA_edges.bin"), rect_ccw_edges(0, 0, 10000, 10000, 0), 1, 0, 0, 12000, 12000)
+                write_edges_bin(os.path.join(r14, "InB_edges.bin"), rect_ccw_edges(4000, 4000, 5000, 5000, 0), 1, 0, 0, 12000, 12000)
+
+                rc_t301, _ = run_eng(["MSLOT1.1 MAX_WIDTH Tail301 - 30000 1"], r14)
+                rc_oct, _  = run_eng(["M1.1 WIDTH Oct45 - 230 0", "M1.2a SPACE Oct45 - 230 0", "M1.S SAME_NET_SPACE Oct45 - 230 0"], r14)
+                rc_mit, _  = run_eng(["M1.1 WIDTH Miter45 - 230 0", "M1.2a SPACE Miter45 - 230 0"], r14)
+                rc_vl1, _  = run_eng(["V1.1_2 VIA_ARRAY ViaL1 - 260 260:360"], r14)
+                rc_vl2, _  = run_eng(["V1.1_2 VIA_ARRAY ViaL2 - 260 260:360"], r14)
+                rc_wu, _   = run_eng(["M1.2b WIDE_SPACE WideU - 10000 300"], r14)
+                rc_wtap, _ = run_eng(["M1.2b WIDE_SPACE WideTap - 10000 300"], r14)
+                rc_dsep, _ = run_eng(["DCF.4 SEPARATION BigA InB 500 0"], r14)
+                check("ENG-14: R1 Tail/45Chamf/ViaL/WideU/Sep",
+                      rc_t301 == 2 and rc_oct == 0 and rc_mit == 0 and rc_vl1 == 0 and rc_vl2 == 0 and
+                      rc_wu == 2 and rc_wtap == 2 and rc_dsep == 2,
+                      f"(t301={rc_t301},oct={rc_oct},mit={rc_mit},vL={rc_vl1}/{rc_vl2},wU={rc_wu},wTap={rc_wtap},sep0={rc_dsep})")
+
+                # ENG-15: Round-2 3-Engine Adversarial Kernel Regressions (ALL 3 VENDORS!):
+                #   (a) Codex pin(30010) 4-slot pinwheel MAX_WIDTH -> FAIL (2); exact 30.000um L-shape -> PASS (0)!
+                #   (b) Exact 10.000um rail WIDE_SPACE -> PASS (0); Claude stub-rail WIDE_SPACE -> FAIL (2)!
+                #   (c) 6x6 & 8x8 2-wide hollow via rings @ 300nm -> PASS (0); staggered 4x4 array -> FAIL (2)!
+                #   (d) 45-deg right triangle -> WIDTH FAIL (2)!
+                #   (e) 30x30um square + 5.5um tap ring -> MAX_TAP_DIST FAIL (2); 1.4mm 5nm gap -> FAIL (2); 2500-tap sweep -> PASS (0)!
+                #   (f) Net-aware DIFF_NET_SEP p2=0 same-net deep containment (PASS) vs diff-net (FAIL) & p2=1 crossing (PASS)!
+                #   (g) Malformed "260:bad" deck param -> rc=1; >32767 polys missing _nets.bin -> rc=1!
+                r15 = os.path.join(tmp, "eng_r15"); os.makedirs(r15)
+                pin30 = (rect_ccw_edges(0, 0, 60020, 60020, 0) +
+                         rect_cw_hole_edges(14005, 20000, 15005, 48000, 0, flags=1) +
+                         rect_cw_hole_edges(12000, 14005, 40000, 15005, 0, flags=1) +
+                         rect_cw_hole_edges(45015, 12000, 46015, 40000, 0, flags=1) +
+                         rect_cw_hole_edges(20000, 45015, 48000, 46015, 0, flags=1))
+                write_edges_bin(os.path.join(r15, "Pin30_edges.bin"), pin30, 1, 0, 0, 70000, 70000)
+                l30 = [(0, 0), (60000, 0), (60000, 30000), (30000, 30000), (30000, 60000), (0, 60000)]
+                write_edges_bin(os.path.join(r15, "Eq30L_edges.bin"), poly_edges(l30, 0), 1, 0, 0, 70000, 70000)
+                write_edges_bin(os.path.join(r15, "Eq10W_edges.bin"),
+                                rect_ccw_edges(0, 0, 10000, 20000, 0) + rect_ccw_edges(10250, 0, 11000, 20000, 1),
+                                2, 0, 0, 20000, 25000)
+                stub_pts = [(0, 0), (11000, 0), (11000, 5000), (11100, 5000), (11100, 5200), (11000, 5200), (11000, 11000), (0, 11000)]
+                write_edges_bin(os.path.join(r15, "StubW_edges.bin"),
+                                poly_edges(stub_pts, 0) + rect_ccw_edges(11250, 1000, 12000, 4000, 1),
+                                2, 0, 0, 15000, 15000)
+                def hollow_ring(n):
+                    return [(ix * 560, iy * 560, ix * 560 + 260, iy * 560 + 260)
+                            for ix in range(n) for iy in range(n)
+                            if ix < 2 or ix >= n - 2 or iy < 2 or iy >= n - 2]
+                write_vias_bin(os.path.join(r15, "Ring6_vias.bin"), hollow_ring(6), 0, 0, 10000, 10000)
+                write_vias_bin(os.path.join(r15, "Ring8_vias.bin"), hollow_ring(8), 0, 0, 10000, 10000)
+                stag4 = [(ix * 560 + iy * 150, iy * 560, ix * 560 + iy * 150 + 260, iy * 560 + 260)
+                         for ix in range(4) for iy in range(4)]
+                write_vias_bin(os.path.join(r15, "Stag4_vias.bin"), stag4, 0, 0, 10000, 10000)
+                write_edges_bin(os.path.join(r15, "Tri45_edges.bin"), poly_edges([(0, 0), (2000, 0), (0, 2000)], 0), 1, 0, 0, 4000, 4000)
+                # 30x30um square at [10000..40000]^2 + 4 external taps 5.5um outside (center at 20.5um > 20um -> FAIL!)
+                sq30 = [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(10000, 10000, 40000, 40000, 0)]
+                ring_taps = (
+                    [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(3500, 3500, 4500, 46500, 0)] +
+                    [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(45500, 3500, 46500, 46500, 1)] +
+                    [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(3500, 3500, 46500, 4500, 2)] +
+                    [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(3500, 45500, 46500, 46500, 3)]
+                )
+                write_edges_bin(os.path.join(r15, "TapSq30_edges.bin"), sq30, 1, 0, 0, 50000, 50000)
+                write_edges_bin(os.path.join(r15, "TapRing_edges.bin"), ring_taps, 4, 0, 0, 50000, 50000)
+                # 1.4mm active edge with 5nm tap gap at x=700000..700005 -> MUST FAIL on ALL 3 vendors (zero FP32 drift)!
+                bar14 = [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(0, 0, 1400000, 1000, 0)]
+                taps14 = ([(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(0, 0, 680000, 1000, 0)] +
+                          [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(720005, 0, 1400000, 1000, 1)])
+                write_edges_bin(os.path.join(r15, "Bar14_edges.bin"), bar14, 1, 0, 0, 1500000, 5000)
+                write_edges_bin(os.path.join(r15, "Taps14_edges.bin"), taps14, 2, 0, 0, 1500000, 5000)
+                # 2500-tap sweep (>1024 iterations!) -> MUST PASS (0)!
+                bar25 = [(x0, y0, x1, y1, pid, d, 2) for (x0, y0, x1, y1, pid, d, _) in rect_ccw_edges(0, 0, 499900, 100, 0)]
+                taps25 = []
+                for ti in range(2500):
+                    taps25 += [(x0, y0, x1, y1, ti, d, 2) for (x0, y0, x1, y1, _, d, _) in rect_ccw_edges(ti * 200, 0, ti * 200 + 100, 100, ti)]
+                write_edges_bin(os.path.join(r15, "Bar25_edges.bin"), bar25, 1, 0, 0, 510000, 2000)
+                write_edges_bin(os.path.join(r15, "Taps25_edges.bin"), taps25, 2500, 0, 0, 510000, 2000)
+                # Net-aware DIFF_NET_SEP: same-net deep containment (PASS) vs diff-net deep containment (FAIL) vs p2=1 crossing (PASS)
+                write_edges_bin(os.path.join(r15, "NS_A_edges.bin"), rect_ccw_edges(0, 0, 10000, 10000, 0), 1, 0, 0, 15000, 15000)
+                with open(os.path.join(r15, "NS_A_nets.bin"), "wb") as nf:
+                    nf.write(struct.pack("<8sII", b"IGNT0001", 1, 42))
+                write_edges_bin(os.path.join(r15, "NS_B_same_edges.bin"), rect_ccw_edges(4000, 4000, 5000, 5000, 0), 1, 0, 0, 15000, 15000)
+                with open(os.path.join(r15, "NS_B_same_nets.bin"), "wb") as nf:
+                    nf.write(struct.pack("<8sII", b"IGNT0001", 1, 42))
+                write_edges_bin(os.path.join(r15, "NS_B_diff_edges.bin"), rect_ccw_edges(4000, 4000, 5000, 5000, 0), 1, 0, 0, 15000, 15000)
+                with open(os.path.join(r15, "NS_B_diff_nets.bin"), "wb") as nf:
+                    nf.write(struct.pack("<8sII", b"IGNT0001", 1, 99))
+                write_edges_bin(os.path.join(r15, "NS_B_cross_edges.bin"), rect_ccw_edges(4000, -1000, 5000, 11000, 0), 1, 0, -2000, 15000, 15000)
+                with open(os.path.join(r15, "NS_B_cross_nets.bin"), "wb") as nf:
+                    nf.write(struct.pack("<8sII", b"IGNT0001", 1, 99))
+                # >32767 polys missing _nets.bin -> fail closed (rc=1)!
+                many_e = []
+                for pi in range(32770):
+                    x = (pi % 200) * 1000; y = (pi // 200) * 1000
+                    many_e += rect_ccw_edges(x, y, x + 200, y + 200, pi)
+                write_edges_bin(os.path.join(r15, "ManyNoNet_edges.bin"), many_e, 32770, 0, 0, 210000, 210000)
+
+                rc_p30, _   = run_eng(["MSLOT1.1 MAX_WIDTH Pin30 - 30000 1"], r15)
+                rc_e30, _   = run_eng(["MSLOT1.1 MAX_WIDTH Eq30L - 30000 1"], r15)
+                rc_e10, _   = run_eng(["M1.2b WIDE_SPACE Eq10W - 10000 300"], r15)
+                rc_stb, _   = run_eng(["M1.2b WIDE_SPACE StubW - 10000 300"], r15)
+                rc_rg6, _   = run_eng(["V1.1_2 VIA_ARRAY Ring6 - 260 260:360"], r15)
+                rc_rg8, _   = run_eng(["V1.1_2 VIA_ARRAY Ring8 - 260 260:360"], r15)
+                rc_st4, _   = run_eng(["V1.1_2 VIA_ARRAY Stag4 - 260 260:360"], r15)
+                rc_tri, _   = run_eng(["M1.1 WIDTH Tri45 - 230 0"], r15)
+                rc_tsq, _   = run_eng(["DF.13 MAX_TAP_DIST TapSq30 TapRing 20000 0"], r15)
+                rc_t14, _   = run_eng(["DF.13 MAX_TAP_DIST Bar14 Taps14 20000 0"], r15)
+                rc_t25, _   = run_eng(["DF.13 MAX_TAP_DIST Bar25 Taps25 100 0"], r15)
+                rc_nss, _   = run_eng(["NS.0 DIFF_NET_SEP NS_A NS_B_same 500 0"], r15)
+                rc_nsd, _   = run_eng(["NS.0 DIFF_NET_SEP NS_A NS_B_diff 500 0"], r15)
+                rc_nsc, _   = run_eng(["NS.1 DIFF_NET_SEP NS_A NS_B_cross 500 1"], r15)
+                rc_badp, _  = run_eng(["V1.BAD VIA_ARRAY Ring6 - 260 260:bad"], r15)
+                rc_mnet, _  = run_eng(["NW.2b DIFF_NET_SPACE ManyNoNet - 1400 0"], r15)
+                check("ENG-15: R2 Pin30/Stub/Ring8/Stag/Tri/Tap/Net",
+                      rc_p30 == 2 and rc_e30 == 0 and rc_e10 == 0 and rc_stb == 2 and
+                      rc_rg6 == 0 and rc_rg8 == 0 and rc_st4 == 2 and rc_tri == 2 and
+                      rc_tsq == 2 and rc_t14 == 2 and rc_t25 == 0 and
+                      rc_nss == 0 and rc_nsd == 2 and rc_nsc == 0 and rc_badp == 1 and rc_mnet == 1,
+                      f"(p30={rc_p30},e30={rc_e30},e10={rc_e10},stb={rc_stb},rg={rc_rg6}/{rc_rg8},st4={rc_st4},"
+                      f"tri={rc_tri},tap={rc_tsq}/{rc_t14}/{rc_t25},ns={rc_nss}/{rc_nsd}/{rc_nsc},bad={rc_badp}/{rc_mnet})")
+
+                # ENG-16: Live-silicon parity checks:
+                #  (a) MAX_TAP_DIST p2=1 (official polygon-level active.not_interacting(tap.sized(R)) + well-net isolation)
+                #  (b) VIA_ARRAY tight 2-via pair beside a legal 4x4 array MUST NOT false-fire!
+                r16 = os.path.join(tmp, "eng_r16")
+                os.makedirs(r16, exist_ok=True)
+                def _w16(name, edges, net_id):
+                    write_edges_bin(os.path.join(r16, f"{name}_edges.bin"), edges, 1, 0, 0, 80000, 80000)
+                    with open(os.path.join(r16, f"{name}_nets.bin"), "wb") as nf:
+                        nf.write(struct.pack("<8sII", b"IGNT0001", 1, net_id))
+                # 53.4 x 60.0 um IO output driver diffusion (well net 7)
+                _w16("IOAct", rect_ccw_edges(0, 0, 53400, 60000, 0), 7)
+                _w16("IOTapNearSame", rect_ccw_edges(54400, 0, 55400, 1000, 0), 7)
+                _w16("IOTapNearDiff", rect_ccw_edges(54400, 0, 55400, 1000, 0), 9)
+                _w16("IOTapFarSame",  rect_ccw_edges(74400, 0, 75400, 1000, 0), 7)
+                _w16("IOTapInside",   rect_ccw_edges(26000, 29000, 27000, 30000, 0), 7)
+                # Legal 4x4 array (220nm contacts, 280nm space = 500nm pitch) + separate 2-contact tight pair (380nm away, 250nm space)
+                adj_pair = [(c * 500, r * 500, c * 500 + 220, r * 500 + 220)
+                            for r in range(4) for c in range(4)]
+                adj_pair += [(2100, 0, 2320, 220), (2100, 470, 2320, 690)]
+                write_vias_bin(os.path.join(r16, "AdjPairArr_vias.bin"), adj_pair, 0, 0, 4000, 4000)
+                bad_arr = [(c * 470, r * 470, c * 470 + 220, r * 470 + 220)
+                           for r in range(4) for c in range(4)]
+                write_vias_bin(os.path.join(r16, "BadArr4x4_vias.bin"), bad_arr, 0, 0, 4000, 4000)
+                rc_p2_ok, _   = run_eng(["DF.13 MAX_TAP_DIST IOAct IOTapNearSame 20000 1"], r16)
+                rc_p2_diff, _ = run_eng(["DF.13 MAX_TAP_DIST IOAct IOTapNearDiff 20000 1"], r16)
+                rc_p2_far, _  = run_eng(["DF.13 MAX_TAP_DIST IOAct IOTapFarSame 20000 1"], r16)
+                rc_p2_in, _   = run_eng(["DF.13 MAX_TAP_DIST IOAct IOTapInside 20000 1"], r16)
+                rc_p0_fail, _ = run_eng(["DF.13 MAX_TAP_DIST IOAct IOTapNearSame 20000 0"], r16)
+                rc_va_adj, _  = run_eng(["CO.1_2 VIA_ARRAY AdjPairArr - 220 250:280"], r16)
+                rc_va_bad, _  = run_eng(["CO.1_2 VIA_ARRAY BadArr4x4 - 220 250:280"], r16)
+                check("ENG-16: TapDist p2=1 IO & ViaArray AdjPair",
+                      rc_p2_ok == 0 and rc_p2_diff == 2 and rc_p2_far == 2 and rc_p2_in == 0 and
+                      rc_p0_fail == 2 and rc_va_adj == 0 and rc_va_bad == 2,
+                      f"(p2ok={rc_p2_ok},diff={rc_p2_diff},far={rc_p2_far},in={rc_p2_in},"
+                      f"p0={rc_p0_fail},va_adj={rc_va_adj},va_bad={rc_va_bad})")
+
+                # ENG-17: Round-3 3-Engine Audit Regressions (Claude Opus + Codex + Antigravity — ALL 3 GPU VENDORS!):
+                #  (1) WIDE_SPACE long-edge overhang (Claude P0-1 & Codex P0-1 -> rc=2)
+                #  (2) WIDE_SPACE short 45-deg chamfer on wide metal (Claude P0-2 -> rc=2)
+                #  (3) WIDE_SPACE short edge spanning wide block + narrow stub (Antigravity P0-2 / Claude P1 -> rc=0)
+                #  (4) VIA_ARRAY 2nd >=4 run on same Y-row (Claude P0-3 / Codex P0-3 / Antigravity P0-1 -> rc=2)
+                #  (5) VIA_ARRAY 90-deg rotated staggered 4x4 array (Codex P0-4 -> rc=2)
+                #  (6) MAX_WIDTH 31x31um plate with 900nm 45-deg corner chamfers (Claude P0-5 -> rc=2)
+                #  (7) MAX_WIDTH 45-deg diamond R=30010 (Codex P0-2 -> rc=2)
+                #  (8) MAX_WIDTH Euclidean disk mode (linf_mode=0) notched 30002 plate (Antigravity P0-3 -> rc=2)
+                #  (9) DCF.1a 45-deg diamond R=20010 in irongpu_density (Codex P0-2 -> rc=1)
+                # (10) SEPARATION p2=1 partial overlap A=(0,0)-(2000,2000) & B=(1500,0)-(3500,500) (Codex P1-3 -> rc=0)
+                # (11) GDS audit shared POWER_RAIL_COR under USER_BLOCK + gf180mcu_fd_io__cor (Codex P0-6 -> rc=2)
+                r17 = os.path.join(tmp, "eng_r17"); os.makedirs(r17, exist_ok=True)
+                # (1) Claude P0-1 & Codex P0-1 overhang
+                p_ovh_c = [(0,0),(12000,0),(12000,-1000),(25000,-1000),(25000,12000),(7000,12000),(7000,2000),(0,2000)]
+                write_edges_bin(os.path.join(r17, "WS_OvhC_edges.bin"),
+                                poly_edges(p_ovh_c, 0) + rect_ccw_edges(8000, -750, 9000, -250, 1), 2, -2000, -2000, 30000, 15000)
+                p_ovh_x = [(0,0),(2000,0),(2000,1000),(14000,1000),(14000,3000),(11000,3000),(11000,12000),(0,12000)]
+                write_edges_bin(os.path.join(r17, "WS_OvhX_edges.bin"),
+                                poly_edges(p_ovh_x, 0) + rect_ccw_edges(6000, 250, 7000, 750, 1), 2, -2000, -2000, 20000, 15000)
+                # (2) Short 45-deg chamfer on wide metal
+                p_chm = [(0,0),(17000,0),(20000,3000),(20000,20000),(0,20000)]
+                write_edges_bin(os.path.join(r17, "WS_Chm_edges.bin"),
+                                poly_edges(p_chm, 0) + rect_ccw_edges(18675, 825, 19175, 1325, 1), 2, -2000, -2000, 25000, 25000)
+                # (3) Short edge spanning wide block + narrow stub (neighbor facing narrow stub ONLY -> PASS 0!)
+                p_stb_ok = [(0,0),(9000,0),(9000,-1000),(25000,-1000),(25000,12000),(5000,12000),(5000,2000),(0,2000)]
+                write_edges_bin(os.path.join(r17, "WS_StbOk_edges.bin"),
+                                poly_edges(p_stb_ok, 0) + rect_ccw_edges(500, -750, 1500, -250, 1), 2, -2000, -2000, 30000, 15000)
+                # (4) VIA_ARRAY 2 runs per row (left legal + right illegal bridged via row 1 -> FAIL 2!)
+                va2r = ([(c * 620, 0, c * 620 + 260, 260) for c in range(4)] +
+                        [(2500 + k * 520, 0, 2500 + k * 520 + 260, 260) for k in range(4)] +
+                        [(1860, 620, 2120, 880)] +
+                        [(2480 + k * 620, r * 620, 2480 + k * 620 + 260, r * 620 + 260) for r in (1, 2, 3) for k in range(4)])
+                write_vias_bin(os.path.join(r17, "VA_2Run_vias.bin"), va2r, 0, 0, 6000, 4000)
+                # (5) VIA_ARRAY 90-deg rotated staggered 4x4 array (Codex P0-4 -> FAIL 2!)
+                va_rot = [(560 * j, 560 * i + 270 * (j % 2), 560 * j + 260, 560 * i + 270 * (j % 2) + 260)
+                          for i in range(4) for j in range(4)]
+                write_vias_bin(os.path.join(r17, "VA_Rot90_vias.bin"), va_rot, 0, 0, 4000, 4000)
+                # (6) MAX_WIDTH 31x31um plate with 900nm 45-deg chamfers at (100000,100000)-(131000,131000)
+                mw_chm = [(100900,100000),(130100,100000),(131000,100900),(131000,130100),
+                          (130100,131000),(100900,131000),(100000,130100),(100000,100900)]
+                write_edges_bin(os.path.join(r17, "MW_Chm_edges.bin"), poly_edges(mw_chm, 0), 1, 0, 0, 140000, 140000)
+                # (7) MAX_WIDTH 45-deg diamond R=30010 (attached to narrow tail so bbox center is offset!)
+                R_d = 30010
+                mw_dia = [(R_d,0),(2*R_d,R_d),(R_d,2*R_d),(0,R_d)]
+                write_edges_bin(os.path.join(r17, "MW_Dia_edges.bin"), poly_edges(mw_dia, 0), 1, 0, 0, 70000, 70000)
+                # (8) MAX_WIDTH Euclidean disk mode (linf_mode=0) notched 30002x30002 plate
+                mw_euc = [(5000,0),(28002,0),(28002,6500),(30002,6500),(30002,23000),(28002,23000),
+                          (28002,28002),(25000,28002),(25000,30002),(2000,30002),(2000,22500),(0,22500),
+                          (0,7000),(2000,7000),(2000,2000),(5000,2000)]
+                write_edges_bin(os.path.join(r17, "MW_Euc_edges.bin"), poly_edges(mw_euc, 0), 1, 0, 0, 35000, 35000)
+                # (9) DCF.1a 45-deg diamond R=20010 in irongpu_density
+                r17_dens = os.path.join(tmp, "dens_r17_dia"); os.makedirs(r17_dens, exist_ok=True)
+                for lname in ("COMP_density", "Poly2_density", "Metal1_density", "Metal2_density",
+                              "Metal3_density", "Metal4_density", "Metal5_density"):
+                    write_edges_bin(os.path.join(r17_dens, f"{lname}_edges.bin"),
+                                    rect_ccw_edges(0, 0, 50000, 100000, 0), 1, 0, 0, 100000, 100000)
+                R_dcf = 20010
+                write_edges_bin(os.path.join(r17_dens, "DCF1a_unfilled_edges.bin"),
+                                poly_edges([(R_dcf,0),(2*R_dcf,R_dcf),(R_dcf,2*R_dcf),(0,R_dcf)], 0), 1, 0, 0, 100000, 100000)
+                r17_dbin = os.path.join(args.build_dir, "irongpu_metal" if backend == "metal" else "irongpu_density")
+                rc_dcf_dia = subprocess.run(([r17_dbin, "density", r17_dens, "--wafer-space"] if backend == "metal"
+                                             else [r17_dbin, r17_dens, str(args.gpu), "--wafer-space"]),
+                                            capture_output=True, text=True, timeout=60).returncode
+                # (10) SEPARATION p2=1 partial overlap (Codex P1-3 -> PASS 0!)
+                write_edges_bin(os.path.join(r17, "SepOvlA_edges.bin"), rect_ccw_edges(0, 0, 2000, 2000, 0), 1, 0, 0, 5000, 5000)
+                write_edges_bin(os.path.join(r17, "SepOvlB_edges.bin"), rect_ccw_edges(1500, 0, 3500, 500, 0), 1, 0, 0, 5000, 5000)
+                # (11) GDS audit shared POWER_RAIL_COR under BOTH gf180mcu_fd_io__cor AND USER_BLOCK (Codex P0-6 -> FAIL 2!)
+                g_sh = os.path.join(tmp, "gds_r17_shared_cor.gds")
+                gs = bytearray()
+                gs += gds_rec(0x00, 0x02, struct.pack(">H", 600)) + gds_rec(0x01, 0x02, b"\x00" * 24)
+                gs += gds_rec(0x02, 0x06, b"TESTLIB") + gds_rec(0x03, 0x05, gds_real8(1e-3) + gds_real8(1e-9))
+                # POWER_RAIL_COR with genuine 1nm off-grid vertex (101, 100) on 34/0
+                gs += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"POWER_RAIL_COR")
+                gs += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 34)) + gds_rec(0x0E, 0x02, struct.pack(">h", 0))
+                gs += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(101,100),(500,100),(500,500),(101,500),(101,100)]))
+                gs += gds_rec(0x11, 0x00) + gds_rec(0x07, 0x00)
+                # gf180mcu_fd_io__cor -> POWER_RAIL_COR
+                gs += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"gf180mcu_fd_io__cor")
+                gs += gds_rec(0x0A, 0x00) + gds_rec(0x12, 0x06, b"POWER_RAIL_COR") + gds_rec(0x10, 0x03, struct.pack(">ii", 0, 0)) + gds_rec(0x11, 0x00)
+                gs += gds_rec(0x07, 0x00)
+                # USER_BLOCK -> POWER_RAIL_COR
+                gs += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"USER_BLOCK")
+                gs += gds_rec(0x0A, 0x00) + gds_rec(0x12, 0x06, b"POWER_RAIL_COR") + gds_rec(0x10, 0x03, struct.pack(">ii", 1000, 0)) + gds_rec(0x11, 0x00)
+                gs += gds_rec(0x07, 0x00)
+                # chip_top -> gf180mcu_fd_io__cor + USER_BLOCK + required ws layers (167/5 + slot bbox)
+                gs += gds_rec(0x05, 0x02, b"\x00" * 24) + gds_rec(0x06, 0x06, b"chip_top")
+                gs += gds_rec(0x0A, 0x00) + gds_rec(0x12, 0x06, b"gf180mcu_fd_io__cor") + gds_rec(0x10, 0x03, struct.pack(">ii", 0, 0)) + gds_rec(0x11, 0x00)
+                gs += gds_rec(0x0A, 0x00) + gds_rec(0x12, 0x06, b"USER_BLOCK") + gds_rec(0x10, 0x03, struct.pack(">ii", 0, 0)) + gds_rec(0x11, 0x00)
+                gs += gds_rec(0x08, 0x00) + gds_rec(0x0D, 0x02, struct.pack(">h", 167)) + gds_rec(0x0E, 0x02, struct.pack(">h", 5))
+                gs += gds_rec(0x10, 0x03, b"".join(struct.pack(">ii", x, y) for x, y in [(0,0),(3932000,0),(3932000,2531000),(0,2531000),(0,0)]))
+                gs += gds_rec(0x11, 0x00) + gds_rec(0x07, 0x00) + gds_rec(0x04, 0x00)
+                open(g_sh, "wb").write(bytes(gs))
+                rc_sh, _ = run_tool(backend, args.build_dir, args.gpu, "gds", [g_sh, "--top", "chip_top", "--slot", "1x0p5", "--wafer-space"])
+
+                rc_ovhc, _ = run_eng(["M1.2b WIDE_SPACE WS_OvhC - 10000 300"], r17)
+                rc_ovhx, _ = run_eng(["M1.2b WIDE_SPACE WS_OvhX - 10000 300"], r17)
+                rc_chm, _  = run_eng(["M1.2b WIDE_SPACE WS_Chm - 10000 300"], r17)
+                rc_stbo, _ = run_eng(["M1.2b WIDE_SPACE WS_StbOk - 10000 300"], r17)
+                rc_va2r, _ = run_eng(["V1.1_2 VIA_ARRAY VA_2Run - 260 260:360"], r17)
+                rc_var9, _ = run_eng(["V1.1_2 VIA_ARRAY VA_Rot90 - 260 260:360"], r17)
+                rc_mwch, _ = run_eng(["MSLOT1.1 MAX_WIDTH MW_Chm - 30000 1"], r17)
+                rc_mwdi, _ = run_eng(["MSLOT1.1 MAX_WIDTH MW_Dia - 30000 1"], r17)
+                rc_mweu, _ = run_eng(["MW.EUC MAX_WIDTH MW_Euc - 30000 0"], r17)
+                rc_sepo, _ = run_eng(["DCF.5 SEPARATION SepOvlA SepOvlB 1500 1"], r17)
+                check("ENG-17: R3 Ovh/Chm/Stb/2Run/Rot90/Dia/Euc/ShCor",
+                      rc_ovhc == 2 and rc_ovhx == 2 and rc_chm == 2 and rc_stbo == 0 and
+                      rc_va2r == 2 and rc_var9 == 2 and rc_mwch == 2 and rc_mwdi == 2 and
+                      rc_mweu == 2 and rc_dcf_dia == 1 and rc_sepo == 0 and rc_sh == 2,
+                      f"(ovh={rc_ovhc}/{rc_ovhx},chm={rc_chm},stbo={rc_stbo},va={rc_va2r}/{rc_var9},"
+                      f"mw={rc_mwch}/{rc_mwdi}/{rc_mweu},dcf={rc_dcf_dia},sepo={rc_sepo},sh={rc_sh})")
+
+            # ---- [40-41] Antenna3D (ALL 3 VENDORS — fail closed if missing!) ----
+            a3_bin = os.path.join(args.build_dir, "irongpu_metal" if backend == "metal" else "irongpu_antenna_3d")
             assert os.path.isfile(a3_bin), f"Missing required binary: {a3_bin}"
             if True:
+                def run_a3(p):
+                    cmd = ([a3_bin, "antenna3d", p] if backend == "metal" else [a3_bin, p, str(args.gpu)])
+                    return subprocess.run(cmd, capture_output=True, text=True, timeout=60).returncode
                 def write_a3(path, nodes, links):
                     with open(path, "wb") as f:
                         f.write(struct.pack("<8sIII", b"IG3A0001", len(nodes), len(links), 0))
@@ -1136,34 +1665,63 @@ def main():
                 p_a = os.path.join(tmp, "a3_float_m1.bin")
                 write_a3(p_a, [(0, 0, 0.5, 0.0), (1, 0, 5.0, 0.0), (4, 0, 50.0, 500.0), (8, 0, 10.0, 20.0)],
                          [(0, 2, 4), (2, 3, 8), (3, 1, 8)])
-                ra = subprocess.run([a3_bin, p_a, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
-                # Case B: Same diode linked at stage 4 (Contact/M1) -> denom = 0.5 + 2*5.0 = 10.5 -> 270/10.5 = 25.7 <= 400 -> PASS!
+                ra = run_a3(p_a)
+                # Case B: Same diode linked at stage 4 (Contact/M1) -> lim = 400 + 2200*5 = 11400 -> PASS!
                 p_b = os.path.join(tmp, "a3_m1_diode.bin")
                 write_a3(p_b, [(0, 0, 0.5, 0.0), (1, 0, 5.0, 0.0), (4, 0, 50.0, 500.0)],
                          [(0, 2, 4), (1, 2, 4)])
-                rb = subprocess.run([a3_bin, p_b, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
+                rb = run_a3(p_b)
                 # Case C: Via1 area 15.0 um^2 on 0.5 um^2 gate (ratio 30:1 > 20:1) -> MUST FAIL!
                 p_c = os.path.join(tmp, "a3_via1.bin")
                 write_a3(p_c, [(0, 0, 0.5, 0.0), (4, 0, 2.0, 10.0), (5, 0, 15.0, 0.0)],
                          [(0, 1, 4), (1, 2, 5)])
-                rc_v = subprocess.run([a3_bin, p_c, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
+                rc_v = run_a3(p_c)
                 check("ANT3D-1: Floating M1 / M1 Diode / Via1", ra == 2 and rb == 0 and rc_v == 2,
                       f"(floatM1={ra}, m1Diode={rb}, via1={rc_v})")
 
-                # ANT3D-2: Exact 1.19um Metal5 11K thickness (350um perim / 1um^2 -> 416.5 > 400 FAIL) + OOB link rc=1!
+                # ANT3D-2: Exact 1.19um Metal5 11K thickness (350um perim / 1um^2 -> 416.5 > 400 FAIL) + MIM-B fusetop + OOB + Acausal!
                 p_m5 = os.path.join(tmp, "a3_m5_119.bin")
                 write_a3(p_m5, [(0, 0, 1.0, 0.0), (12, 0, 10.0, 350.0)], [(0, 1, 12)])
-                rc_m5 = subprocess.run([a3_bin, p_m5, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
+                rc_m5 = run_a3(p_m5)
+                p_mim = os.path.join(tmp, "a3_mim_b.bin")
+                # MIM-B fusetop (flags=2, area=10 um^2) linked to Via4 (stage 11) + M5 (perim=4000um -> 4000*1.19/10=476 > 400 -> FAIL!)
+                write_a3(p_mim, [(0, 2, 10.0, 0.0), (11, 0, 0.1, 0.0), (12, 0, 50.0, 4000.0)], [(0, 1, 11), (1, 2, 12)])
+                rc_mim = run_a3(p_mim)
                 p_oob = os.path.join(tmp, "a3_oob.bin")
                 write_a3(p_oob, [(0, 0, 1.0, 0.0)], [(0, 99, 4)])
-                rc_oob = subprocess.run([a3_bin, p_oob, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
-                # Acausal link: M3 (stage 8) linked at stage 4 -> MUST fail closed (rc=1)!
+                rc_oob = run_a3(p_oob)
                 p_ac = os.path.join(tmp, "a3_acausal.bin")
                 write_a3(p_ac, [(0, 0, 0.5, 0.0), (1, 0, 5.0, 0.0), (4, 0, 50.0, 500.0), (8, 0, 10.0, 20.0)],
                          [(0, 2, 4), (2, 3, 4), (3, 1, 4)])
-                rc_ac = subprocess.run([a3_bin, p_ac, str(args.gpu)], capture_output=True, text=True, timeout=60).returncode
-                check("ANT3D-2: 1.19um M5, OOB & Acausal fail-closed",
-                      rc_m5 == 2 and rc_oob == 1 and rc_ac == 1, f"(m5={rc_m5}, oob={rc_oob}, acausal={rc_ac})")
+                rc_ac = run_a3(p_ac)
+                check("ANT3D-2: 1.19um M5, MIM-B, OOB & Acausal",
+                      rc_m5 == 2 and rc_mim == 2 and rc_oob == 1 and rc_ac == 1,
+                      f"(m5={rc_m5}, mim={rc_mim}, oob={rc_oob}, acausal={rc_ac})")
+
+                # ANT3D-3: Codex exact-integer 64-bit precision check (3,800 Via1 cuts = 256.88 um^2 / 12.843775 um^2 = 20.000350 > 20!)
+                p_prec = os.path.join(tmp, "a3_via_prec.bin")
+                prec_nodes = [(0, 0, 12.843775, 0.0), (4, 0, 100.0, 200.0)] + [(5, 0, 0.0676, 0.0) for _ in range(3800)]
+                prec_links = [(0, 1, 4)] + [(1, 2 + k, 5) for k in range(3800)]
+                write_a3(p_prec, prec_nodes, prec_links)
+                rc_prec = run_a3(p_prec)
+                check("ANT3D-3: Exact u64 3800-Via1 (20.00035)", rc_prec == 2, f"(rc={rc_prec})")
+
+                # ANT3D-4: Round-2 exact 400.0000 boundary (0.108 um^2 LV gate, 80um M1 perim -> PASS!),
+                #          unknown metal_top=7 -> rc=1, unknown gate flags=3 -> rc=1!
+                p_eq400 = os.path.join(tmp, "a3_eq400.bin")
+                write_a3(p_eq400, [(0, 0, 0.108, 0.0), (4, 0, 10.0, 80.0)], [(0, 1, 4)])
+                rc_eq400 = run_a3(p_eq400)
+                p_badmt = os.path.join(tmp, "a3_badmt.bin")
+                with open(p_badmt, "wb") as f:
+                    f.write(struct.pack("<8sIII", b"IG3A0001", 1, 0, 7))
+                    f.write(struct.pack("<IIdd", 0, 0, 1.0, 0.0))
+                rc_badmt = run_a3(p_badmt)
+                p_badfl = os.path.join(tmp, "a3_badfl.bin")
+                write_a3(p_badfl, [(0, 3, 1.0, 0.0)], [])
+                rc_badfl = run_a3(p_badfl)
+                check("ANT3D-4: Exact 400.0000 & Strict Header/Flags",
+                      rc_eq400 == 0 and rc_badmt == 1 and rc_badfl == 1,
+                      f"(eq400={rc_eq400}, badmt={rc_badmt}, badfl={rc_badfl})")
 
     print("=" * 78)
     print(f"  RESULT: {passed}/{passed + failed} ADVERSARIAL TESTS PASSED ({backend.upper()})!")

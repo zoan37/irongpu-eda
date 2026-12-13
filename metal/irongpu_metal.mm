@@ -32,6 +32,7 @@
 #include <climits>
 #include <algorithm>
 #include <chrono>
+#include <functional>
 
 static inline int32_t host_floor_div(int64_t a, int64_t b) {
     int64_t q = a / b, r = a % b;
@@ -221,9 +222,13 @@ struct DrcParams {
 inline bool m_pt_in_poly_drc(float px_rel, float py_rel, long ref_x, long ref_y, uint target_poly,
                              device const Edge* edges, device const uint* cell_off, device const uint* cell_edges,
                              constant DrcParams& P) {
-    float py_f = py_rel + 1.13e-3f;
-    long py_floor = ref_y + (long)floor(py_f);
-    long px_floor = ref_x + (long)floor(px_rel);
+    long dy_i = (long)floor(py_rel);
+    long dx_i = (long)floor(px_rel);
+    long ref_y2 = ref_y + dy_i, ref_x2 = ref_x + dx_i;
+    float py_f = (py_rel - (float)dy_i) + 1.13e-3f;
+    float px_f = (px_rel - (float)dx_i);
+    long py_floor = ref_y2 + (long)floor(py_f);
+    long px_floor = ref_x2;
     int cy_mid = m_floor_div(py_floor - P.oy, P.cell_nm);
     int cx_start = m_floor_div(px_floor - P.ox, P.cell_nm);
     if (cy_mid < 0 || cy_mid >= P.gy || cx_start >= P.gx) return false;
@@ -236,12 +241,12 @@ inline bool m_pt_in_poly_drc(float px_rel, float py_rel, long ref_x, long ref_y,
         for (uint k = s; k < e; ++k) {
             Edge ed = edges[cell_edges[k]];
             if (ed.poly_id != target_poly || ed.y0 == ed.y1) continue;
-            float ey0 = (float)((long)ed.y0 - ref_y), ey1 = (float)((long)ed.y1 - ref_y);
+            float ey0 = (float)((long)ed.y0 - ref_y2), ey1 = (float)((long)ed.y1 - ref_y2);
             float ey_lo = min(ey0, ey1), ey_hi = max(ey0, ey1);
             if (py_f < ey_lo || py_f >= ey_hi) continue;
-            float ex0 = (float)((long)ed.x0 - ref_x), ex1 = (float)((long)ed.x1 - ref_x);
+            float ex0 = (float)((long)ed.x0 - ref_x2), ex1 = (float)((long)ed.x1 - ref_x2);
             float x_hit = (ed.x0 == ed.x1) ? ex0 : (ex0 + (py_f - ey0) * (ex1 - ex0) / (ey1 - ey0));
-            float dx_hit = x_hit - px_rel;
+            float dx_hit = x_hit - px_f;
             if (dx_hit > 0.0f && dx_hit < best_dx) {
                 best_dx = dx_hit; best_up = (ed.y1 > ed.y0); found = true;
             }
@@ -307,7 +312,20 @@ kernel void drc_v2_kernel(
                     bool bowtie = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
                     if (bowtie) { hit_s = true; continue; }
                     bool consecutive = (a.x1 == b.x0 && a.y1 == b.y0) || (b.x1 == a.x0 && b.y1 == a.y0);
-                    if (consecutive) continue;
+                    bool consec_ab = (a.x1 == b.x0 && a.y1 == b.y0);
+                    bool consec_ba = (b.x1 == a.x0 && b.y1 == a.y0);
+                    if (consec_ab || consec_ba) {
+                        float ux = consec_ab ? (float)((long)a.x1 - a.x0) : (float)((long)b.x1 - b.x0);
+                        float uy = consec_ab ? (float)((long)a.y1 - a.y0) : (float)((long)b.y1 - b.y0);
+                        float wx = consec_ab ? (float)((long)b.x1 - b.x0) : (float)((long)a.x1 - a.x0);
+                        float wy = consec_ab ? (float)((long)b.y1 - b.y0) : (float)((long)a.y1 - a.y0);
+                        if ((-ux) * wx + (-uy) * wy > 0.0f) {
+                            float cr = ux * wy - uy * wx;
+                            if (cr > 0.0f) hit_w = true;
+                            else if (cr < 0.0f) hit_s = true;
+                        }
+                        continue;
+                    }
                     pairs++;
                     long bx0 = min(b.x0, b.x1), bx1 = max(b.x0, b.x1);
                     long by0 = min(b.y0, b.y1), by1 = max(b.y0, b.y1);
@@ -324,11 +342,23 @@ kernel void drc_v2_kernel(
                     float sa = vx * nax + vy * nay;
                     float sb = (-vx) * nbx + (-vy) * nby;
                     if (sa > 0.0f && sb > 0.0f && d2 < (float)min_w2) {
-                        if (m_pt_in_poly_drc(0.5f * (pax + pbx), 0.5f * (pay + pby), (long)a.x0, (long)a.y0,
+                        float dl = sqrt(d2), px_o = (-vy / dl) * 0.05f, py_o = (vx / dl) * 0.05f;
+                        float mx = 0.5f * (pax + pbx), my = 0.5f * (pay + pby);
+                        long mxi = (long)floor(mx), myi = (long)floor(my);
+                        float mxf = mx - (float)mxi, myf = my - (float)myi;
+                        if (m_pt_in_poly_drc(mxf + px_o, myf + py_o, (long)a.x0 + mxi, (long)a.y0 + myi,
+                                             a.poly_id, edges, cell_off, cell_edges, P) &&
+                            m_pt_in_poly_drc(mxf - px_o, myf - py_o, (long)a.x0 + mxi, (long)a.y0 + myi,
                                              a.poly_id, edges, cell_off, cell_edges, P))
                             hit_w = true;
                     } else if (sa < 0.0f && sb < 0.0f && d2 < (float)min_s2) {
-                        if (!m_pt_in_poly_drc(0.5f * (pax + pbx), 0.5f * (pay + pby), (long)a.x0, (long)a.y0,
+                        float dl = sqrt(d2), px_o = (-vy / dl) * 0.05f, py_o = (vx / dl) * 0.05f;
+                        float mx = 0.5f * (pax + pbx), my = 0.5f * (pay + pby);
+                        long mxi = (long)floor(mx), myi = (long)floor(my);
+                        float mxf = mx - (float)mxi, myf = my - (float)myi;
+                        if (!m_pt_in_poly_drc(mxf + px_o, myf + py_o, (long)a.x0 + mxi, (long)a.y0 + myi,
+                                              a.poly_id, edges, cell_off, cell_edges, P) &&
+                            !m_pt_in_poly_drc(mxf - px_o, myf - py_o, (long)a.x0 + mxi, (long)a.y0 + myi,
                                               a.poly_id, edges, cell_off, cell_edges, P))
                             hit_s = true;
                     }
@@ -586,11 +616,37 @@ kernel void gds_audit_kernel(
     long area2 = 0;
     long minx = ox, maxx = ox, miny = oy, maxy = oy;
     bool offgrid = false, acute = false;
-    bool is_mask = (pm.dtype == 0) &&
-        (pm.layer==12||pm.layer==21||pm.layer==22||pm.layer==30||pm.layer==31||
-         pm.layer==32||pm.layer==33||pm.layer==34||pm.layer==35||pm.layer==36||
-         pm.layer==37||pm.layer==38||pm.layer==40||pm.layer==41||pm.layer==42||
-         pm.layer==46||pm.layer==49||pm.layer==55||pm.layer==81||pm.layer==204);
+    bool is_mask = false;
+    switch (pm.dtype) {
+        case 0:
+            switch (pm.layer) {
+                case 0: case 5: case 12: case 21: case 22: case 24: case 30: case 31: case 32: case 33:
+                case 34: case 35: case 36: case 37: case 38: case 40: case 41: case 42: case 46: case 49:
+                case 55: case 62: case 63: case 75: case 81: case 178: case 183: case 184: case 185:
+                case 204: case 210: case 220: case 226: case 227: case 241:
+                    is_mask = true; break;
+                default: break;
+            } break;
+        case 1:  is_mask = (pm.layer == 96 || pm.layer == 112); break;
+        case 3:  is_mask = (pm.layer == 34 || pm.layer == 36 || pm.layer == 42 || pm.layer == 46 || pm.layer == 81); break;
+        case 4:  is_mask = (pm.layer == 22 || pm.layer == 30 || pm.layer == 34 || pm.layer == 36 || pm.layer == 42 || pm.layer == 46 || pm.layer == 81); break;
+        case 5:
+            switch (pm.layer) {
+                case 24: case 34: case 36: case 42: case 46: case 80: case 81:
+                case 100: case 108: case 110: case 111: case 115: case 116: case 117:
+                case 118: case 119: case 122: case 123: case 124: case 125: case 127:
+                case 137: case 151: case 152: case 166: case 167: case 173:
+                    is_mask = true; break;
+                default: break;
+            } break;
+        case 7:  case 8: is_mask = (pm.layer == 100); break;
+        case 10: is_mask = (pm.layer == 22 || pm.layer == 30 || pm.layer == 34 || pm.layer == 36 || pm.layer == 42 || pm.layer == 46 || pm.layer == 81 || pm.layer == 117); break;
+        case 11: case 12: case 13: case 14: case 15: is_mask = (pm.layer == 110); break;
+        case 17: is_mask = (pm.layer == 11 || pm.layer == 13 || pm.layer == 86 || pm.layer == 88 || pm.layer == 128); break;
+        case 39: is_mask = (pm.layer == 11); break;
+        case 51: is_mask = (pm.layer == 153); break;
+        default: break;
+    }
 
     for (uint i = 0; i < m; ++i) {
         Pt2i p0 = pts[off + i], p1 = pts[off + ((i + 1) % m)];
@@ -620,6 +676,171 @@ kernel void gds_audit_kernel(
             atomic_fetch_add_explicit(&out_cnt[3], 1u, memory_order_relaxed);
     }
 }
+
+struct PadPoly {
+    uint pt_off, n_pts;
+    int x0, y0, x1, y1;
+    uint is_box;
+};
+
+inline bool m_pt_in_pad(float px_rel, float py_rel, long ref_x, long ref_y, PadPoly pp, device const Pt2i* pts) {
+    long bx0 = (long)pp.x0 - ref_x, bx1 = (long)pp.x1 - ref_x;
+    long by0 = (long)pp.y0 - ref_y, by1 = (long)pp.y1 - ref_y;
+    if (px_rel < (float)bx0 || px_rel > (float)bx1 || py_rel < (float)by0 || py_rel > (float)by1) return false;
+    if (pp.is_box != 0u) return true;
+    long dy_i = (long)floor(py_rel), dx_i = (long)floor(px_rel);
+    long ry2 = ref_y + dy_i, rx2 = ref_x + dx_i;
+    float py_r = (py_rel - (float)dy_i) + 1.13e-3f;
+    float px_r = (px_rel - (float)dx_i);
+    bool inside = false;
+    uint m = pp.n_pts, off = pp.pt_off;
+    for (uint i = 0, j = m - 1; i < m; j = i++) {
+        float xi = (float)((long)pts[off + i].x - rx2), yi = (float)((long)pts[off + i].y - ry2);
+        float xj = (float)((long)pts[off + j].x - rx2), yj = (float)((long)pts[off + j].y - ry2);
+        if (((yi > py_r) != (yj > py_r)) && (px_r < (xj - xi) * (py_r - yi) / (yj - yi) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+inline bool m_pad_segs_cross(Pt2i a0, Pt2i a1, Pt2i b0, Pt2i b1) {
+    float o1 = (float)((long)a1.x - a0.x) * (float)((long)b0.y - a0.y) - (float)((long)a1.y - a0.y) * (float)((long)b0.x - a0.x);
+    float o2 = (float)((long)a1.x - a0.x) * (float)((long)b1.y - a0.y) - (float)((long)a1.y - a0.y) * (float)((long)b1.x - a0.x);
+    float o3 = (float)((long)b1.x - b0.x) * (float)((long)a0.y - b0.y) - (float)((long)b1.y - b0.y) * (float)((long)a0.x - b0.x);
+    float o4 = (float)((long)b1.x - b0.x) * (float)((long)a1.y - b0.y) - (float)((long)b1.y - b0.y) * (float)((long)a1.x - b0.x);
+    return (((o1 > 0.0f && o2 < 0.0f) || (o1 < 0.0f && o2 > 0.0f)) &&
+            ((o3 > 0.0f && o4 < 0.0f) || (o3 < 0.0f && o4 > 0.0f)));
+}
+
+kernel void cob_mask_kernel(
+    device const PadPoly* mask_polys [[buffer(0)]],
+    device const Pt2i* mask_pts      [[buffer(1)]],
+    device const PadPoly* chip_polys [[buffer(2)]],
+    device const Pt2i* chip_pts      [[buffer(3)]],
+    constant uint2& counts           [[buffer(4)]], // x=n_mask, y=n_chip
+    device atomic_uint* out_unc      [[buffer(5)]], // [0]=uncovered, [1]=overflow
+    uint mi [[thread_position_in_grid]]
+) {
+    if (mi >= counts.x) return;
+    PadPoly m = mask_polys[mi];
+    if (m.is_box != 0u) {
+        for (uint j = 0; j < counts.y; ++j) {
+            PadPoly c = chip_polys[j];
+            if (c.is_box != 0u && c.x0 <= m.x0 && c.x1 >= m.x1 && c.y0 <= m.y0 && c.y1 >= m.y1) return;
+        }
+    }
+    int xs[512], ys[512]; int nx = 0, ny = 0; bool ovf = false;
+    for (uint i = 0; i < m.n_pts; ++i) {
+        int vx = mask_pts[m.pt_off + i].x, vy = mask_pts[m.pt_off + i].y;
+        bool fx_s = false, fy_s = false;
+        for (int q = 0; q < nx; ++q) if (xs[q] == vx) { fx_s = true; break; }
+        if (!fx_s) { if (nx < 512) xs[nx++] = vx; else ovf = true; }
+        for (int q = 0; q < ny; ++q) if (ys[q] == vy) { fy_s = true; break; }
+        if (!fy_s) { if (ny < 512) ys[ny++] = vy; else ovf = true; }
+    }
+    uint ov[256]; int n_ov = 0;
+    for (uint j = 0; j < counts.y; ++j) {
+        PadPoly c = chip_polys[j];
+        if (c.x1 <= m.x0 || c.x0 >= m.x1 || c.y1 <= m.y0 || c.y0 >= m.y1) continue;
+        if (m.is_box == 0u) {
+            long rx = (long)max(m.x0, c.x0), ry = (long)max(m.y0, c.y0);
+            float ccx = 0.5f * (float)((long)min(m.x1, c.x1) - rx);
+            float ccy = 0.5f * (float)((long)min(m.y1, c.y1) - ry);
+            bool hits_m = m_pt_in_pad(ccx, ccy, rx, ry, m, mask_pts);
+            if (!hits_m) {
+                for (uint k = 0; k < c.n_pts; ++k) {
+                    Pt2i pt = chip_pts[c.pt_off + k];
+                    if (m_pt_in_pad(0.0f, 0.0f, (long)pt.x, (long)pt.y, m, mask_pts)) { hits_m = true; break; }
+                }
+            }
+            if (!hits_m) {
+                for (uint k = 0; k < m.n_pts; ++k) {
+                    Pt2i pt = mask_pts[m.pt_off + k];
+                    if (m_pt_in_pad(0.0f, 0.0f, (long)pt.x, (long)pt.y, c, chip_pts)) { hits_m = true; break; }
+                }
+            }
+            if (!hits_m) {
+                for (uint ci = 0; ci < c.n_pts && !hits_m; ++ci) {
+                    Pt2i ca = chip_pts[c.pt_off + ci], cb = chip_pts[c.pt_off + ((ci + 1) % c.n_pts)];
+                    for (uint ki = 0; ki < m.n_pts; ++ki) {
+                        Pt2i ma = mask_pts[m.pt_off + ki], mb = mask_pts[m.pt_off + ((ki + 1) % m.n_pts)];
+                        if (m_pad_segs_cross(ca, cb, ma, mb)) { hits_m = true; break; }
+                    }
+                }
+            }
+            if (!hits_m) continue;
+        }
+        if (n_ov < 256) {
+            ov[n_ov++] = j;
+            for (uint i = 0; i < c.n_pts; ++i) {
+                int vx = max(m.x0, min(m.x1, chip_pts[c.pt_off + i].x));
+                int vy = max(m.y0, min(m.y1, chip_pts[c.pt_off + i].y));
+                bool fx_s = false, fy_s = false;
+                for (int q = 0; q < nx; ++q) if (xs[q] == vx) { fx_s = true; break; }
+                if (!fx_s) { if (nx < 512) xs[nx++] = vx; else ovf = true; }
+                for (int q = 0; q < ny; ++q) if (ys[q] == vy) { fy_s = true; break; }
+                if (!fy_s) { if (ny < 512) ys[ny++] = vy; else ovf = true; }
+            }
+        } else { ovf = true; }
+    }
+    if (ovf) { atomic_fetch_add_explicit(&out_unc[1], 1u, memory_order_relaxed); return; }
+    if (n_ov == 0) { atomic_fetch_add_explicit(&out_unc[0], 1u, memory_order_relaxed); return; }
+    for (int i = 1; i < nx; ++i) { int v = xs[i], k = i - 1; while (k >= 0 && xs[k] > v) { xs[k+1] = xs[k]; --k; } xs[k+1] = v; }
+    for (int i = 1; i < ny; ++i) { int v = ys[i], k = i - 1; while (k >= 0 && ys[k] > v) { ys[k+1] = ys[k]; --k; } ys[k+1] = v; }
+    int ux = nx, uy = ny;
+    const float fx[5] = {0.5f, 0.02f, 0.98f, 0.02f, 0.98f};
+    const float fy[5] = {0.5f, 0.02f, 0.02f, 0.98f, 0.98f};
+    for (int ix = 0; ix + 1 < ux; ++ix) {
+        long rx = (long)xs[ix]; float dx = (float)((long)xs[ix+1] - rx);
+        for (int iy = 0; iy + 1 < uy; ++iy) {
+            long ry = (long)ys[iy]; float dy = (float)((long)ys[iy+1] - ry);
+            for (int si = 0; si < 5; ++si) {
+                float mx = fx[si] * dx, my = fy[si] * dy;
+                if (!m_pt_in_pad(mx, my, rx, ry, m, mask_pts)) continue;
+                bool cov = false;
+                for (int t = 0; t < n_ov; ++t) if (m_pt_in_pad(mx, my, rx, ry, chip_polys[ov[t]], chip_pts)) { cov = true; break; }
+                if (!cov) { atomic_fetch_add_explicit(&out_unc[0], 1u, memory_order_relaxed); return; }
+            }
+        }
+    }
+    const float ts[5] = {0.1f, 0.25f, 0.5f, 0.75f, 0.9f};
+    for (int t = 0; t < n_ov; ++t) {
+        PadPoly c = chip_polys[ov[t]];
+        for (uint i = 0; i < c.n_pts; ++i) {
+            Pt2i p0 = chip_pts[c.pt_off + i], p1 = chip_pts[c.pt_off + ((i + 1) % c.n_pts)];
+            float ex = (float)((long)p1.x - p0.x), ey = (float)((long)p1.y - p0.y);
+            float el = sqrt(ex * ex + ey * ey);
+            if (el <= 0.0f) continue;
+            float s0 = 0.0f, s1 = 1.0f;
+            float ps[4] = {-ex, ex, -ey, ey};
+            float qs[4] = {(float)((long)p0.x - m.x0), (float)((long)m.x1 - p0.x),
+                           (float)((long)p0.y - m.y0), (float)((long)m.y1 - p0.y)};
+            bool ok_c = true;
+            for (int k = 0; k < 4; ++k) {
+                if (fabs(ps[k]) <= 1e-6f) { if (qs[k] < 0.0f) { ok_c = false; break; } }
+                else {
+                    float r = qs[k] / ps[k];
+                    if (ps[k] < 0.0f) { if (r > s1) { ok_c = false; break; } if (r > s0) s0 = r; }
+                    else              { if (r < s0) { ok_c = false; break; } if (r < s1) s1 = r; }
+                }
+            }
+            if (!ok_c || s1 <= s0) continue;
+            float nx_u = -ey / el, ny_u = ex / el;
+            for (int ti = 0; ti < 5; ++ti) {
+                float s = s0 + ts[ti] * (s1 - s0);
+                float bx = s * ex, by = s * ey;
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    float qx = bx + (float)sgn * nx_u, qy = by + (float)sgn * ny_u;
+                    if (!m_pt_in_pad(qx, qy, (long)p0.x, (long)p0.y, m, mask_pts)) continue;
+                    bool cov = false;
+                    for (int u = 0; u < n_ov; ++u)
+                        if (m_pt_in_pad(qx, qy, (long)p0.x, (long)p0.y, chip_polys[ov[u]], chip_pts)) { cov = true; break; }
+                    if (!cov) { atomic_fetch_add_explicit(&out_unc[0], 1u, memory_order_relaxed); return; }
+                }
+            }
+        }
+    }
+}
 )MSL";
 
 struct Edge { int32_t x0, y0, x1, y1; uint32_t poly_id; uint16_t dir, flags; };
@@ -642,6 +863,14 @@ struct MetalCtx {
     }
 };
 
+static MetalCtx init_metal();
+static inline id<MTLBuffer> metal_buf_bytes(id<MTLDevice> dev, const void* ptr, size_t len, const char* tag);
+static inline id<MTLBuffer> metal_buf_len(id<MTLDevice> dev, size_t len, const char* tag);
+static inline void metal_commit_check(id<MTLCommandBuffer> cb, const char* tag);
+
+#include "metal_density_ant3d.h"
+#include "metal_drc_engine.h"
+
 static MetalCtx init_metal() {
     MetalCtx ctx;
     ctx.dev = MTLCreateSystemDefaultDevice();
@@ -649,7 +878,8 @@ static MetalCtx init_metal() {
     ctx.q = [ctx.dev newCommandQueue];
     NSError* err = nil;
     MTLCompileOptions* opts = [MTLCompileOptions new];
-    ctx.lib = [ctx.dev newLibraryWithSource:[NSString stringWithUTF8String:METAL_SHADERS] options:opts error:&err];
+    std::string full_msl = std::string(METAL_SHADERS) + "\n" + METAL_SHADERS_DENS_ANT3D + "\n" + METAL_SHADERS_DRC_ENGINE;
+    ctx.lib = [ctx.dev newLibraryWithSource:[NSString stringWithUTF8String:full_msl.c_str()] options:opts error:&err];
     if (!ctx.lib) {
         fprintf(stderr, "Metal shader compile error:\n%s\n", [[err localizedDescription] UTF8String]);
         exit(1);
@@ -1388,7 +1618,7 @@ struct CellInfo {
     std::vector<uint32_t> guard_ring_polys;
     std::vector<BBox64> guard_ring_path_boxes;
     std::map<uint32_t, uint64_t> lhist;
-    uint32_t local_og = 0, local_ac = 0, local_badx = 0;
+    uint32_t local_og = 0, local_path_og_d0 = 0, local_ac = 0, local_badx = 0, local_bv = 0;
     bool has_guard_ring_mk = false;
 };
 
@@ -1409,13 +1639,157 @@ static inline bool host_pt_in_poly_m(double px, double py, const PolyMeta& pm, c
 }
 
 static inline bool is_gf180_mask_layer_m(uint16_t l, uint16_t d) {
-    if (d != 0) return false;
-    switch (l) {
-        case 12: case 21: case 22: case 30: case 31: case 32: case 33: case 34: case 35: case 36:
-        case 37: case 38: case 40: case 41: case 42: case 46: case 49: case 55: case 81: case 204:
-            return true;
+    switch (d) {
+        case 0:
+            switch (l) {
+                case 0: case 5: case 12: case 21: case 22: case 24: case 30: case 31: case 32: case 33:
+                case 34: case 35: case 36: case 37: case 38: case 40: case 41: case 42: case 46: case 49:
+                case 55: case 62: case 63: case 75: case 81: case 178: case 183: case 184: case 185:
+                case 204: case 210: case 220: case 226: case 227: case 241:
+                    return true;
+                default: return false;
+            }
+        case 1:  return (l == 96 || l == 112);
+        case 3:  return (l == 34 || l == 36 || l == 42 || l == 46 || l == 81);
+        case 4:  return (l == 22 || l == 30 || l == 34 || l == 36 || l == 42 || l == 46 || l == 81);
+        case 5:
+            switch (l) {
+                case 24: case 34: case 36: case 42: case 46: case 80: case 81:
+                case 100: case 108: case 110: case 111: case 115: case 116: case 117:
+                case 118: case 119: case 122: case 123: case 124: case 125: case 127:
+                case 137: case 151: case 152: case 166: case 167: case 173:
+                    return true;
+                default: return false;
+            }
+        case 7: case 8: return (l == 100);
+        case 10: return (l == 22 || l == 30 || l == 34 || l == 36 || l == 42 || l == 46 || l == 81 || l == 117);
+        case 11: case 12: case 13: case 14: case 15: return (l == 110);
+        case 17: return (l == 11 || l == 13 || l == 86 || l == 88 || l == 128);
+        case 39: return (l == 11);
+        case 51: return (l == 153);
         default: return false;
     }
+}
+
+struct MetalPadPoly { uint32_t pt_off, n_pts; int32_t x0, y0, x1, y1; uint32_t is_box; };
+
+static bool metal_extract_flat_pads(const char* gds_path, int64_t& out_dbu_pm,
+                                    std::vector<MetalPadPoly>& out_polys, std::vector<Pt2i>& out_pts) {
+    FILE* f = fopen(gds_path, "rb"); if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long ft = ftell(f); if (ft <= 0) { fclose(f); return false; }
+    std::vector<uint8_t> buf((size_t)ft); fseek(f, 0, SEEK_SET);
+    if (fread(buf.data(), 1, buf.size(), f) != buf.size()) { fclose(f); return false; }
+    fclose(f);
+    struct SC { std::vector<std::vector<Pt2i>> pads; std::vector<CellRef> refs; };
+    std::unordered_map<std::string, SC> cells; std::unordered_set<std::string> all_c, ref_c;
+    std::string cur_s; bool in_b = false, in_p = false, in_r = false, saw_end = false;
+    CellRef cr; uint16_t cl = 0, cd = 0; out_dbu_pm = 1000;
+    int32_t pw = 0, pbe = 0, pee = 0; int16_t ptype = 0; std::vector<Pt2i> ppts;
+    size_t pos = 0, fsz = buf.size();
+    while (pos + 4 <= fsz) {
+        uint16_t rlen = rd_u16(buf.data() + pos); if (rlen < 4 || pos + rlen > fsz) return false;
+        uint8_t rt = buf[pos + 2]; const uint8_t* p = buf.data() + pos + 4; size_t dl = rlen - 4;
+        if (rt == 0x03 && dl >= 16) out_dbu_pm = llround(rd_real8(p + 8) * 1e12);
+        else if (rt == 0x04) saw_end = true;
+        else if (rt == 0x06) { cur_s.assign((const char*)p, strnlen((const char*)p, dl)); all_c.insert(cur_s); cells[cur_s]; }
+        else if (rt == 0x08 || rt == 0x2D) { in_b = true; in_p = in_r = false; cl = cd = 0; }
+        else if (rt == 0x09) { in_p = true; in_b = in_r = false; cl = cd = 0; pw = pbe = pee = 0; ptype = 0; ppts.clear(); }
+        else if (rt == 0x0A || rt == 0x0B) { in_r = true; in_b = in_p = false; cr = CellRef{}; cr.is_aref = (rt == 0x0B); }
+        else if (rt == 0x12 && in_r) { cr.target.assign((const char*)p, strnlen((const char*)p, dl)); ref_c.insert(cr.target); }
+        else if (rt == 0x1A && in_r && dl >= 2) cr.reflect_x = (rd_u16(p) & 0x8000u) != 0;
+        else if (rt == 0x1B && in_r && dl >= 8) cr.mag = rd_real8(p);
+        else if (rt == 0x1C && in_r && dl >= 8) cr.angle_deg = rd_real8(p);
+        else if (rt == 0x13 && in_r && dl >= 4) { cr.cols = rd_i16(p); cr.rows = rd_i16(p + 2); }
+        else if (rt == 0x0D && (in_b || in_p) && dl >= 2) cl = (uint16_t)rd_i16(p);
+        else if ((rt == 0x0E || rt == 0x2E) && (in_b || in_p) && dl >= 2) cd = (uint16_t)rd_i16(p);
+        else if (rt == 0x0F && in_p && dl >= 4) pw = rd_i32(p);
+        else if (rt == 0x21 && in_p && dl >= 2) ptype = rd_i16(p);
+        else if (rt == 0x30 && in_p && dl >= 4) pbe = rd_i32(p);
+        else if (rt == 0x31 && in_p && dl >= 4) pee = rd_i32(p);
+        else if (rt == 0x10 && dl >= 8) {
+            uint32_t np = (uint32_t)(dl / 8);
+            if (in_b && cl == 37 && cd == 0 && np >= 3) {
+                std::vector<Pt2i> poly; poly.reserve(np);
+                for (uint32_t i = 0; i < np; ++i) poly.push_back({rd_i32(p + i*8), rd_i32(p + i*8 + 4)});
+                cells[cur_s].pads.push_back(std::move(poly));
+            } else if (in_p && cl == 37 && cd == 0 && np >= 2) {
+                for (uint32_t i = 0; i < np; ++i) ppts.push_back({rd_i32(p + i*8), rd_i32(p + i*8 + 4)});
+            } else if (in_r) {
+                cr.x0 = rd_i32(p); cr.y0 = rd_i32(p + 4);
+                if (np >= 2) { cr.x1 = rd_i32(p + 8); cr.y1 = rd_i32(p + 12); }
+                if (np >= 3) { cr.x2 = rd_i32(p + 16); cr.y2 = rd_i32(p + 20); }
+            }
+        } else if (rt == 0x11) {
+            if (in_p && cl == 37 && cd == 0 && ppts.size() >= 2 && pw != 0) {
+                double hw = 0.5 * fabs((double)pw);
+                double be = (ptype == 4) ? fabs((double)pbe) : ((ptype == 1 || ptype == 2) ? hw : 0.0);
+                double ee = (ptype == 4) ? fabs((double)pee) : ((ptype == 1 || ptype == 2) ? hw : 0.0);
+                for (size_t i = 0; i + 1 < ppts.size(); ++i) {
+                    double dx = (double)ppts[i+1].x - ppts[i].x, dy = (double)ppts[i+1].y - ppts[i].y;
+                    double len = sqrt(dx*dx + dy*dy); if (len <= 0.0) continue;
+                    double tx = dx/len, ty = dy/len, nx = -ty*hw, ny = tx*hw;
+                    double e0 = (i == 0) ? be : hw, e1 = (i + 2 == ppts.size()) ? ee : hw;
+                    double sx0 = ppts[i].x - tx*e0, sy0 = ppts[i].y - ty*e0;
+                    double sx1 = ppts[i+1].x + tx*e1, sy1 = ppts[i+1].y + ty*e1;
+                    cells[cur_s].pads.push_back({
+                        {(int32_t)llround(sx0 - nx), (int32_t)llround(sy0 - ny)},
+                        {(int32_t)llround(sx1 - nx), (int32_t)llround(sy1 - ny)},
+                        {(int32_t)llround(sx1 + nx), (int32_t)llround(sy1 + ny)},
+                        {(int32_t)llround(sx0 + nx), (int32_t)llround(sy0 + ny)},
+                    });
+                }
+            }
+            if (in_r && !cr.target.empty()) cells[cur_s].refs.push_back(cr);
+            in_b = in_p = in_r = false;
+        }
+        pos += rlen; if (saw_end) break;
+    }
+    if (!saw_end) return false;
+    struct Xf { double a, b, c, d, tx, ty; };
+    auto comp = [](const Xf& p, bool rx, double mag, double ang, double tx, double ty) -> Xf {
+        double rad = ang * 3.14159265358979323846 / 180.0, cs = cos(rad), sn = sin(rad);
+        double la = cs*mag, lb = -sn*(rx?-mag:mag), lc = sn*mag, ld = cs*(rx?-mag:mag);
+        return { p.a*la + p.b*lc, p.a*lb + p.b*ld, p.c*la + p.d*lc, p.c*lb + p.d*ld, p.a*tx + p.b*ty + p.tx, p.c*tx + p.d*ty + p.ty };
+    };
+    double sc = (double)out_dbu_pm / 1000.0;
+    bool depth_exceeded = false;
+    std::function<void(const std::string&, const Xf&, int)> dfs = [&](const std::string& nm, const Xf& xf, int dep) {
+        if (dep > 64) { depth_exceeded = true; return; }
+        auto it = cells.find(nm); if (it == cells.end()) return;
+        for (const auto& poly : it->second.pads) {
+            uint32_t m = (uint32_t)poly.size();
+            if (m >= 2 && poly[0].x == poly[m-1].x && poly[0].y == poly[m-1].y) m--;
+            if (m < 3) continue;
+            uint32_t off = (uint32_t)out_pts.size();
+            int64_t x0 = LLONG_MAX, y0 = LLONG_MAX, x1 = LLONG_MIN, y1 = LLONG_MIN;
+            for (uint32_t i = 0; i < m; ++i) {
+                int64_t gx = llround((xf.a*poly[i].x + xf.b*poly[i].y + xf.tx) * sc);
+                int64_t gy = llround((xf.c*poly[i].x + xf.d*poly[i].y + xf.ty) * sc);
+                out_pts.push_back({(int32_t)gx, (int32_t)gy});
+                x0 = std::min(x0, gx); x1 = std::max(x1, gx); y0 = std::min(y0, gy); y1 = std::max(y1, gy);
+            }
+            int64_t a2 = 0, ox = out_pts[off].x, oy = out_pts[off].y;
+            for (uint32_t i = 0; i < m; ++i) {
+                Pt2i p0 = out_pts[off+i], p1 = out_pts[off+((i+1)%m)];
+                a2 += ((int64_t)p0.x - ox)*((int64_t)p1.y - oy) - ((int64_t)p1.x - ox)*((int64_t)p0.y - oy);
+            }
+            int64_t aa2 = llabs(a2);
+            if (aa2 == 0 || x1 <= x0 || y1 <= y0) { out_pts.resize(off); continue; }
+            out_polys.push_back({off, m, (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1, (aa2 == 2LL*(x1-x0)*(y1-y0)) ? 1u : 0u});
+        }
+        for (const auto& r : it->second.refs) {
+            if (!r.is_aref || (r.cols <= 1 && r.rows <= 1)) dfs(r.target, comp(xf, r.reflect_x, r.mag, r.angle_deg, (double)r.x0, (double)r.y0), dep + 1);
+            else if (r.cols > 0 && r.rows > 0) {
+                double dxc = (double)(r.x1-r.x0)/r.cols, dyc = (double)(r.y1-r.y0)/r.cols, dxr = (double)(r.x2-r.x0)/r.rows, dyr = (double)(r.y2-r.y0)/r.rows;
+                for (int ci=0; ci<r.cols; ++ci) for (int ri=0; ri<r.rows; ++ri)
+                    dfs(r.target, comp(xf, r.reflect_x, r.mag, r.angle_deg, r.x0+ci*dxc+ri*dxr, r.y0+ci*dyc+ri*dyr), dep + 1);
+            }
+        }
+    };
+    Xf id{1,0,0,1,0,0};
+    for (const auto& c : all_c) if (!ref_c.count(c)) dfs(c, id, 0);
+    return !depth_exceeded;
 }
 
 static BBox64 transform_bb(const BBox64& bb, bool reflect_x, double mag, double angle_deg, int64_t tx, int64_t ty) {
@@ -1461,12 +1835,13 @@ static BBox64 compute_cell_bbox(const std::string& name, const std::unordered_ma
 
 static int run_gds(MetalCtx& M, int argc, char** argv) {
     const char* path = argv[2];
-    std::string req_top, req_slot;
+    std::string req_top, req_slot, cob_mask_path;
     bool ws_mode = false;
     for (int a = 3; a < argc; ++a) {
         std::string s = argv[a];
         if (s == "--top" && a + 1 < argc) req_top = argv[++a];
         else if (s == "--slot" && a + 1 < argc) { req_slot = argv[++a]; ws_mode = true; }
+        else if (s == "--cob-mask" && a + 1 < argc) { cob_mask_path = argv[++a]; }
         else if (s == "--wafer-space") ws_mode = true;
     }
     auto t_start = std::chrono::high_resolution_clock::now();
@@ -1539,14 +1914,16 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
                 int64_t bgn_ext = (cur_pt == 4) ? llabs((int64_t)cur_be) : ((cur_pt == 1 || cur_pt == 2) ? hw : 0LL);
                 int64_t end_ext = (cur_pt == 4) ? llabs((int64_t)cur_ee) : ((cur_pt == 1 || cur_pt == 2) ? hw : 0LL);
                 BBox64 path_bb;
+                uint32_t& og_dst = (cd == 0) ? ci.local_path_og_d0 : ci.local_og;
                 if (is_gf180_mask_layer_m(cl, cd) && dbu_pm > 0) {
                     if (((aw * dbu_pm) % 10000LL) != 0 || ((bgn_ext * dbu_pm) % 5000LL) != 0 || ((end_ext * dbu_pm) % 5000LL) != 0)
-                        ci.local_og++;
+                        og_dst++;
                 }
+                if (cd == 0 && (cl == 33 || cl == 35 || cl == 38 || cl == 40 || cl == 41)) ci.local_bv++;
                 for (size_t i = 0; i < cur_ppts.size(); ++i) {
                     int64_t vx = cur_ppts[i].x, vy = cur_ppts[i].y;
                     if (is_gf180_mask_layer_m(cl, cd) && dbu_pm > 0 && (((vx*dbu_pm)%5000LL)!=0 || ((vy*dbu_pm)%5000LL)!=0))
-                        ci.local_og++;
+                        og_dst++;
                     if (cur_ppts.size() == 1) {
                         int64_t pad = std::max(hw, std::max(bgn_ext, end_ext));
                         BBox64 seg_bb;
@@ -1556,7 +1933,14 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
                     } else if (i + 1 < cur_ppts.size()) {
                         int64_t nx = cur_ppts[i+1].x, ny = cur_ppts[i+1].y;
                         int64_t dx = nx - vx, dy = ny - vy, adx = llabs(dx), ady = llabs(dy);
-                        if (is_gf180_mask_layer_m(cl, cd) && adx != 0 && ady != 0 && adx != ady) ci.local_ac++;
+                        if (is_gf180_mask_layer_m(cl, cd)) {
+                            if (adx != 0 && ady != 0 && adx != ady) ci.local_ac++;
+                            else if (adx != 0 && adx == ady && aw > 0 && dbu_pm > 0) {
+                                int64_t doff = llround((double)aw * 0.5 / 1.4142135623730951);
+                                if ((((vx + doff) * dbu_pm) % 5000LL) != 0 || (((vy + doff) * dbu_pm) % 5000LL) != 0)
+                                    og_dst++;
+                            }
+                        }
                         int64_t px = (dy == 0) ? 0 : hw, py = (dx == 0) ? 0 : hw;
                         int64_t tx0 = (i == 0 && dx != 0) ? bgn_ext : 0, ty0 = (i == 0 && dy != 0) ? bgn_ext : 0;
                         int64_t tx1 = (i + 2 == cur_ppts.size() && dx != 0) ? end_ext : 0, ty1 = (i + 2 == cur_ppts.size() && dy != 0) ? end_ext : 0;
@@ -1606,38 +1990,114 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
     uint32_t ref_errs = 0;
     BBox64 top_bb = compute_cell_bbox(det_top, cells, bb_memo, bb_vis, reachable, ref_errs);
 
+    auto pt_in_cell_gr_m = [&](const CellInfo& ci, double px, double py) -> bool {
+        for (uint32_t gp : ci.guard_ring_polys)
+            if (host_pt_in_poly_m(px, py, all_polys[gp], pts)) return true;
+        for (const auto& gb : ci.guard_ring_path_boxes)
+            if (px >= gb.x0 && px <= gb.x1 && py >= gb.y0 && py <= gb.y1) return true;
+        return false;
+    };
+    std::unordered_set<std::string> gr_child_cells;
+    for (int hop = 0; hop < 32; ++hop) {
+        std::unordered_map<std::string, uint32_t> gr_in_cnt, gr_tot_cnt;
+        for (const auto& cname : reachable) {
+            auto it = cells.find(cname); if (it == cells.end()) continue;
+            const CellInfo& ci = it->second;
+            bool parent_is_gr = (gr_child_cells.count(cname) > 0);
+            for (const auto& ref : ci.refs) {
+                gr_tot_cnt[ref.target]++;
+                if (parent_is_gr) { gr_in_cnt[ref.target]++; continue; }
+                if (!ci.has_guard_ring_mk) continue;
+                auto mit = bb_memo.find(ref.target);
+                bool has_bb = (mit != bb_memo.end() && mit->second.valid());
+                auto inst_in = [&](int64_t tx, int64_t ty) -> bool {
+                    if (!has_bb) return pt_in_cell_gr_m(ci, (double)tx, (double)ty);
+                    BBox64 tbb = transform_bb(mit->second, ref.reflect_x, ref.mag, ref.angle_deg, tx, ty);
+                    double xs4[4] = {(double)tbb.x0, (double)tbb.x1, (double)tbb.x0, (double)tbb.x1};
+                    double ys4[4] = {(double)tbb.y0, (double)tbb.y0, (double)tbb.y1, (double)tbb.y1};
+                    for (int c4 = 0; c4 < 4; ++c4) if (!pt_in_cell_gr_m(ci, xs4[c4], ys4[c4])) return false;
+                    return true;
+                };
+                bool all_in = true;
+                if (!ref.is_aref || (ref.cols <= 1 && ref.rows <= 1)) all_in = inst_in(ref.x0, ref.y0);
+                else if (ref.cols > 0 && ref.rows > 0) {
+                    double dxc = (double)(ref.x1 - ref.x0) / ref.cols, dyc = (double)(ref.y1 - ref.y0) / ref.cols;
+                    double dxr = (double)(ref.x2 - ref.x0) / ref.rows, dyr = (double)(ref.y2 - ref.y0) / ref.rows;
+                    int cs[2] = {0, ref.cols - 1}, rs[2] = {0, ref.rows - 1};
+                    for (int ci_i : cs) for (int ri_i : rs)
+                        if (!inst_in(ref.x0 + llround(ci_i*dxc + ri_i*dxr), ref.y0 + llround(ci_i*dyc + ri_i*dyr))) all_in = false;
+                } else all_in = false;
+                if (all_in) gr_in_cnt[ref.target]++;
+            }
+        }
+        size_t prev_sz = gr_child_cells.size();
+        for (const auto& kv : gr_in_cnt) if (kv.second > 0 && kv.second == gr_tot_cnt[kv.first]) gr_child_cells.insert(kv.first);
+        if (gr_child_cells.size() == prev_sz) break;
+    }
+
+    std::unordered_set<std::string> io_pdk_descendants, non_io_reachable;
+    {
+        std::vector<std::string> q;
+        for (const auto& cname : reachable) {
+            if (cname.rfind("gf180mcu_fd_io__", 0) == 0) {
+                io_pdk_descendants.insert(cname);
+                q.push_back(cname);
+            }
+        }
+        for (size_t qi = 0; qi < q.size(); ++qi) {
+            auto itc = cells.find(q[qi]);
+            if (itc == cells.end()) continue;
+            for (const auto& r : itc->second.refs) {
+                if (io_pdk_descendants.insert(r.target).second) q.push_back(r.target);
+            }
+        }
+        std::vector<std::string> nq;
+        if (!det_top.empty() && det_top.rfind("gf180mcu_fd_io__", 0) != 0) {
+            non_io_reachable.insert(det_top);
+            nq.push_back(det_top);
+        }
+        for (size_t qi = 0; qi < nq.size(); ++qi) {
+            auto itc = cells.find(nq[qi]);
+            if (itc == cells.end()) continue;
+            for (const auto& r : itc->second.refs) {
+                if (r.target.rfind("gf180mcu_fd_io__", 0) == 0) continue;
+                if (non_io_reachable.insert(r.target).second) nq.push_back(r.target);
+            }
+        }
+    }
+
     std::vector<PolyMeta> polys; polys.reserve(all_polys.size());
     std::map<uint32_t, uint64_t> lhist;
-    uint32_t sref_og = 0, path_ac = 0, bad_x = 0;
+    uint32_t sref_og = 0, path_ac = 0, bad_x = 0, path_bv = 0;
     for (const auto& cname : reachable) {
         auto it = cells.find(cname); if (it == cells.end()) continue;
         const CellInfo& ci = it->second;
-        sref_og += ci.local_og; path_ac += ci.local_ac; bad_x += ci.local_badx;
+        bool is_pdk_cor = ws_mode && io_pdk_descendants.count(cname) && !non_io_reachable.count(cname) &&
+                          (cname == "3LM_METAL_RAIL" || cname == "POWER_RAIL_COR" ||
+                           cname == "POWER_RAIL_COR_0" || cname == "POWER_RAIL_COR_1");
+        sref_og += ci.local_og + (is_pdk_cor ? 0u : ci.local_path_og_d0); path_ac += ci.local_ac; bad_x += ci.local_badx; path_bv += ci.local_bv;
         for (const auto& kv : ci.lhist) lhist[kv.first] += kv.second;
-        uint16_t base_cf = 0u;
-        if (ws_mode && (cname == "3LM_METAL_RAIL" || cname == "POWER_RAIL_COR" ||
-                        cname == "POWER_RAIL_COR_0" || cname == "POWER_RAIL_COR_1")) {
-            base_cf |= 2u;
-        }
         for (uint32_t pi : ci.poly_indices) {
             PolyMeta pm = all_polys[pi];
-            uint16_t pf = base_cf;
-            if (ci.has_guard_ring_mk && pm.dtype == 0 &&
+            uint16_t pf = (is_pdk_cor && pm.dtype == 0) ? 2u : 0u;
+            if ((ci.has_guard_ring_mk || gr_child_cells.count(cname)) && pm.dtype == 0 &&
                 (pm.layer == 33 || pm.layer == 35 || pm.layer == 38 || pm.layer == 40 || pm.layer == 41) &&
                 pm.n_pts >= 3) {
-                int64_t vx0 = LLONG_MAX, vy0 = LLONG_MAX, vx1 = LLONG_MIN, vy1 = LLONG_MIN;
-                for (uint32_t k = 0; k < pm.n_pts; ++k) {
-                    int64_t x = pts[pm.pt_off + k].x, y = pts[pm.pt_off + k].y;
-                    if (x < vx0) vx0 = x; if (x > vx1) vx1 = x;
-                    if (y < vy0) vy0 = y; if (y > vy1) vy1 = y;
+                bool in_gr = (gr_child_cells.count(cname) > 0);
+                if (!in_gr) {
+                    int64_t vx0 = LLONG_MAX, vy0 = LLONG_MAX, vx1 = LLONG_MIN, vy1 = LLONG_MIN;
+                    for (uint32_t k = 0; k < pm.n_pts; ++k) {
+                        int64_t x = pts[pm.pt_off + k].x, y = pts[pm.pt_off + k].y;
+                        if (x < vx0) vx0 = x; if (x > vx1) vx1 = x;
+                        if (y < vy0) vy0 = y; if (y > vy1) vy1 = y;
+                    }
+                    double vcx = 0.5 * (double)(vx0 + vx1), vcy = 0.5 * (double)(vy0 + vy1);
+                    for (uint32_t gp : ci.guard_ring_polys)
+                        if (host_pt_in_poly_m(vcx, vcy, all_polys[gp], pts)) { in_gr = true; break; }
+                    if (!in_gr)
+                        for (const auto& gb : ci.guard_ring_path_boxes)
+                            if (vcx >= gb.x0 && vcx <= gb.x1 && vcy >= gb.y0 && vcy <= gb.y1) { in_gr = true; break; }
                 }
-                double vcx = 0.5 * (double)(vx0 + vx1), vcy = 0.5 * (double)(vy0 + vy1);
-                bool in_gr = false;
-                for (uint32_t gp : ci.guard_ring_polys)
-                    if (host_pt_in_poly_m(vcx, vcy, all_polys[gp], pts)) { in_gr = true; break; }
-                if (!in_gr)
-                    for (const auto& gb : ci.guard_ring_path_boxes)
-                        if (vcx >= gb.x0 && vcx <= gb.x1 && vcy >= gb.y0 && vcy <= gb.y1) { in_gr = true; break; }
                 if (in_gr) pf |= 1u;
             }
             pm.flags = pf;
@@ -1656,7 +2116,7 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
     if (ws_mode) {
         if (dbu_pm != 1000) { fprintf(stderr, "[CheckSize FAIL] DBU != 1nm\n"); ws_errs++; }
         if (top_bb.valid() && (top_bb.x0 != 0 || top_bb.y0 != 0)) { fprintf(stderr, "[CheckSize FAIL] Origin != (0,0)\n"); ws_errs++; }
-        if (lcnt(82, 0) > 0 || lcnt(53, 0) > 0 || lcnt(24, 0) > 0 || lcnt(96, 0) > 0) {
+        if (lcnt(82, 0) > 0 || lcnt(53, 0) > 0 || lcnt(24, 0) > 0 || lcnt(96, 1) > 0 || lcnt(96, 0) > 0) {
             fprintf(stderr, "[Layer FAIL] Forbidden wafer.space layer present\n"); ws_errs++;
         }
         if (lcnt(167, 5) == 0) { fprintf(stderr, "[Layer FAIL] Missing GUARD_RING_MK (167/5)\n"); ws_errs++; }
@@ -1700,12 +2160,53 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
     double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_start).count();
     h_og += sref_og;
     h_ac += path_ac + bad_x;
+    h_bv += path_bv;
+
+    uint32_t cob_errs = 0, cob_pads = 0;
+    if (!cob_mask_path.empty()) {
+        int64_t mdbu = 1000, cdbu = 1000;
+        std::vector<MetalPadPoly> mpolys, cpolys; std::vector<Pt2i> mpts, cpts;
+        if (!metal_extract_flat_pads(cob_mask_path.c_str(), mdbu, mpolys, mpts) || mpolys.empty()) {
+            fprintf(stderr, "[CheckPadMask FAIL] Cannot read CoB mask %s\n", cob_mask_path.c_str()); ws_errs++;
+        } else if (!metal_extract_flat_pads(path, cdbu, cpolys, cpts)) {
+            fprintf(stderr, "[CheckPadMask FAIL] Failed to flatten PAD(37/0)\n"); ws_errs++;
+        } else {
+            cob_pads = (uint32_t)mpolys.size();
+            if (cpolys.empty()) { cob_errs = cob_pads; }
+            else {
+                id<MTLComputePipelineState> pcob = M.pipe("cob_mask_kernel");
+                id<MTLBuffer> bmp = metal_buf_bytes(M.dev, mpolys.data(), mpolys.size()*sizeof(MetalPadPoly), "cob.mp");
+                id<MTLBuffer> bmx = metal_buf_bytes(M.dev, mpts.data(), std::max<size_t>(1, mpts.size())*sizeof(Pt2i), "cob.mx");
+                id<MTLBuffer> bcp = metal_buf_bytes(M.dev, cpolys.data(), cpolys.size()*sizeof(MetalPadPoly), "cob.cp");
+                id<MTLBuffer> bcx = metal_buf_bytes(M.dev, cpts.data(), std::max<size_t>(1, cpts.size())*sizeof(Pt2i), "cob.cx");
+                id<MTLBuffer> bu  = metal_buf_len(M.dev, 8, "cob.u"); memset([bu contents], 0, 8);
+                uint32_t cnts[2] = {cob_pads, (uint32_t)cpolys.size()};
+                id<MTLCommandBuffer> cb = [M.q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pcob];
+                [enc setBuffer:bmp offset:0 atIndex:0]; [enc setBuffer:bmx offset:0 atIndex:1];
+                [enc setBuffer:bcp offset:0 atIndex:2]; [enc setBuffer:bcx offset:0 atIndex:3];
+                [enc setBytes:cnts length:8 atIndex:4]; [enc setBuffer:bu offset:0 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(cob_pads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; metal_commit_check(cb, "cob_mask");
+                uint32_t* hbu = (uint32_t*)[bu contents];
+                cob_errs = hbu[0];
+                if (hbu[1] > 0) {
+                    fprintf(stderr, "[CheckPadMask ERROR] CoB mask complexity exceeded GPU fixed buffer (%u overflowed)\n", hbu[1]);
+                    return 1;
+                }
+            }
+            if (cob_errs > 0) {
+                fprintf(stderr, "[CheckPadMask FAIL] %u/%u CoB mask pads uncovered\n", cob_errs, cob_pads);
+                ws_errs += cob_errs;
+            }
+        }
+    }
 
     printf("==============================================================================\n");
     printf("  IronGPU-GDSAudit (Apple Silicon Metal): ZERO-DEP RAW GDSII AUDITOR\n");
     printf("  GPU Device: %s (Unified Memory)\n", [[M.dev name] UTF8String]);
-    printf("  Raw GDSII:  %.1f MB | DBU=%.3f nm | %zu polys | %u paths | Top: %s (ws_errs=%u)\n",
-           fsz/1e6, dbu_pm/1000.0, polys.size(), n_paths, det_top.c_str(), ws_errs);
+    printf("  Raw GDSII:  %.1f MB | DBU=%.3f nm | %zu polys | %u paths | Top: %s | CoBMask=%u/%u (ws_errs=%u)\n",
+           fsz/1e6, dbu_pm/1000.0, polys.size(), n_paths, det_top.c_str(), cob_pads - cob_errs, cob_pads, ws_errs);
     printf("  Timings:    Disk+Parse=%.1f ms | Metal GPU=%.3f ms | TOTAL=%.1f ms!\n", parse_ms, gpu_ms, tot_ms);
     printf("  [1] Zero-Area: %u | [2] Off-Grid 5nm: %u | [3] Non-45/Xform: %u | [4] Bad Via: %u\n", h_za, h_og, h_ac, h_bv);
     printf("==============================================================================\n");
@@ -1716,28 +2217,34 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
             printf("Usage:\n"
-                   "  %s gds     <chip_top.gds>\n"
-                   "  %s drc     <edges_dir>\n"
-                   "  %s viadrc  <vias_dir>\n"
-                   "  %s enclose <vias_dir> <edges_dir>\n"
-                   "  %s antenna <antenna_v2.bin>\n"
-                   "  %s lvs     <lvs.bin>\n",
-                   argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                   "  %s gds        <chip_top.gds> [--top NAME] [--slot SLOT] [--cob-mask MASK.gds] [--wafer-space]\n"
+                   "  %s drc        <edges_dir> [--require-all-layers]\n"
+                   "  %s drc_engine <deck_file> <layers_dir> [--vias-dir DIR] [--allow-missing-layers]\n"
+                   "  %s viadrc     <vias_dir> [--require-all-layers]\n"
+                   "  %s enclose    <vias_dir> <edges_dir> [--require-all-layers]\n"
+                   "  %s density    <edges_dir> [--official-only]\n"
+                   "  %s antenna    <antenna_v2.bin>\n"
+                   "  %s antenna3d  <antenna_3d.bin>\n"
+                   "  %s lvs        <lvs.bin>\n",
+                   argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 1;
         }
         MetalCtx M = init_metal();
         std::string mode = argv[1];
         bool require_all = false;
         for (int a = 3; a < argc; ++a) if (std::string(argv[a]) == "--require-all-layers") require_all = true;
-        if (mode == "lvs")     return run_lvs(M, argv[2]);
-        if (mode == "antenna") return run_antenna(M, argv[2]);
-        if (mode == "drc")     return run_drc(M, argv[2], require_all);
-        if (mode == "viadrc")  return run_viadrc(M, argv[2], require_all);
+        if (mode == "lvs")        return run_lvs(M, argv[2]);
+        if (mode == "antenna")    return run_antenna(M, argv[2]);
+        if (mode == "antenna3d")  return run_antenna3d(M, argv[2]);
+        if (mode == "density")    return run_density(M, argc, argv);
+        if (mode == "drc_engine") return run_drc_engine(M, argc, argv);
+        if (mode == "drc")        return run_drc(M, argv[2], require_all);
+        if (mode == "viadrc")     return run_viadrc(M, argv[2], require_all);
         if (mode == "enclose") {
             if (argc < 4) { fprintf(stderr, "Usage: %s enclose <vias_dir> <edges_dir> [--require-all-layers]\n", argv[0]); return 1; }
             return run_enclose(M, argv[2], argv[3], require_all);
         }
-        if (mode == "gds")     return run_gds(M, argc, argv);
+        if (mode == "gds")        return run_gds(M, argc, argv);
         fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
         return 1;
     }

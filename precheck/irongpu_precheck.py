@@ -84,6 +84,7 @@ def main():
     ap.add_argument("--top", default="chip_top", help="Expected top-level GDSII cell name")
     ap.add_argument("--prefix", default="rev27")
     ap.add_argument("--slot", default="1x0p5", choices=sorted(SLOTS.keys()))
+    ap.add_argument("--cob-mask", default=None, help="Optional golden CoB mask GDSII for CheckPadMask")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--backend", default="auto", choices=["auto", "hip", "cuda", "metal"])
     ap.add_argument("--allow-stale", action="store_true", help="Allow extracted artifacts older than chip_top.gds/spice/verilog")
@@ -155,42 +156,60 @@ def main():
     deck_path = args.deck or os.path.join(repo_root, "decks", "gf180mcuD_5lm_11k.deck")
 
     ok1, ms1, info1 = check_def_geometry(def_path, args.slot)
+    ctx_dir = os.path.join(d, f"{px}_gf180_layers")
+    has_ctx = os.path.isdir(ctx_dir)
+    drc_dir = ctx_dir if has_ctx else os.path.join(d, f"{px}_edges_dir")
+    dens_dir = ctx_dir if has_ctx else os.path.join(d, f"{px}_edges_dir")
+    cob_args = ["--cob-mask", args.cob_mask] if args.cob_mask else []
+    raw_stages = []
     if backend == "metal":
         mb = os.path.join(g, "irongpu_metal")
-        stages = [
-            (" 2/7", "Raw GDSII + wafer.space Audit",        [mb, "gds", gds_path, "--top", args.top, "--slot", args.slot, "--wafer-space"]),
-            (" 3/7", "10-Layer FEOL+BEOL Euclidean DRC v2",   [mb, "drc", os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]),
-            (" 4/7", "5-Layer Contact + Via1-4 DRC",          [mb, "viadrc", os.path.join(d, f"{px}_vias_dir"), "--require-all-layers"]),
-            (" 5/7", "9-Rule 3D Via-in-Metal Enclosure",      [mb, "enclose", os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]),
-            (" 6/7", "Diode-Clamped 3D Plasma Antenna v2",    [mb, "antenna", os.path.join(d, f"{px}_antenna_v2.bin")]),
-            (" 7/7", "Exact IR+WL Graph LVS Verifier",        [mb, "lvs", os.path.join(d, f"{px}_lvs_mosfet.bin")]),
-        ]
+        vias_dir_arg = drc_dir if has_ctx else os.path.join(d, f"{px}_vias_dir")
+        mdrc_cmd = [mb, "drc_engine", deck_path, drc_dir, "--vias-dir", vias_dir_arg]
+        if has_ctx:
+            mdrc_cmd.append("--require-nets")
+        if args.allow_partial_deck:
+            mdrc_cmd.append("--allow-missing-layers")
+        raw_stages.append(("Raw GDSII + wafer.space Audit", [mb, "gds", gds_path, "--top", args.top, "--slot", args.slot, "--wafer-space"] + cob_args))
+        if not has_ctx:
+            # Legacy fallback when contextual *_gf180_layers extraction is absent
+            raw_stages.append(("10-Layer FEOL+BEOL Euclidean DRC v2", [mb, "drc", os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]))
+        raw_stages.append(("Declarative 486-Rule GF180MCU DRC", mdrc_cmd))
+        if not has_ctx:
+            raw_stages.append(("5-Layer Contact + Via1-4 DRC", [mb, "viadrc", os.path.join(d, f"{px}_vias_dir"), "--require-all-layers"]))
+            raw_stages.append(("9-Rule 3D Via-in-Metal Enclosure", [mb, "enclose", os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]))
+        raw_stages.append(("7-Layer Green's-Theorem CMP Density", [mb, "density", dens_dir, "--wafer-space"]))
+        if not args.allow_antenna_v2:
+            raw_stages.append(("Bottom-Up 11-Stage 3D Plasma Antenna", [mb, "antenna3d", os.path.join(d, f"{px}_antenna_3d.bin")]))
+        else:
+            raw_stages.append(("Diode-Clamped 3D Plasma Antenna v2", [mb, "antenna", os.path.join(d, f"{px}_antenna_v2.bin")]))
+        raw_stages.append(("Exact IR+WL Graph LVS Verifier", [mb, "lvs", os.path.join(d, f"{px}_lvs_mosfet.bin")]))
     else:
-        ctx_dir = os.path.join(d, f"{px}_gf180_layers")
-        drc_dir = ctx_dir if os.path.isdir(ctx_dir) else os.path.join(d, f"{px}_edges_dir")
+        vias_dir_arg = drc_dir if has_ctx else os.path.join(d, f"{px}_vias_dir")
         drc_cmd = [os.path.join(g, "irongpu_drc_engine"), deck_path, drc_dir, "--gpu", gid,
-                   "--vias-dir", os.path.join(d, f"{px}_vias_dir")]
+                   "--vias-dir", vias_dir_arg]
+        if has_ctx:
+            drc_cmd.append("--require-nets")
         if args.allow_partial_deck:
             drc_cmd.append("--allow-missing-layers")
-        ant3_bin = os.path.join(d, f"{px}_antenna_3d.bin")
-        ant3_exe = os.path.join(g, "irongpu_antenna_3d")
+        raw_stages.append(("Raw GDSII + wafer.space Audit", [os.path.join(g, "irongpu_gds_audit"), gds_path, "--gpu", gid, "--top", args.top, "--slot", args.slot, "--wafer-space"] + cob_args))
+        if not has_ctx:
+            # Legacy fallback when contextual *_gf180_layers extraction is absent
+            raw_stages.append(("10-Layer FEOL+BEOL Euclidean DRC v2", [os.path.join(g, "irongpu_drc_v2"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]))
+        raw_stages.append(("Declarative 486-Rule GF180MCU DRC", drc_cmd))
+        if not has_ctx:
+            raw_stages.append(("5-Layer Contact + Via1-4 DRC", [os.path.join(g, "irongpu_viadrc"), os.path.join(d, f"{px}_vias_dir"), gid, "--require-all-layers"]))
+            raw_stages.append(("9-Rule 3D Via-in-Metal Enclosure", [os.path.join(g, "irongpu_enclose"), os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]))
+        raw_stages.append(("7-Layer Green's-Theorem CMP Density", [os.path.join(g, "irongpu_density"), dens_dir, gid, "--wafer-space"]))
         if not args.allow_antenna_v2:
-            ant_stage = (" 8/11", "Bottom-Up 11-Stage 3D Plasma Antenna", [ant3_exe, ant3_bin, gid])
+            raw_stages.append(("Bottom-Up 11-Stage 3D Plasma Antenna", [os.path.join(g, "irongpu_antenna_3d"), os.path.join(d, f"{px}_antenna_3d.bin"), gid]))
         else:
-            ant_stage = (" 8/11", "Diode-Clamped 3D Plasma Antenna v2",   [os.path.join(g, "irongpu_antenna_v2"), os.path.join(d, f"{px}_antenna_v2.bin"), gid])
-        stages = [
-            (" 2/11", "Raw GDSII + wafer.space Audit",        [os.path.join(g, "irongpu_gds_audit"), gds_path, "--gpu", gid, "--top", args.top, "--slot", args.slot, "--wafer-space"]),
-            (" 3/11", "10-Layer FEOL+BEOL Euclidean DRC v2",  [os.path.join(g, "irongpu_drc_v2"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]),
-            (" 4/11", "Declarative Foundry DRC Engine",       drc_cmd),
-            (" 5/11", "5-Layer Contact + Via1-4 DRC",         [os.path.join(g, "irongpu_viadrc"), os.path.join(d, f"{px}_vias_dir"), gid, "--require-all-layers"]),
-            (" 6/11", "9-Rule 3D Via-in-Metal Enclosure",     [os.path.join(g, "irongpu_enclose"), os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]),
-            (" 7/11", "7-Layer Green's-Theorem CMP Density",  [os.path.join(g, "irongpu_density"), os.path.join(d, f"{px}_edges_dir"), gid]),
-            ant_stage,
-            (" 9/11", "Exact IR+WL Graph LVS Verifier",       [os.path.join(g, "irongpu_lvs"), os.path.join(d, f"{px}_lvs_mosfet.bin"), gid]),
-            ("10/11", "M1-M5 Capacitive Crosstalk & RO Lock", [os.path.join(g, "irongpu_xtalk"), os.path.join(d, f"{px}_xtalk.bin"), gid]),
-            ("11/11", "40K-Node 2D Power-Grid IR-Drop PDE",   [os.path.join(g, "irongpu_ir"), os.path.join(d, f"{px}_em.json"), gid]),
-        ]
-    n_stages = 1 + len(stages)
+            raw_stages.append(("Diode-Clamped 3D Plasma Antenna v2", [os.path.join(g, "irongpu_antenna_v2"), os.path.join(d, f"{px}_antenna_v2.bin"), gid]))
+        raw_stages.append(("Exact IR+WL Graph LVS Verifier", [os.path.join(g, "irongpu_lvs"), os.path.join(d, f"{px}_lvs_mosfet.bin"), gid]))
+        raw_stages.append(("M1-M5 Capacitive Crosstalk & RO Lock", [os.path.join(g, "irongpu_xtalk"), os.path.join(d, f"{px}_xtalk.bin"), gid]))
+        raw_stages.append(("40K-Node 2D Power-Grid IR-Drop PDE", [os.path.join(g, "irongpu_ir"), os.path.join(d, f"{px}_em.json"), gid]))
+    n_stages = 1 + len(raw_stages)
+    stages = [(f"{i:2d}/{n_stages}", lbl, cmd) for i, (lbl, cmd) in enumerate(raw_stages, start=2)]
     print(f"  [ 1/{n_stages}] Slot & CoB Padframe Geometry         {'PASS' if ok1 else 'FAIL'}  ({ms1:6.1f} ms) | {info1}")
 
     all_ok = ok1
@@ -230,8 +249,14 @@ def main():
             all_ok = False
 
     n_stages = 1 + len(stages)
+    if all_ok and args.allow_partial_deck:
+        vstr = f"PARTIAL PASS ({n_stages}/{n_stages} stages; --allow-partial-deck enabled)"
+    elif all_ok:
+        vstr = f"ALL {n_stages}/{n_stages} PRE-FLIGHT STAGES PASS"
+    else:
+        vstr = "FAILED"
     print("==============================================================================")
-    print(f"  IronGPU-Precheck v2 VERDICT: {'ALL ' + str(n_stages) + '/' + str(n_stages) + ' PRE-FLIGHT STAGES PASS' if all_ok else 'FAILED'}")
+    print(f"  IronGPU-Precheck v2 VERDICT: {vstr}")
     print(f"  TOTAL GPU KERNEL TIME: {gpu_ms_sum:.2f} ms (run official KLayout/Magic/Netgen for final tapeout gate)")
     print("==============================================================================")
     sys.exit(0 if all_ok else 1)

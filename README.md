@@ -21,29 +21,29 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 
 ---
 
-## Verified 3-Vendor Benchmarks (`IronSE-02` Rev 2.7 Golden: `139.9 MB` GDSII, `23.68M` Edges, `24.54M` Vias, `1.33M` MOSFETs)
+## Verified 3-Vendor Benchmarks (`IronSE-02` Rev 2.7 Golden: `139.9 MB` GDSII, `486` GF180MCU Rules, `32.85M` Antenna Islands, `1.33M` MOSFETs)
 
-| Engine | Workload | AMD R9700 (`HIP`) | NVIDIA DGX Spark `GB10` (`CUDA`) | Apple M5 Max (`Metal 4`) |
-| :--- | :--- | :---: | :---: | :---: |
-| **`irongpu_gds_audit`** | Zero-dep `139.9 MB` raw GDSII + `wafer.space` CheckTopLevel/CheckSize/Forbidden/Required/OFFGRID/ACUTE | `147–348 ms` (`1.2–1.4 ms` GPU, `0` err) | Verified (`50/50` suite) | **`70.6 ms`** (`4.7 ms` GPU) |
-| **`irongpu_drc_v2`** | 10-layer FEOL+BEOL Euclidean polygon-edge DRC (`23.68M` edges; catches 70.7nm corner necks, bowties & 45° strips/V-notches) | `219.31 ms` (`0` vios) | Verified (`50/50` suite) | `43.70 ms` (`33/33` suite) |
-| **`irongpu_drc_engine`** | **Foundry-agnostic 13-primitive GPU DRC engine** (`109` GF180MCU rules + SKY130 sample: `WIDTH`, `SPACE`, exact O(1)-sweep + 45° `WIDE_SPACE >10 µm`, `MIN_AREA`, per-loop `MIN_HOLE_AREA`, 2D cell-center `MAX_WIDTH`, 0nm-touching `SEPARATION`, `ENCLOSING`, `EXACT_EOL_ENCLOSING`, symmetric `FORBIDDEN_OVERLAP`, symmetric `≥4×4 VIA_ARRAY`, exact continuous-sweep well-isolated `MAX_TAP_DIST`, `DIFF_NET_SPACE`) | **`492.95 ms`** (`50/50` + `29/29` KLayout parity) | Verified (`50/50` suite) | — (HIP/CUDA) |
-| **`irongpu_viadrc`** | 5-layer Contact + Via1–4 cut size & order-independent spacing (`24.54M` cuts) | **`8.18 ms`** (`0` vios) | Verified (`50/50` suite) | Native Metal 4 (`33/33` suite) |
-| **`irongpu_enclose`** | 9-rule 3D Via-in-Metal enclosure + 5-point corner containment + exact diagonal V-notch clearance (`24.54M` cuts) | `122.39 ms` (`0` vios) | Verified (`50/50` suite) | Native Metal 4 (`33/33` suite) |
-| **`irongpu_density`** | 7-layer Green's-Theorem exact scanline + diagonal trapezoid CMP density (`DCF.1a/1b`, `PL.8`, `M1–5`) | **`47.30 ms`** (`7/7` global) | Verified (`50/50` suite) | — (HIP/CUDA) |
-| **`irongpu_antenna_3d`** | **Bottom-up 11-stage race-free GPU Union-Find 3D plasma antenna** (`extract_antenna_3d.py`, `ANT.1`, `ANT.8`, `ANT.16_i/ii`, `0.54/1.19 µm`, `mf=2/15`) | Verified (`50/50` + `29/29` KLayout parity) | Verified (`50/50` suite) | — (HIP/CUDA) |
-| **`irongpu_antenna_v2`** | Diode-clamped GF180MCU ANT.16 (`68,119` routed nets, `362` diodes, `{0.54×4, 1.19} µm`) | **`0.97 ms`** | Verified (`50/50` suite) | **`2.77 ms`** |
-| **`irongpu_lvs`** | **3-State Exact GPU LVS Verifier** (`0`=proved bijection, `2`=mismatch, `3`=inconclusive; 16-round WL + full-chip O(N) twin collapse + IR backtracking + IO macro/ANSI bus/bus-assign port pinning) | **`12.40 ms`** (`0` diff) | Verified (`50/50` suite) | **`20.43 ms`** (`33/33` suite) |
-| **`irongpu_fuzz`** | Post-route gate-level fuzzing (`4×` AMD R9700 multi-GPU peak) | **`7.07T` gate-evals/s** | Supported (`CUDA`) | — |
-| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + Round 1–5 P0/P1 fault injection + 21 SPICE/Verilog LVS mutations) | **`50 / 50 PASS`** | **`50 / 50 PASS`** | **`33 / 33 PASS`** |
-| **KLayout Parity Suite** | `tests/test_klayout_parity.py` vs official `ghcr.io/wafer-space/gf180mcu-precheck:latest` (strict `rc=0/2`) | **`29 / 29 EXACT MATCH`** | Supported (w/ container) | — |
+| Engine | Workload | AMD ROCm (`HIP`) | NVIDIA DGX Spark `GB10` (`CUDA 13.0`) | Apple M5 Max (`Metal 4`) | Official KLayout CPU |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`irongpu_gds_audit`** | Zero-dep `139.9 MB` raw GDSII + `wafer.space` CheckTopLevel/CheckSize/CoB Mask (`73/73`)/Forbidden/Required/OFFGRID/ACUTE | **`1.72 ms`** GPU (`375 ms` total, `0/0/0/0`) | Verified (`61/61` suite) | **`70.6 ms`** (`4.7 ms` GPU, `61/61` suite) | `PASS` |
+| **`irongpu_drc_engine`** | **Full 100%-parity 486-rule `gf180mcuD` (5LM/11K/MIM-B) declarative GPU DRC engine** (`24` primitives, 32-bit electrical nets `--require-nets`, exact `WIDE_SPACE >10 µm`, 45° `MAX_WIDTH`, `VIA_ARRAY`, geodesic `MAX_TAP_DIST`, `DIFF_NET_SPACE/SEP`, `SAME_NET_SPACE/SEP`, `EXACT_EOL_ENCLOSING`, `EXACT_DIM`) | **`25.76 s`** GPU (**`486/486 CLEAN`, `0` vios**) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `95m 24s` (`5,724 s`, **222× slower**) |
+| **`irongpu_density`** | 7-layer Green's-Theorem exact scanline + diagonal trapezoid CMP density + `228` 400×400 µm windows + `DCF.1a` 20×20 µm unfilled COMP gaps | **`248.51 ms`** GPU (`7/7` + `DCF.1a=0`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `4m 52s` (`292 s`, **1,175× slower**) |
+| **`irongpu_antenna_3d`** | **Bottom-up 11-stage race-free GPU Union-Find 3D plasma antenna** (`32,855,172` islands, `52,603,915` links, `ANT.1`, `ANT.8`, `ANT.16_i/ii/iii`, MIM-B split Via4, `0.54/1.19 µm`, `mf=2/15`) | **`330.03 ms`** GPU (`0` vios `CLEAN`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `13m 42s` (`822 s`, **2,491× slower**) |
+| **`irongpu_drc_v2` / `viadrc` / `enclose`** | Fast standalone 10-layer Euclidean DRC (`23.68M` edges), 5-layer Via DRC (`24.54M` cuts), 9-rule 3D Via-in-Metal enclosure | `219 ms` / `8.2 ms` / `122 ms` | Verified (`61/61` suite) | `43.7 ms` (`61/61` suite) | — |
+| **`irongpu_lvs`** | **3-State Exact GPU LVS Verifier** (`0`=proved bijection, `2`=mismatch, `3`=inconclusive; 16-round WL + full-chip O(N) twin collapse + IR backtracking + IO macro/ANSI bus/bus-assign port pinning) | **`12.40 ms`** (`0` diff) | Verified (`61/61` suite) | **`20.43 ms`** (`61/61` suite) | Netgen LVS |
+| **`irongpu_fuzz`** | Post-route gate-level fuzzing (`4×` AMD R9700 multi-GPU peak) | **`7.07T` gate-evals/s** | Supported (`CUDA`) | — | — |
+| **Total GPU Signoff Kernel Time** | Live `139.9 MB` Rev 2.7 golden tapeout (GDS Audit + 486-Rule DRC + 7-Layer Density/`DCF.1a` + 3D 11-Stage Antenna) | **`26.35 s`** (**`260×` speedup**) | Full CUDA parity | Full Metal 4 parity | **`113m 58s` (`6,838 s`)** |
+| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + Round 1–5 + 3-engine Round 1–3 audit regressions + 21 SPICE/Verilog LVS mutations) | **`61 / 61 PASS`** | **`61 / 61 PASS`** | **`61 / 61 PASS`** | — |
+| **KLayout Parity Suite** | `tests/test_klayout_parity.py` vs official `ghcr.io/wafer-space/gf180mcu-precheck:latest` (strict `rc=0/2`) | **`111 / 111 EXACT MATCH` + `9 / 9 UPSTREAM BUGS PROVED` (`120/120`)** | Supported (w/ container) | — | Official reference |
+
+> **Upstream CPU Deck Bugs Fixed:** During the 100% parity audit of all 41 official GF180MCU Ruby rule decks, we identified and fixed **25 grouped functional defect classes (38+ rules)** in the upstream CPU decks (9 live-verified against the official container in `tests/test_klayout_parity.py`). See [`docs/UPSTREAM_GF180_BUGS.md`](docs/UPSTREAM_GF180_BUGS.md) for the complete file/line catalog.
 
 ---
 
 ## Tool Inventory (30 GPU Engines + Extractors + Orchestrator)
 
 ### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`)
-- **`irongpu_drc_engine`** — **Foundry-agnostic declarative GPU DRC engine** reading external `.deck` rule files (`decks/gf180mcuD_5lm_11k.deck` with 109 official GF180MCU rules; `decks/sky130A_sample.deck` for SkyWater SKY130). Executes 13 reusable GPU primitives (`WIDTH`, `SPACE`, `WIDE_SPACE >10 µm`, `MIN_AREA`, per-loop `MIN_HOLE_AREA`, `MAX_WIDTH`, `SEPARATION`, `ENCLOSING`, `EXACT_EOL_ENCLOSING`, symmetric `FORBIDDEN_OVERLAP`, connected-component `≥4×4 VIA_ARRAY`, multi-sample `MAX_TAP_DIST`, `DIFF_NET_SPACE`) with fail-closed missing-layer enforcement and per-layer VRAM spatial-hash caching.
+- **`irongpu_drc_engine`** — **Foundry-agnostic declarative GPU DRC engine** reading external `.deck` rule files (`decks/gf180mcuD_5lm_11k.deck` with **486 official GF180MCU rules** achieving 100% parity with all 41 official `gf180mcuD` decks; `decks/sky130A_sample.deck` for SkyWater SKY130). Executes **24 reusable GPU primitives** across AMD HIP, NVIDIA CUDA, and Apple Silicon Metal 4 (`WIDTH`, `SPACE`, `NOTCH`, `WIDE_SPACE >10 µm`, `MIN_AREA`, `MAX_AREA`, per-loop `MIN_HOLE_AREA`, `MAX_WIDTH`, `EXACT_DIM`, `SEPARATION`, `ENCLOSING`, `ENCLOSING_EDGE`, `EXACT_EOL_ENCLOSING`, `OVERLAP_MIN`, `EXTENSION`, `FORBIDDEN_OVERLAP`, `SAME_NET_SPACE`, `DIFF_NET_SPACE`, `SAME_NET_SEP`, `DIFF_NET_SEP`, `SAME_NET_OVERLAP`, `DIFF_NET_OVERLAP`, `VIA_ARRAY`, `MAX_TAP_DIST`, `MAX_EDGE_LEN`, `NON_EMPTY`) with fail-closed missing-layer and `--require-nets` enforcement and per-layer VRAM spatial-hash caching.
 - **`irongpu_gds_audit`** — Zero-dependency native C++17 + GPU raw binary GDSII stream auditor (`--top`, `--slot`, `--wafer-space`): exact `CheckTopLevel` single top-cell check, recursive `SREF`/`AREF`/`STRANS`/`ANGLE` hierarchical `CheckSize` (`origin=(0,0)` & exact slot `W×H`), forbidden/required `wafer.space` layers (`Via5`, `MetalTop`, `ESD`, `FuseWindow_D`, `GUARD_RING_MK`), picometer-exact `5 nm` manufacturing grid including SREF/AREF placements, origin-shifted zero-area polygons, exact GF180MCU `geom.rb` non-45° angle enforcement, and exact rectangular Contact/Via1–4 cut shapes.
 - **`irongpu_antenna_3d`** — **Bottom-up 11-stage GPU Union-Find 3D plasma antenna verifier** modeling exact fabrication order (`Poly2 -> Contact -> M1 -> Via1 -> ... -> M5`, `ANT.1`, `ANT.8`, `ANT.16_i/ii`, `mf=2` thin 3.3V gate & `mf=15` thick 5V gate) — catches floating lower metal even when a protection diode attaches on a higher metal layer.
 - **`irongpu_drc_v2`** — 10-layer FEOL+BEOL (`Nwell`, `COMP`, `Poly2`, `Pplus`, `Nplus`, `Metal1–5`) true merged polygon-edge DRC with full Euclidean segment-to-segment spacing (catching corner-to-corner and 45° diagonal violations) and same-polygon width/notch checks.
@@ -100,14 +100,13 @@ python3 precheck/irongpu_precheck.py \
   --slot 1x0p5 \
   --gpu 0
 ```
-On macOS Apple Silicon:
+On macOS Apple Silicon (full Metal 4 parity across all signoff engines):
 ```bash
-./build/irongpu_metal gds     /path/to/chip_top.gds
-./build/irongpu_metal drc     /path/to/edges_dir
-./build/irongpu_metal viadrc  /path/to/vias_dir
-./build/irongpu_metal enclose /path/to/vias_dir /path/to/edges_dir
-./build/irongpu_metal antenna /path/to/antenna_v2.bin
-./build/irongpu_metal lvs     /path/to/lvs.bin
+./build/irongpu_metal gds        /path/to/chip_top.gds --top chip_top --slot 1x0p5 --wafer-space
+./build/irongpu_metal drc_engine decks/gf180mcuD_5lm_11k.deck /path/to/layers_dir --require-nets
+./build/irongpu_metal density    /path/to/layers_dir --wafer-space
+./build/irongpu_metal antenna3d  /path/to/antenna_3d.bin
+./build/irongpu_metal lvs        /path/to/lvs.bin
 ```
 
 ---

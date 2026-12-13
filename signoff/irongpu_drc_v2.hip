@@ -218,8 +218,20 @@ __global__ void drc_v2_edge_kernel(
                     // Bowtie / corner-touching self-pinch detection
                     bool bowtie = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
                     if (bowtie) { hit_s = true; continue; }
-                    bool consecutive = (a.x1 == b.x0 && a.y1 == b.y0) || (b.x1 == a.x0 && b.y1 == a.y0);
-                    if (consecutive) continue;
+                    bool consec_ab = (a.x1 == b.x0 && a.y1 == b.y0);
+                    bool consec_ba = (b.x1 == a.x0 && b.y1 == a.y0);
+                    if (consec_ab || consec_ba) {
+                        double ux = consec_ab ? ((double)a.x1 - a.x0) : ((double)b.x1 - b.x0);
+                        double uy = consec_ab ? ((double)a.y1 - a.y0) : ((double)b.y1 - b.y0);
+                        double wx = consec_ab ? ((double)b.x1 - b.x0) : ((double)a.x1 - a.x0);
+                        double wy = consec_ab ? ((double)b.y1 - b.y0) : ((double)a.y1 - a.y0);
+                        if ((-ux) * wx + (-uy) * wy > 0.0) {
+                            double cr = ux * wy - uy * wx;
+                            if (cr > 0.0) hit_w = true;
+                            else if (cr < 0.0) hit_s = true;
+                        }
+                        continue;
+                    }
                     local_p++;
                     int64_t bx0 = (b.x0 < b.x1) ? b.x0 : b.x1;
                     int64_t bx1 = (b.x0 > b.x1) ? b.x0 : b.x1;
@@ -238,12 +250,16 @@ __global__ void drc_v2_edge_kernel(
                     double sa = vx * nax + vy * nay;
                     double sb = (-vx) * nbx + (-vy) * nby;
                     if (sa > 0.0 && sb > 0.0 && d2 < (double)min_w2) {
-                        if (point_in_poly_v2(0.5 * (pax + pbx), 0.5 * (pay + pby), a.poly_id,
-                                             edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
+                        double mx = 0.5 * (pax + pbx), my = 0.5 * (pay + pby), dl = sqrt(d2);
+                        double px_o = (-vy / dl) * 0.05, py_o = (vx / dl) * 0.05;
+                        if (point_in_poly_v2(mx + px_o, my + py_o, a.poly_id, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm) &&
+                            point_in_poly_v2(mx - px_o, my - py_o, a.poly_id, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
                             hit_w = true;
                     } else if (sa < 0.0 && sb < 0.0 && d2 < (double)min_s2) {
-                        if (!point_in_poly_v2(0.5 * (pax + pbx), 0.5 * (pay + pby), a.poly_id,
-                                              edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
+                        double mx = 0.5 * (pax + pbx), my = 0.5 * (pay + pby), dl = sqrt(d2);
+                        double px_o = (-vy / dl) * 0.05, py_o = (vx / dl) * 0.05;
+                        if (!point_in_poly_v2(mx + px_o, my + py_o, a.poly_id, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm) &&
+                            !point_in_poly_v2(mx - px_o, my - py_o, a.poly_id, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
                             hit_s = true;
                     }
                 }

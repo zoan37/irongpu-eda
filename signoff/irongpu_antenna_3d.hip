@@ -36,11 +36,18 @@
 #include <string>
 #include <chrono>
 
-struct Ant3Node {
+struct Ant3NodeHost {
     uint32_t stage;
     uint32_t flags;
     double area_um2;
     double perim_um;
+};
+
+struct Ant3NodeGpu {
+    uint32_t stage;
+    uint32_t flags;
+    uint64_t area_nm2; // exact fixed-point area in nm^2 (1e6 nm^2 = 1 um^2)
+    uint64_t perim_nm; // exact fixed-point perimeter in nm (1e3 nm = 1 um)
 };
 
 struct Ant3Link {
@@ -107,71 +114,98 @@ __global__ void k_uf_compress(const uint32_t* __restrict__ parent_in, uint32_t* 
     parent_out[i] = uf_find_ro(parent_in, i);
 }
 
-// Accumulate per-island gate area, diode area, and current-stage conductor area/perimeter!
+// Accumulate per-island gate area, diode area, and current-stage conductor area/sidewall
+// in exact 64-bit integer nm^2 (bit-for-bit parity with Metal 4 & zero FP64 boundary drift!)
 __global__ void k_stage_accum(
-    const Ant3Node* __restrict__ nodes, uint32_t n_nodes,
+    const Ant3NodeGpu* __restrict__ nodes, uint32_t n_nodes,
     const uint32_t* __restrict__ parent,
     uint32_t cur_stage,
-    double* __restrict__ root_gate_lv,
-    double* __restrict__ root_gate_mv,
-    double* __restrict__ root_diode,
-    double* __restrict__ root_cond_metric // perimeter for metal/poly, area for contact/via
+    uint32_t thick_nm,
+    int is_cut,
+    unsigned long long* __restrict__ root_gate_lv,
+    unsigned long long* __restrict__ root_gate_mv,
+    unsigned long long* __restrict__ root_mim,
+    unsigned long long* __restrict__ root_diode,
+    unsigned long long* __restrict__ root_ant_nm2
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_nodes) return;
-    Ant3Node nd = nodes[i];
+    Ant3NodeGpu nd = nodes[i];
     if (nd.stage > cur_stage) return;
     uint32_t r = parent[i];
 
-    if (nd.stage == 0) {
-        if (nd.flags & 1u) atomicAdd(&root_gate_mv[r], nd.area_um2);
-        else               atomicAdd(&root_gate_lv[r], nd.area_um2);
-    } else if (nd.stage == 1) {
-        atomicAdd(&root_diode[r], nd.area_um2);
+    if (nd.stage == 0u) {
+        if (nd.flags == 2u)      atomicAdd(&root_mim[r], (unsigned long long)nd.area_nm2);
+        else if (nd.flags == 1u) atomicAdd(&root_gate_mv[r], (unsigned long long)nd.area_nm2);
+        else                     atomicAdd(&root_gate_lv[r], (unsigned long long)nd.area_nm2);
+    } else if (nd.stage == 1u) {
+        if (nd.area_nm2 > 0ULL) atomicAdd(&root_diode[r], (unsigned long long)nd.area_nm2);
     } else if (nd.stage == cur_stage) {
-        bool is_cut = (cur_stage == 3 || cur_stage == 5 || cur_stage == 7 || cur_stage == 9 || cur_stage == 11);
-        double m = is_cut ? nd.area_um2 : nd.perim_um;
-        if (m > 0.0) atomicAdd(&root_cond_metric[r], m);
+        uint64_t val = is_cut ? nd.area_nm2 : (nd.perim_nm * (uint64_t)thick_nm);
+        if (val > 0ULL) atomicAdd(&root_ant_nm2[r], (unsigned long long)val);
     }
+}
+
+__device__ __forceinline__ bool u64_ratio_gt(uint64_t ant, uint64_t lim, uint64_t den) {
+    uint64_t q = ant / lim;
+    uint64_t rem = ant % lim;
+    return (q > den) || (q == den && rem > 0ULL);
 }
 
 __global__ void k_stage_eval(
     uint32_t n_nodes,
     const uint32_t* __restrict__ parent,
-    const double* __restrict__ root_gate_lv,
-    const double* __restrict__ root_gate_mv,
-    const double* __restrict__ root_diode,
-    const double* __restrict__ root_cond_metric,
-    double mult_factor, // thickness (um) for metal/poly, 1.0 for contact/via
-    double limit_val,   // 200 (Poly2), 10 (Contact), 400 (Metal1-5), 20 (Via1-4)
-    int use_diode,      // 0 for ANT.1/ANT.8, 1 for ANT.16 (M1-5 & V1-4)
+    const unsigned long long* __restrict__ root_gate_lv,
+    const unsigned long long* __restrict__ root_gate_mv,
+    const unsigned long long* __restrict__ root_mim,
+    const unsigned long long* __restrict__ root_diode,
+    const unsigned long long* __restrict__ root_ant_nm2,
+    uint32_t limit_int, // exact integer limit: 200 (Poly2), 10 (Contact), 400 (Metal1-5), 20 (Via1-4)
+    int use_diode,      // 0 for ANT.1/ANT.8 (tgate = glv+gmv), 1 for ANT.16 (M1-5 & V1-4)
     uint32_t* __restrict__ out_vios,
     uint32_t* __restrict__ out_max_ratio_bits
 ) {
     uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_nodes || parent[r] != r) return;
-    double cond = root_cond_metric[r];
-    if (cond <= 0.0) return;
+    uint64_t ant = (uint64_t)root_ant_nm2[r];
+    if (ant == 0ULL) return;
 
-    double glv = root_gate_lv[r];
-    double gmv = root_gate_mv[r];
-    double d   = use_diode ? root_diode[r] : 0.0;
+    uint64_t glv = (uint64_t)root_gate_lv[r];
+    uint64_t gmv = (uint64_t)root_gate_mv[r];
+    uint64_t mim = (uint64_t)root_mim[r];
+    uint64_t d   = use_diode ? (uint64_t)root_diode[r] : 0ULL;
+    uint64_t lim = (uint64_t)limit_int;
 
-    double num = cond * mult_factor;
     double worst = 0.0;
     bool vio = false;
 
-    if (glv > 1e-9) {
-        double denom = glv + 2.0 * d; // official GF180MCU ANT.16_i (mf = 2 for thin 3.3V gate)
-        double ar = num / denom;
-        if (ar > worst) worst = ar;
-        if (ar > limit_val) vio = true;
-    }
-    if (gmv > 1e-9) {
-        double denom = gmv + 15.0 * d; // official GF180MCU ANT.16_ii (mf = 15 for thick 5V gate)
-        double ar = num / denom;
-        if (ar > worst) worst = ar;
-        if (ar > limit_val) vio = true;
+    if (!use_diode) {
+        // Official GF180MCU ANT.1 (Poly2) & ANT.8 (Contact): tgate = nom_gate + thick_gate, no diodes!
+        uint64_t tg = glv + gmv;
+        if (tg > 1ULL) {
+            double ar = (double)ant / (double)tg;
+            if (ar > worst) worst = ar;
+            if (u64_ratio_gt(ant, lim, tg)) vio = true;
+        }
+    } else {
+        if (glv > 1ULL) {
+            uint64_t den = glv + 2ULL * d; // ANT.16_i (mf = 2 for thin 3.3V gate)
+            double ar = (double)ant / (double)den;
+            if (ar > worst) worst = ar;
+            if (u64_ratio_gt(ant, lim, den)) vio = true;
+        }
+        if (gmv > 1ULL) {
+            uint64_t den = gmv + 15ULL * d; // ANT.16_ii (mf = 15 for thick 5V gate)
+            double ar = (double)ant / (double)den;
+            if (ar > worst) worst = ar;
+            if (u64_ratio_gt(ant, lim, den)) vio = true;
+        }
+        if (mim > 1ULL) {
+            uint64_t den = mim + 15ULL * d; // ANT.16_iii MIM-B fusetop (mf = 15)
+            double ar = (double)ant / (double)den;
+            if (ar > worst) worst = ar;
+            if (u64_ratio_gt(ant, lim, den)) vio = true;
+        }
     }
     if (worst > 0.0) {
         float wf = (float)worst;
@@ -199,22 +233,39 @@ int main(int argc, char** argv) {
     if (n_nodes == 0) {
         fprintf(stderr, "ERROR: 0 antenna nodes in %s (fail-closed)!\n", argv[1]); fclose(f); return 1;
     }
-    std::vector<Ant3Node> nodes(n_nodes);
+    if (mode != 0u && mode != 6u && mode != 9u && mode != 11u && mode != 30u) {
+        fprintf(stderr, "ERROR: Unsupported metal_top mode %u in %s (expected 0/6/9/11/30)\n", mode, argv[1]);
+        fclose(f); return 1;
+    }
+    std::vector<Ant3NodeHost> h_nodes_d(n_nodes);
     std::vector<Ant3Link> links(n_links);
-    if (fread(nodes.data(), sizeof(Ant3Node), n_nodes, f) != n_nodes ||
+    if (fread(h_nodes_d.data(), sizeof(Ant3NodeHost), n_nodes, f) != n_nodes ||
         (n_links > 0 && fread(links.data(), sizeof(Ant3Link), n_links, f) != n_links)) {
         fprintf(stderr, "ERROR: Truncated IG3A0001 body in %s\n", argv[1]); fclose(f); return 1;
     }
     fclose(f);
 
-    // Fail-closed host validation: reject OOB link indices, invalid stages, or NaN/negative areas!
+    // Fail-closed host validation: reject OOB link indices, invalid stages/flags, or NaN/negative/overflow areas!
+    std::vector<Ant3NodeGpu> nodes(n_nodes);
     for (uint32_t i = 0; i < n_nodes; ++i) {
-        if (nodes[i].stage > 12 || !std::isfinite(nodes[i].area_um2) || !std::isfinite(nodes[i].perim_um) ||
-            nodes[i].area_um2 < 0.0 || nodes[i].perim_um < 0.0) {
+        if (h_nodes_d[i].stage > 12u || !std::isfinite(h_nodes_d[i].area_um2) || !std::isfinite(h_nodes_d[i].perim_um) ||
+            h_nodes_d[i].area_um2 < 0.0 || h_nodes_d[i].perim_um < 0.0 ||
+            h_nodes_d[i].area_um2 > 1e12 || h_nodes_d[i].perim_um > 1e12) {
             fprintf(stderr, "ERROR: Invalid/NaN node[%u] (stage=%u area=%g perim=%g) in %s\n",
-                    i, nodes[i].stage, nodes[i].area_um2, nodes[i].perim_um, argv[1]);
+                    i, h_nodes_d[i].stage, h_nodes_d[i].area_um2, h_nodes_d[i].perim_um, argv[1]);
             return 1;
         }
+        if (h_nodes_d[i].stage == 0u && h_nodes_d[i].flags >= 3u) {
+            fprintf(stderr, "ERROR: Unknown gate/MIM flag %u on node[%u] in %s (expected 0=LV, 1=MV, 2=MIM-B)\n",
+                    h_nodes_d[i].flags, i, argv[1]);
+            return 1;
+        }
+        nodes[i] = {
+            h_nodes_d[i].stage,
+            h_nodes_d[i].flags,
+            (uint64_t)llround(h_nodes_d[i].area_um2 * 1e6),
+            (uint64_t)llround(h_nodes_d[i].perim_um * 1e3)
+        };
     }
     for (uint32_t i = 0; i < n_links; ++i) {
         if (links[i].u >= n_nodes || links[i].v >= n_nodes || links[i].link_stage > 12) {
@@ -231,39 +282,41 @@ int main(int argc, char** argv) {
         }
     }
 
-    Ant3Node* d_nodes = nullptr; Ant3Link* d_links = nullptr;
+    Ant3NodeGpu* d_nodes = nullptr; Ant3Link* d_links = nullptr;
     uint32_t *d_par = nullptr, *d_par2 = nullptr, *d_chg = nullptr, *d_vios = nullptr, *d_maxr = nullptr;
-    double *d_glv = nullptr, *d_gmv = nullptr, *d_dio = nullptr, *d_cm = nullptr;
-    HIP_CHECK(hipMalloc(&d_nodes, nodes.size() * sizeof(Ant3Node)));
+    unsigned long long *d_glv = nullptr, *d_gmv = nullptr, *d_mim = nullptr, *d_dio = nullptr, *d_ant = nullptr;
+    HIP_CHECK(hipMalloc(&d_nodes, nodes.size() * sizeof(Ant3NodeGpu)));
     HIP_CHECK(hipMalloc(&d_links, std::max<size_t>(1, links.size()) * sizeof(Ant3Link)));
     HIP_CHECK(hipMalloc(&d_par, (size_t)n_nodes * sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&d_par2, (size_t)n_nodes * sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&d_chg, sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&d_vios, sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&d_maxr, sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_glv, (size_t)n_nodes * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_gmv, (size_t)n_nodes * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_dio, (size_t)n_nodes * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_cm,  (size_t)n_nodes * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_glv, (size_t)n_nodes * sizeof(unsigned long long)));
+    HIP_CHECK(hipMalloc(&d_gmv, (size_t)n_nodes * sizeof(unsigned long long)));
+    HIP_CHECK(hipMalloc(&d_mim, (size_t)n_nodes * sizeof(unsigned long long)));
+    HIP_CHECK(hipMalloc(&d_dio, (size_t)n_nodes * sizeof(unsigned long long)));
+    HIP_CHECK(hipMalloc(&d_ant, (size_t)n_nodes * sizeof(unsigned long long)));
 
-    HIP_CHECK(hipMemcpy(d_nodes, nodes.data(), nodes.size() * sizeof(Ant3Node), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_nodes, nodes.data(), nodes.size() * sizeof(Ant3NodeGpu), hipMemcpyHostToDevice));
     if (n_links > 0) HIP_CHECK(hipMemcpy(d_links, links.data(), links.size() * sizeof(Ant3Link), hipMemcpyHostToDevice));
 
-    // Exact GF180MCU gf180mcuD 5LM 11K thicknesses from official gf180mcu.drc & antenna.rb
-    double top_thick = (mode == 6) ? 0.69 : (mode == 9) ? 0.99 : (mode == 30) ? 3.035 : 1.19;
-    struct StageSpec { uint32_t st; const char* name; double mult; double lim; int diode; };
+    // Exact GF180MCU gf180mcuD 5LM thicknesses in nm from official gf180mcu.drc & antenna.rb
+    if (mode == 0u) mode = 11u;
+    uint32_t top_thick_nm = (mode == 6u) ? 690u : (mode == 9u) ? 990u : (mode == 30u) ? 3035u : 1190u;
+    struct StageSpec { uint32_t st; const char* name; uint32_t thick_nm; int is_cut; uint32_t lim; int diode; };
     const StageSpec STAGES[11] = {
-        { 2, "ANT.1  Poly2  ", 0.20, 200.0, 0},
-        { 3, "ANT.8  Contact", 1.00,  10.0, 0},
-        { 4, "ANT.16 Metal1 ", 0.54, 400.0, 1},
-        { 5, "ANT.16 Via1   ", 1.00,  20.0, 1},
-        { 6, "ANT.16 Metal2 ", 0.54, 400.0, 1},
-        { 7, "ANT.16 Via2   ", 1.00,  20.0, 1},
-        { 8, "ANT.16 Metal3 ", 0.54, 400.0, 1},
-        { 9, "ANT.16 Via3   ", 1.00,  20.0, 1},
-        {10, "ANT.16 Metal4 ", 0.54, 400.0, 1},
-        {11, "ANT.16 Via4   ", 1.00,  20.0, 1},
-        {12, "ANT.16 Metal5 ", top_thick, 400.0, 1},
+        { 2, "ANT.1  Poly2  ", 200u,         0, 200u, 0},
+        { 3, "ANT.8  Contact",   0u,         1,  10u, 0},
+        { 4, "ANT.16 Metal1 ", 540u,         0, 400u, 1},
+        { 5, "ANT.16 Via1   ",   0u,         1,  20u, 1},
+        { 6, "ANT.16 Metal2 ", 540u,         0, 400u, 1},
+        { 7, "ANT.16 Via2   ",   0u,         1,  20u, 1},
+        { 8, "ANT.16 Metal3 ", 540u,         0, 400u, 1},
+        { 9, "ANT.16 Via3   ",   0u,         1,  20u, 1},
+        {10, "ANT.16 Metal4 ", 540u,         0, 400u, 1},
+        {11, "ANT.16 Via4   ",   0u,         1,  20u, 1},
+        {12, "ANT.16 Metal5 ", top_thick_nm, 0, 400u, 1},
     };
 
     printf("==============================================================================\n");
@@ -299,18 +352,19 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        HIP_CHECK(hipMemset(d_glv, 0, (size_t)n_nodes * sizeof(double)));
-        HIP_CHECK(hipMemset(d_gmv, 0, (size_t)n_nodes * sizeof(double)));
-        HIP_CHECK(hipMemset(d_dio, 0, (size_t)n_nodes * sizeof(double)));
-        HIP_CHECK(hipMemset(d_cm,  0, (size_t)n_nodes * sizeof(double)));
+        HIP_CHECK(hipMemset(d_glv, 0, (size_t)n_nodes * sizeof(unsigned long long)));
+        HIP_CHECK(hipMemset(d_gmv, 0, (size_t)n_nodes * sizeof(unsigned long long)));
+        HIP_CHECK(hipMemset(d_mim, 0, (size_t)n_nodes * sizeof(unsigned long long)));
+        HIP_CHECK(hipMemset(d_dio, 0, (size_t)n_nodes * sizeof(unsigned long long)));
+        HIP_CHECK(hipMemset(d_ant, 0, (size_t)n_nodes * sizeof(unsigned long long)));
         HIP_CHECK(hipMemset(d_vios, 0, 4));
         HIP_CHECK(hipMemset(d_maxr, 0, 4));
 
         hipLaunchKernelGGL(k_stage_accum, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
-                           d_nodes, n_nodes, d_par, S.st, d_glv, d_gmv, d_dio, d_cm);
+                           d_nodes, n_nodes, d_par, S.st, S.thick_nm, S.is_cut, d_glv, d_gmv, d_mim, d_dio, d_ant);
         HIP_CHECK_LAUNCH();
         hipLaunchKernelGGL(k_stage_eval, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
-                           n_nodes, d_par, d_glv, d_gmv, d_dio, d_cm, S.mult, S.lim, S.diode, d_vios, d_maxr);
+                           n_nodes, d_par, d_glv, d_gmv, d_mim, d_dio, d_ant, S.lim, S.diode, d_vios, d_maxr);
         HIP_CHECK_LAUNCH();
         HIP_CHECK(hipDeviceSynchronize());
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -319,7 +373,7 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMemcpy(&hv, d_vios, 4, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(&hmb, d_maxr, 4, hipMemcpyDeviceToHost));
         float mr = 0.0f; memcpy(&mr, &hmb, 4);
-        printf("  %s | Limit=%5.0f:1 | Max Island Ratio=%8.1f:1 | Vios=%4u | %5.2f ms\n",
+        printf("  %s | Limit=%5u:1 | Max Island Ratio=%8.1f:1 | Vios=%4u | %5.2f ms\n",
                S.name, S.lim, mr, hv, ms);
         tot_ms += ms;
         tot_vios += hv;
@@ -332,6 +386,7 @@ int main(int argc, char** argv) {
 
     HIP_CHECK(hipFree(d_nodes)); HIP_CHECK(hipFree(d_links)); HIP_CHECK(hipFree(d_par)); HIP_CHECK(hipFree(d_par2));
     HIP_CHECK(hipFree(d_chg)); HIP_CHECK(hipFree(d_vios)); HIP_CHECK(hipFree(d_maxr));
-    HIP_CHECK(hipFree(d_glv)); HIP_CHECK(hipFree(d_gmv)); HIP_CHECK(hipFree(d_dio)); HIP_CHECK(hipFree(d_cm));
+    HIP_CHECK(hipFree(d_glv)); HIP_CHECK(hipFree(d_gmv)); HIP_CHECK(hipFree(d_mim));
+    HIP_CHECK(hipFree(d_dio)); HIP_CHECK(hipFree(d_ant));
     return tot_vios == 0 ? 0 : 2;
 }

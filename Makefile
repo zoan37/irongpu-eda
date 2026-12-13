@@ -83,8 +83,8 @@ security: $(SECURITY_BINS)
 
 metal: $(BUILD)/irongpu_metal
 
-$(BUILD)/irongpu_metal: metal/irongpu_metal.mm $(SIG_FILE) | $(BUILD)
-	$(GPUCC) $(GPUFLAGS) $< -o $@
+$(BUILD)/irongpu_metal: metal/irongpu_metal.mm $(wildcard metal/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) -Imetal $< -o $@
 
 test: all
 	python3 tests/test_diff_equiv.py --backend $(BACKEND) --build-dir $(BUILD)
