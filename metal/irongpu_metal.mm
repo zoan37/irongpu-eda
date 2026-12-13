@@ -27,6 +27,9 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <climits>
 #include <algorithm>
 #include <chrono>
 
@@ -84,16 +87,21 @@ inline ulong splitmix64(ulong x) {
     return x ^ (x >> 31);
 }
 
-inline float pt_seg_dist2_f(float px, float py, float x0, float y0, float x1, float y1) {
+inline float pt_seg_closest_f(float px, float py, float x0, float y0, float x1, float y1, thread float& cx, thread float& cy) {
     float vx = x1 - x0, vy = y1 - y0;
     float len2 = vx * vx + vy * vy;
     float t = (len2 > 0.0f) ? clamp(((px - x0) * vx + (py - y0) * vy) / len2, 0.0f, 1.0f) : 0.0f;
-    float dx = px - (x0 + t * vx), dy = py - (y0 + t * vy);
+    cx = x0 + t * vx; cy = y0 + t * vy;
+    float dx = px - cx, dy = py - cy;
     return dx * dx + dy * dy;
 }
 
-inline float seg_seg_dist2_local(Edge a, Edge b) {
-    // Shift to a's origin so float32 has sub-picometer precision!
+inline float pt_seg_dist2_f(float px, float py, float x0, float y0, float x1, float y1) {
+    float cx, cy;
+    return pt_seg_closest_f(px, py, x0, y0, x1, y1, cx, cy);
+}
+
+inline float seg_seg_closest_local(Edge a, Edge b, thread float& pax, thread float& pay, thread float& pbx, thread float& pby) {
     float ax0 = 0.0f, ay0 = 0.0f;
     float ax1 = (float)((long)a.x1 - a.x0), ay1 = (float)((long)a.y1 - a.y0);
     float bx0 = (float)((long)b.x0 - a.x0), by0 = (float)((long)b.y0 - a.y0);
@@ -103,12 +111,83 @@ inline float seg_seg_dist2_local(Edge a, Edge b) {
     float o3 = (bx1 - bx0) * (ay0 - by0) - (by1 - by0) * (ax0 - bx0);
     float o4 = (bx1 - bx0) * (ay1 - by0) - (by1 - by0) * (ax1 - bx0);
     if (((o1 > 0.0f && o2 < 0.0f) || (o1 < 0.0f && o2 > 0.0f)) &&
-        ((o3 > 0.0f && o4 < 0.0f) || (o3 < 0.0f && o4 > 0.0f))) return 0.0f;
+        ((o3 > 0.0f && o4 < 0.0f) || (o3 < 0.0f && o4 > 0.0f))) { pax = pbx = 0.0f; pay = pby = 0.0f; return 0.0f; }
+    // Generalized arbitrary-angle parallel-overlap midpoint (0°, 90°, ±45°)
+    float dbx = bx1 - bx0, dby = by1 - by0;
+    float la2 = ax1 * ax1 + ay1 * ay1, lb2 = dbx * dbx + dby * dby;
+    if (la2 > 0.0f && lb2 > 0.0f) {
+        float cross = ax1 * dby - ay1 * dbx;
+        if (cross * cross <= 1e-10f * la2 * lb2) {
+            float tb0 = (bx0 * ax1 + by0 * ay1) / la2;
+            float tb1 = (bx1 * ax1 + by1 * ay1) / la2;
+            float ov0 = max(0.0f, min(tb0, tb1));
+            float ov1 = min(1.0f, max(tb0, tb1));
+            if (ov1 > ov0 + 1e-6f) {
+                float tm = 0.5f * (ov0 + ov1);
+                pax = tm * ax1; pay = tm * ay1;
+                return pt_seg_closest_f(pax, pay, bx0, by0, bx1, by1, pbx, pby);
+            }
+        }
+    }
+    float cx, cy;
+    float best = pt_seg_closest_f(ax0, ay0, bx0, by0, bx1, by1, cx, cy);
+    pax = ax0; pay = ay0; pbx = cx; pby = cy;
+    float d1 = pt_seg_closest_f(ax1, ay1, bx0, by0, bx1, by1, cx, cy);
+    if (d1 < best) { best = d1; pax = ax1; pay = ay1; pbx = cx; pby = cy; }
+    float d2 = pt_seg_closest_f(bx0, by0, ax0, ay0, ax1, ay1, cx, cy);
+    if (d2 < best) { best = d2; pax = cx; pay = cy; pbx = bx0; pby = by0; }
+    float d3 = pt_seg_closest_f(bx1, by1, ax0, ay0, ax1, ay1, cx, cy);
+    if (d3 < best) { best = d3; pax = cx; pay = cy; pbx = bx1; pby = by1; }
+    return best;
+}
+
+inline float seg_seg_dist2_local(Edge a, Edge b) {
+    float pax, pay, pbx, pby;
+    return seg_seg_closest_local(a, b, pax, pay, pbx, pby);
+}
+
+inline bool m_segs_intersect_local(float ax0, float ay0, float ax1, float ay1, float bx0, float by0, float bx1, float by1) {
+    float o1 = (ax1 - ax0) * (by0 - ay0) - (ay1 - ay0) * (bx0 - ax0);
+    float o2 = (ax1 - ax0) * (by1 - ay0) - (ay1 - ay0) * (bx1 - ax0);
+    float o3 = (bx1 - bx0) * (ay0 - by0) - (by1 - by0) * (ax0 - bx0);
+    float o4 = (bx1 - bx0) * (ay1 - by0) - (by1 - by0) * (ax1 - bx0);
+    return (((o1 > 0.0f && o2 < 0.0f) || (o1 < 0.0f && o2 > 0.0f)) &&
+            ((o3 > 0.0f && o4 < 0.0f) || (o3 < 0.0f && o4 > 0.0f)));
+}
+
+inline float m_seg_seg_d2_f(float ax0, float ay0, float ax1, float ay1, float bx0, float by0, float bx1, float by1) {
+    if (m_segs_intersect_local(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1)) return 0.0f;
     float d0 = pt_seg_dist2_f(ax0, ay0, bx0, by0, bx1, by1);
     float d1 = pt_seg_dist2_f(ax1, ay1, bx0, by0, bx1, by1);
     float d2 = pt_seg_dist2_f(bx0, by0, ax0, ay0, ax1, ay1);
     float d3 = pt_seg_dist2_f(bx1, by1, ax0, ay0, ax1, ay1);
     return min(min(d0, d1), min(d2, d3));
+}
+
+inline float m_seg_to_box_d2(Edge ed, ViaBox v) {
+    float x0 = (float)((long)ed.x0 - v.x0), y0 = (float)((long)ed.y0 - v.y0);
+    float x1 = (float)((long)ed.x1 - v.x0), y1 = (float)((long)ed.y1 - v.y0);
+    float vw = (float)((long)v.x1 - v.x0), vh = (float)((long)v.y1 - v.y0);
+    float d0 = m_seg_seg_d2_f(x0, y0, x1, y1, 0, 0, vw, 0);
+    float d1 = m_seg_seg_d2_f(x0, y0, x1, y1, vw, 0, vw, vh);
+    float d2 = m_seg_seg_d2_f(x0, y0, x1, y1, vw, vh, 0, vh);
+    float d3 = m_seg_seg_d2_f(x0, y0, x1, y1, 0, vh, 0, 0);
+    return min(min(d0, d1), min(d2, d3));
+}
+
+inline bool m_edge_hits_box(Edge ed, ViaBox v) {
+    long ex0 = min(ed.x0, ed.x1), ex1 = max(ed.x0, ed.x1);
+    long ey0 = min(ed.y0, ed.y1), ey1 = max(ed.y0, ed.y1);
+    if (ex1 <= (long)v.x0 || ex0 >= (long)v.x1 || ey1 <= (long)v.y0 || ey0 >= (long)v.y1) return false;
+    if (((long)ed.x0 > v.x0 && (long)ed.x0 < v.x1 && (long)ed.y0 > v.y0 && (long)ed.y0 < v.y1) ||
+        ((long)ed.x1 > v.x0 && (long)ed.x1 < v.x1 && (long)ed.y1 > v.y0 && (long)ed.y1 < v.y1)) return true;
+    float x0 = (float)((long)ed.x0 - v.x0), y0 = (float)((long)ed.y0 - v.y0);
+    float x1 = (float)((long)ed.x1 - v.x0), y1 = (float)((long)ed.y1 - v.y0);
+    float vw = (float)((long)v.x1 - v.x0), vh = (float)((long)v.y1 - v.y0);
+    return m_segs_intersect_local(x0, y0, x1, y1, 0, 0, vw, 0) ||
+           m_segs_intersect_local(x0, y0, x1, y1, vw, 0, vw, vh) ||
+           m_segs_intersect_local(x0, y0, x1, y1, vw, vh, 0, vh) ||
+           m_segs_intersect_local(x0, y0, x1, y1, 0, vh, 0, 0);
 }
 
 // --- [1] 16-Round Weisfeiler-Lehman Graph LVS (Matches irongpu_lvs.hip!) ---
@@ -138,6 +217,40 @@ struct DrcParams {
     uint n_edges;
     int gx, gy, ox, oy, cell_nm, min_w, min_s;
 };
+
+inline bool m_pt_in_poly_drc(float px_rel, float py_rel, long ref_x, long ref_y, uint target_poly,
+                             device const Edge* edges, device const uint* cell_off, device const uint* cell_edges,
+                             constant DrcParams& P) {
+    float py_f = py_rel + 1.13e-3f;
+    long py_floor = ref_y + (long)floor(py_f);
+    long px_floor = ref_x + (long)floor(px_rel);
+    int cy_mid = m_floor_div(py_floor - P.oy, P.cell_nm);
+    int cx_start = m_floor_div(px_floor - P.ox, P.cell_nm);
+    if (cy_mid < 0 || cy_mid >= P.gy || cx_start >= P.gx) return false;
+    if (cx_start < 0) cx_start = 0;
+    bool found = false, best_up = false;
+    float best_dx = 1e30f;
+    for (int cx = cx_start; cx < P.gx; ++cx) {
+        uint cid = (uint)(cy_mid * P.gx + cx);
+        uint s = cell_off[cid], e = cell_off[cid + 1];
+        for (uint k = s; k < e; ++k) {
+            Edge ed = edges[cell_edges[k]];
+            if (ed.poly_id != target_poly || ed.y0 == ed.y1) continue;
+            float ey0 = (float)((long)ed.y0 - ref_y), ey1 = (float)((long)ed.y1 - ref_y);
+            float ey_lo = min(ey0, ey1), ey_hi = max(ey0, ey1);
+            if (py_f < ey_lo || py_f >= ey_hi) continue;
+            float ex0 = (float)((long)ed.x0 - ref_x), ex1 = (float)((long)ed.x1 - ref_x);
+            float x_hit = (ed.x0 == ed.x1) ? ex0 : (ex0 + (py_f - ey0) * (ex1 - ex0) / (ey1 - ey0));
+            float dx_hit = x_hit - px_rel;
+            if (dx_hit > 0.0f && dx_hit < best_dx) {
+                best_dx = dx_hit; best_up = (ed.y1 > ed.y0); found = true;
+            }
+        }
+        float cell_right_dx = (float)((long)P.ox + (long)(cx + 1) * (long)P.cell_nm - ref_x) - px_rel;
+        if (found && best_dx <= cell_right_dx) break;
+    }
+    return (found && best_up);
+}
 
 kernel void drc_v2_kernel(
     device const Edge* edges      [[buffer(0)]],
@@ -189,36 +302,35 @@ kernel void drc_v2_kernel(
                         if (seg_seg_dist2_local(a, b) < (float)min_s2) hit_s = true;
                     }
                 } else {
-                    if (a.dir == 0 && b.dir == 2) {
-                        pairs++;
-                        long bx0 = min(b.x0, b.x1), bx1 = max(b.x0, b.x1);
-                        if (min(ax1, bx1) <= max(ax0, bx0)) continue;
-                        long dy = (long)b.y0 - ay0;
-                        if (dy > 0 && dy < P.min_w) hit_w = true;
-                        else if (dy < 0 && (-dy) < P.min_s) hit_s = true;
-                    } else if (a.dir == 3 && b.dir == 1) {
-                        pairs++;
-                        long by0 = min(b.y0, b.y1), by1 = max(b.y0, b.y1);
-                        if (min(ay1, by1) <= max(ay0, by0)) continue;
-                        long dx = (long)b.x0 - ax0;
-                        if (dx > 0 && dx < P.min_w) hit_w = true;
-                        else if (dx < 0 && (-dx) < P.min_s) hit_s = true;
-                    } else if (a.dir == 4 && b.dir == 4 && ej > ei) {
-                        float adx = (float)((long)a.x1 - a.x0), ady = (float)((long)a.y1 - a.y0);
-                        float bdx = (float)((long)b.x1 - b.x0), bdy = (float)((long)b.y1 - b.y0);
-                        if (ady * bdy + adx * bdx < 0.0f) {
-                            pairs++;
-                            bool shared = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x0 == b.x1 && a.y0 == b.y1) ||
-                                          (a.x1 == b.x0 && a.y1 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
-                            if (!shared) {
-                                float mx = 0.5f * ((float)((long)b.x0 - a.x0) + (float)((long)b.x1 - a.x0));
-                                float my = 0.5f * ((float)((long)b.y0 - a.y0) + (float)((long)b.y1 - a.y0));
-                                float side = -ady * mx + adx * my;
-                                float d2 = seg_seg_dist2_local(a, b);
-                                if (side > 0.0f && d2 < (float)min_w2) hit_w = true;
-                                else if (side < 0.0f && d2 < (float)min_s2) hit_s = true;
-                            }
-                        }
+                    if (ej <= ei) continue;
+                    // Bowtie / corner-touching self-pinch detection
+                    bool bowtie = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
+                    if (bowtie) { hit_s = true; continue; }
+                    bool consecutive = (a.x1 == b.x0 && a.y1 == b.y0) || (b.x1 == a.x0 && b.y1 == a.y0);
+                    if (consecutive) continue;
+                    pairs++;
+                    long bx0 = min(b.x0, b.x1), bx1 = max(b.x0, b.x1);
+                    long by0 = min(b.y0, b.y1), by1 = max(b.y0, b.y1);
+                    long bdx = max(0L, max(ax0 - bx1, bx0 - ax1));
+                    long bdy = max(0L, max(ay0 - by1, by0 - ay1));
+                    long max_r2 = max(min_w2, min_s2);
+                    if (bdx * bdx + bdy * bdy >= max_r2) continue;
+                    float pax, pay, pbx, pby;
+                    float d2 = seg_seg_closest_local(a, b, pax, pay, pbx, pby);
+                    if (d2 <= 0.0f || d2 >= (float)max_r2) continue;
+                    float nax = -(float)((long)a.y1 - a.y0), nay = (float)((long)a.x1 - a.x0);
+                    float nbx = -(float)((long)b.y1 - b.y0), nby = (float)((long)b.x1 - b.x0);
+                    float vx = pbx - pax, vy = pby - pay;
+                    float sa = vx * nax + vy * nay;
+                    float sb = (-vx) * nbx + (-vy) * nby;
+                    if (sa > 0.0f && sb > 0.0f && d2 < (float)min_w2) {
+                        if (m_pt_in_poly_drc(0.5f * (pax + pbx), 0.5f * (pay + pby), (long)a.x0, (long)a.y0,
+                                             a.poly_id, edges, cell_off, cell_edges, P))
+                            hit_w = true;
+                    } else if (sa < 0.0f && sb < 0.0f && d2 < (float)min_s2) {
+                        if (!m_pt_in_poly_drc(0.5f * (pax + pbx), 0.5f * (pay + pby), (long)a.x0, (long)a.y0,
+                                              a.poly_id, edges, cell_off, cell_edges, P))
+                            hit_s = true;
                     }
                 }
             }
@@ -252,7 +364,6 @@ kernel void viadrc_kernel(
     if (i >= P.n_vias) return;
     ViaBox a = vias[i];
     long w = (long)a.x1 - a.x0, h = (long)a.y1 - a.y0;
-    if (w > 10000 || h > 10000) return;
     if (w != P.exact_nm || h != P.exact_nm) atomic_fetch_add_explicit(out_sz, 1u, memory_order_relaxed);
 
     int cx0 = max(0, m_floor_div((long)a.x0 - P.min_s_nm - P.max_w - P.ox, P.cell_nm));
@@ -270,7 +381,6 @@ kernel void viadrc_kernel(
                 uint j = cell_idx[k];
                 if (j <= i) continue;
                 ViaBox b = vias[j];
-                if (((long)b.x1 - b.x0) > 10000 || ((long)b.y1 - b.y0) > 10000) continue;
                 pairs++;
                 long dx = max(0L, max((long)a.x0 - b.x1, (long)b.x0 - a.x1));
                 long dy = max(0L, max((long)a.y0 - b.y1, (long)b.y0 - a.y1));
@@ -291,6 +401,43 @@ struct EncParams {
     int gx, gy, ox, oy, cell_nm, min_enc, eol_enc;
 };
 
+inline bool m_pt_in_region(long px4, long py_i,
+                           device const Edge* edges, device const uint* cell_off, device const uint* cell_edges,
+                           constant EncParams& P, thread uint& checks) {
+    // px4 = 4 * px (quarter-nm exact integer coordinate!)
+    int cy_mid = m_floor_div(py_i - P.oy, P.cell_nm);
+    int cx_start = m_floor_div((px4 >> 2) - P.ox, P.cell_nm);
+    if (cy_mid < 0 || cy_mid >= P.gy || cx_start >= P.gx) return false;
+    if (cx_start < 0) cx_start = 0;
+    bool found = false, best_up = false;
+    float best_dx = 1e30f;
+    for (int cx = cx_start; cx < P.gx; ++cx) {
+        uint cid = (uint)(cy_mid * P.gx + cx);
+        uint s = cell_off[cid], e = cell_off[cid + 1];
+        for (uint k = s; k < e; ++k) {
+            Edge ed = edges[cell_edges[k]];
+            if (ed.y0 == ed.y1) continue;
+            long ey_lo = min(ed.y0, ed.y1), ey_hi = max(ed.y0, ed.y1);
+            if (py_i < ey_lo || py_i >= ey_hi) continue;
+            checks++;
+            float dx_hit;
+            if (ed.x0 == ed.x1) {
+                dx_hit = 0.25f * (float)(4L * (long)ed.x0 - px4);
+            } else {
+                float t = ((float)(py_i - ed.y0) + 0.5f) / (float)((long)ed.y1 - ed.y0);
+                float x_rel = (float)((long)ed.x0 - (px4 >> 2)) + t * (float)((long)ed.x1 - ed.x0);
+                dx_hit = x_rel - 0.25f * (float)(px4 & 3L);
+            }
+            if (dx_hit > 0.0f && dx_hit < best_dx) {
+                best_dx = dx_hit; best_up = (ed.y1 > ed.y0); found = true;
+            }
+        }
+        float cell_right_dx = 0.25f * (float)(4L * ((long)P.ox + (long)(cx + 1) * (long)P.cell_nm) - px4);
+        if (found && best_dx <= cell_right_dx) break;
+    }
+    return (found && best_up);
+}
+
 kernel void enclose_kernel(
     device const ViaBox* vias     [[buffer(0)]],
     device const Edge* edges      [[buffer(1)]],
@@ -304,51 +451,17 @@ kernel void enclose_kernel(
 ) {
     if (vi >= P.n_vias) return;
     ViaBox v = vias[vi];
-    if (((long)v.x1 - v.x0) > 10000 || ((long)v.y1 - v.y0) > 10000) return;
-
     uint checks = 0;
 
-    // Phase 1: Exact nearest-edge-to-the-right containment proof (catches floating vias & holes!)
-    long mx2 = (long)v.x0 + (long)v.x1; // 2 * mx
+    // Phase 1: Exact 5-point containment (center + ALL 4 corners inset 0.25nm!)
+    long mx4 = 2L * ((long)v.x0 + (long)v.x1);
     long my_i = ((long)v.y0 + (long)v.y1) / 2;
-    int cy_mid = m_floor_div(my_i - P.oy, P.cell_nm);
-    int cx_start = m_floor_div((mx2 / 2) - P.ox, P.cell_nm);
-    bool inside_metal = false;
-
-    if (cy_mid >= 0 && cy_mid < P.gy && cx_start < P.gx) {
-        if (cx_start < 0) cx_start = 0;
-        bool found = false;
-        float best_dx = 1e30f; // distance to right of mx = mx2/2
-        bool best_up = false;
-
-        for (int cx = cx_start; cx < P.gx; ++cx) {
-            uint cid = (uint)(cy_mid * P.gx + cx);
-            uint s = cell_off[cid], e = cell_off[cid + 1];
-            for (uint k = s; k < e; ++k) {
-                Edge ed = edges[cell_edges[k]];
-                if (ed.y0 == ed.y1) continue;
-                long ey_lo = min(ed.y0, ed.y1), ey_hi = max(ed.y0, ed.y1);
-                if (my_i < ey_lo || my_i >= ey_hi) continue;
-                checks++;
-                float dx_hit;
-                if (ed.x0 == ed.x1) {
-                    dx_hit = 0.5f * (float)(2L * (long)ed.x0 - mx2);
-                } else {
-                    float t = ((float)(my_i - ed.y0) + 0.5f) / (float)((long)ed.y1 - ed.y0);
-                    float x_rel = (float)((long)ed.x0 - (mx2 / 2)) + t * (float)((long)ed.x1 - ed.x0);
-                    dx_hit = x_rel - ((mx2 & 1L) ? 0.5f : 0.0f);
-                }
-                if (dx_hit > 0.0f && dx_hit < best_dx) {
-                    best_dx = dx_hit;
-                    best_up = (ed.y1 > ed.y0);
-                    found = true;
-                }
-            }
-            float cell_right_dx = 0.5f * (float)(2L * ((long)P.ox + (long)(cx + 1) * (long)P.cell_nm) - mx2);
-            if (found && best_dx <= cell_right_dx) break;
-        }
-        inside_metal = (found && best_up);
-    }
+    bool inside_metal =
+        m_pt_in_region(mx4, my_i, edges, cell_off, cell_edges, P, checks) &&
+        m_pt_in_region(4L * (long)v.x0 + 1L, (long)v.y0,     edges, cell_off, cell_edges, P, checks) &&
+        m_pt_in_region(4L * (long)v.x1 - 1L, (long)v.y0,     edges, cell_off, cell_edges, P, checks) &&
+        m_pt_in_region(4L * (long)v.x0 + 1L, (long)v.y1 - 1, edges, cell_off, cell_edges, P, checks) &&
+        m_pt_in_region(4L * (long)v.x1 - 1L, (long)v.y1 - 1, edges, cell_off, cell_edges, P, checks);
 
     if (!inside_metal) {
         atomic_fetch_add_explicit(out_vios, 1u, memory_order_relaxed);
@@ -359,8 +472,8 @@ kernel void enclose_kernel(
         return;
     }
 
-    // Phase 2: Exact local boundary clearance & asymmetric EOL
-    long rad = max(P.min_enc, P.eol_enc);
+    // Phase 2: Exact local boundary clearance & conditional GF180MCU EOL
+    long rad = max(100L, (long)max(P.min_enc, P.eol_enc));
     int cx0 = max(0, m_floor_div((long)v.x0 - rad - P.ox, P.cell_nm));
     int cx1 = min(P.gx - 1, m_floor_div((long)v.x1 + rad - P.ox, P.cell_nm));
     int cy0 = max(0, m_floor_div((long)v.y0 - rad - P.oy, P.cell_nm));
@@ -377,6 +490,7 @@ kernel void enclose_kernel(
             for (uint k = s; k < e; ++k) {
                 Edge ed = edges[cell_edges[k]];
                 checks++;
+                if (m_edge_hits_box(ed, v)) { violated = true; continue; }
                 if (ed.dir == 0 || ed.dir == 2) {
                     long ex0 = min(ed.x0, ed.x1), ex1 = max(ed.x0, ed.x1);
                     if (min((long)v.x1, ex1) > max((long)v.x0, ex0)) {
@@ -403,22 +517,17 @@ kernel void enclose_kernel(
                         long dy = max(0L, max((long)v.y0 - ey1, ey0 - v.y1));
                         if ((float)(dx * dx + dy * dy) < min_enc2) violated = true;
                     }
-                } else {
-                    float ex0 = (float)((long)ed.x0 - v.x0), ey0 = (float)((long)ed.y0 - v.y0);
-                    float ex1 = (float)((long)ed.x1 - v.x0), ey1 = (float)((long)ed.y1 - v.y0);
-                    float vw = (float)((long)v.x1 - v.x0), vh = (float)((long)v.y1 - v.y0);
-                    float d0 = pt_seg_dist2_f(0.0f, 0.0f, ex0, ey0, ex1, ey1);
-                    float d1 = pt_seg_dist2_f(vw,   0.0f, ex0, ey0, ex1, ey1);
-                    float d2 = pt_seg_dist2_f(0.0f, vh,   ex0, ey0, ex1, ey1);
-                    float d3 = pt_seg_dist2_f(vw,   vh,   ex0, ey0, ex1, ey1);
-                    if (min(min(d0, d1), min(d2, d3)) < min_enc2) violated = true;
+                } else if (P.min_enc > 0) {
+                    if (m_seg_to_box_d2(ed, v) < min_enc2) violated = true;
                 }
             }
         }
     }
     if (enc_b < P.min_enc || enc_t < P.min_enc || enc_l < P.min_enc || enc_r < P.min_enc) violated = true;
-    if (P.eol_enc > P.min_enc) {
-        if (!((enc_l >= P.eol_enc && enc_r >= P.eol_enc) || (enc_b >= P.eol_enc && enc_t >= P.eol_enc))) violated = true;
+    if (!violated && P.eol_enc > P.min_enc) {
+        bool all_wide = (enc_b >= 40 && enc_t >= 40 && enc_l >= 40 && enc_r >= 40);
+        if (!all_wide && !((enc_l >= P.eol_enc && enc_r >= P.eol_enc) || (enc_b >= P.eol_enc && enc_t >= P.eol_enc)))
+            violated = true;
     }
     if (violated) atomic_fetch_add_explicit(out_vios, 1u, memory_order_relaxed);
     if (checks) {
@@ -438,7 +547,7 @@ kernel void antenna_v2_kernel(
     if (i >= n_nets) return;
     AntNet a = nets[i];
     if (a.gate_area <= 1e-6f) return;
-    const float thick[5] = {0.54f, 0.55f, 0.55f, 0.55f, 1.10f};
+    const float thick[5] = {0.54f, 0.54f, 0.54f, 0.54f, 1.19f};
     float cum_sw = 0.0f;
     for (int l = 0; l < 5; ++l) {
         if (a.len_m[l] <= 0.0f) continue;
@@ -477,37 +586,37 @@ kernel void gds_audit_kernel(
     long area2 = 0;
     long minx = ox, maxx = ox, miny = oy, maxy = oy;
     bool offgrid = false, acute = false;
-    bool is_mask = (pm.dtype == 0 && pm.flags == 0) &&
-        (pm.layer==21||pm.layer==22||pm.layer==30||pm.layer==31||pm.layer==32||
-         pm.layer==33||pm.layer==34||pm.layer==35||pm.layer==36||pm.layer==38||
-         pm.layer==40||pm.layer==41||pm.layer==42||pm.layer==46||pm.layer==81);
+    bool is_mask = (pm.dtype == 0) &&
+        (pm.layer==12||pm.layer==21||pm.layer==22||pm.layer==30||pm.layer==31||
+         pm.layer==32||pm.layer==33||pm.layer==34||pm.layer==35||pm.layer==36||
+         pm.layer==37||pm.layer==38||pm.layer==40||pm.layer==41||pm.layer==42||
+         pm.layer==46||pm.layer==49||pm.layer==55||pm.layer==81||pm.layer==204);
 
     for (uint i = 0; i < m; ++i) {
-        Pt2i p0 = pts[off + i], p1 = pts[off + ((i + 1) % m)], p2 = pts[off + ((i + 2) % m)];
+        Pt2i p0 = pts[off + i], p1 = pts[off + ((i + 1) % m)];
         long x0 = (long)p0.x - ox, y0 = (long)p0.y - oy;
         long x1 = (long)p1.x - ox, y1 = (long)p1.y - oy;
         area2 += x0 * y1 - x1 * y0;
         minx = min(minx, (long)p0.x); maxx = max(maxx, (long)p0.x);
         miny = min(miny, (long)p0.y); maxy = max(maxy, (long)p0.y);
         if (is_mask) {
-            if ((((long)p0.x * P.dbu_pm) % 5000L) != 0 || (((long)p0.y * P.dbu_pm) % 5000L) != 0) offgrid = true;
-            long vx0 = (long)p1.x - p0.x, vy0 = (long)p1.y - p0.y;
-            long vx1 = (long)p2.x - p1.x, vy1 = (long)p2.y - p1.y;
-            if ((vx0 != 0 || vy0 != 0) && (vx1 != 0 || vy1 != 0)) {
-                if (vx0 * vx1 + vy0 * vy1 < 0 && vx0 * vy1 - vy0 * vx1 != 0) acute = true;
-            }
+            if ((pm.flags & 2u) == 0 && ((((long)p0.x * P.dbu_pm) % 5000L) != 0 || (((long)p0.y * P.dbu_pm) % 5000L) != 0)) offgrid = true;
+            // Exact GF180MCU geom.rb ACUTE rule: edges must be 0, 45, 90, or -45 deg
+            long dx = (long)p1.x - p0.x, dy = (long)p1.y - p0.y;
+            long adx = (dx < 0) ? -dx : dx;
+            long ady = (dy < 0) ? -dy : dy;
+            if (adx != 0 && ady != 0 && adx != ady) acute = true;
         }
     }
     long abs_area2 = (area2 < 0) ? -area2 : area2;
     if (abs_area2 == 0) atomic_fetch_add_explicit(&out_cnt[0], 1u, memory_order_relaxed);
     if (offgrid)        atomic_fetch_add_explicit(&out_cnt[1], 1u, memory_order_relaxed);
     if (acute)          atomic_fetch_add_explicit(&out_cnt[2], 1u, memory_order_relaxed);
-    if (pm.dtype == 0 && (pm.layer==33||pm.layer==35||pm.layer==38||pm.layer==40||pm.layer==41)) {
+    if (pm.dtype == 0 && (pm.flags & 1u) == 0 && (pm.layer==33||pm.layer==35||pm.layer==38||pm.layer==40||pm.layer==41)) {
         long w_dbu = maxx - minx, h_dbu = maxy - miny;
         long w_pm = w_dbu * P.dbu_pm, h_pm = h_dbu * P.dbu_pm;
         long exp_pm = (pm.layer == 33) ? 220000L : 260000L;
-        if (w_pm <= 10000000L && h_pm <= 10000000L &&
-            (w_pm != exp_pm || h_pm != exp_pm || abs_area2 != 2L * w_dbu * h_dbu))
+        if (w_pm != exp_pm || h_pm != exp_pm || abs_area2 != 2L * w_dbu * h_dbu)
             atomic_fetch_add_explicit(&out_cnt[3], 1u, memory_order_relaxed);
     }
 }
@@ -561,6 +670,167 @@ static inline double rd_real8(const uint8_t* p) {
     return sign * ((double)mant / (double)(1ULL << 56)) * pow(16.0, (double)exp);
 }
 
+static inline uint64_t host_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline void metal_commit_check(id<MTLCommandBuffer> cb, const char* tag) {
+    if (!cb) { fprintf(stderr, "Metal ERROR: nil commandBuffer in %s\n", tag); exit(1); }
+    [cb commit];
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted || [cb error] != nil) {
+        fprintf(stderr, "Metal ERROR: GPU execution failed in %s (status=%lu): %s\n",
+                tag, (unsigned long)[cb status],
+                [cb error] ? [[[cb error] localizedDescription] UTF8String] : "unknown");
+        exit(1);
+    }
+}
+
+static inline id<MTLBuffer> metal_buf_bytes(id<MTLDevice> dev, const void* ptr, size_t len, const char* tag) {
+    id<MTLBuffer> b = [dev newBufferWithBytes:ptr length:std::max<size_t>(4, len) options:MTLResourceStorageModeShared];
+    if (!b) { fprintf(stderr, "Metal ERROR: buffer allocation failed (%zu B) in %s\n", len, tag); exit(1); }
+    return b;
+}
+
+static inline id<MTLBuffer> metal_buf_len(id<MTLDevice> dev, size_t len, const char* tag) {
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(4, len) options:MTLResourceStorageModeShared];
+    if (!b) { fprintf(stderr, "Metal ERROR: buffer allocation failed (%zu B) in %s\n", len, tag); exit(1); }
+    return b;
+}
+
+static void host_wl_refine(uint32_t nv, const std::vector<uint32_t>& off,
+                           const std::vector<uint32_t>& nbr, const std::vector<uint64_t>& elbl,
+                           std::vector<uint64_t>& col, int max_rounds = 64) {
+    std::vector<uint64_t> nxt(nv), tmp;
+    size_t prev_u = 0;
+    for (int r = 0; r < max_rounds; ++r) {
+        for (uint32_t u = 0; u < nv; ++u) {
+            uint32_t a = off[u], b = off[u + 1];
+            uint64_t s1 = 0ULL, s2 = 0ULL;
+            for (uint32_t e = a; e < b; ++e) {
+                uint64_t cv = col[nbr[e]], lb = elbl[e];
+                s1 += host_splitmix64(cv ^ lb);
+                s2 += host_splitmix64((cv * 0xd6e8feb86659fd93ULL) ^ lb);
+            }
+            nxt[u] = host_splitmix64(col[u] ^ host_splitmix64(s1) ^ (s2 * 0xa0761d6478bd642fULL) ^ (uint64_t)(b - a));
+        }
+        col.swap(nxt);
+        tmp = col; std::sort(tmp.begin(), tmp.end());
+        size_t uq = tmp.empty() ? 0 : 1;
+        for (size_t k = 1; k < tmp.size(); ++k) if (tmp[k] != tmp[k - 1]) uq++;
+        if (uq == prev_u || uq == nv) break;
+        prev_u = uq;
+    }
+}
+
+static bool host_verify_bij(uint32_t nv, const std::vector<uint64_t>& ic0, const std::vector<uint32_t>& off0,
+                            const std::vector<uint32_t>& nbr0, const std::vector<uint64_t>& elbl0,
+                            const std::vector<uint64_t>& ic1, const std::vector<uint32_t>& off1,
+                            const std::vector<uint32_t>& nbr1, const std::vector<uint64_t>& elbl1,
+                            const std::vector<uint32_t>& mp) {
+    std::vector<uint8_t> seen(nv, 0);
+    for (uint32_t u = 0; u < nv; ++u) {
+        uint32_t v = mp[u];
+        if (v >= nv || seen[v] || ic0[u] != ic1[v]) return false;
+        seen[v] = 1;
+        if (off0[u + 1] - off0[u] != off1[v + 1] - off1[v]) return false;
+        std::vector<std::pair<uint32_t, uint64_t>> e0, e1;
+        for (uint32_t e = off0[u]; e < off0[u + 1]; ++e) e0.push_back({mp[nbr0[e]], elbl0[e]});
+        for (uint32_t e = off1[v]; e < off1[v + 1]; ++e) e1.push_back({nbr1[e], elbl1[e]});
+        std::sort(e0.begin(), e0.end()); std::sort(e1.begin(), e1.end());
+        if (e0 != e1) return false;
+    }
+    return true;
+}
+
+enum MetalIRState { MIR_PROVED_ISO = 0, MIR_NON_ISO = 1, MIR_INCONCLUSIVE = 2 };
+
+static bool host_all_twins(const std::vector<uint32_t>& off, const std::vector<uint32_t>& nbr,
+                           const std::vector<uint64_t>& elbl, const std::vector<uint32_t>& cls) {
+    if (cls.size() < 2) return true;
+    auto sig = [&](uint32_t u) {
+        std::vector<std::pair<uint32_t, uint64_t>> v;
+        for (uint32_t e = off[u]; e < off[u + 1]; ++e) v.push_back({nbr[e], elbl[e]});
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    auto ref = sig(cls[0]);
+    for (size_t i = 1; i < cls.size(); ++i) if (sig(cls[i]) != ref) return false;
+    return true;
+}
+
+static MetalIRState host_ir_search(uint32_t nd, uint32_t nv,
+                                   const std::vector<uint64_t>& ic0, const std::vector<uint32_t>& off0,
+                                   const std::vector<uint32_t>& nbr0, const std::vector<uint64_t>& elbl0,
+                                   const std::vector<uint64_t>& ic1, const std::vector<uint32_t>& off1,
+                                   const std::vector<uint32_t>& nbr1, const std::vector<uint64_t>& elbl1,
+                                   std::vector<uint64_t> cs, std::vector<uint64_t> cl,
+                                   int depth, int& budget) {
+    uint64_t twin_step = 0;
+    for (;;) {
+        std::unordered_map<uint64_t, std::vector<uint32_t>> ds, dl, ns, nl;
+        for (uint32_t u = 0; u < nd; ++u) { ds[cs[u]].push_back(u); dl[cl[u]].push_back(u); }
+        for (uint32_t u = nd; u < nv; ++u) { ns[cs[u]].push_back(u); nl[cl[u]].push_back(u); }
+        if (ds.size() != dl.size() || ns.size() != nl.size()) return MIR_NON_ISO;
+
+        bool best_is_dev = true; uint64_t best_col = 0; size_t best_sz = (size_t)-1;
+        bool broke_twin = false;
+        auto scan = [&](const std::unordered_map<uint64_t, std::vector<uint32_t>>& ms,
+                        const std::unordered_map<uint64_t, std::vector<uint32_t>>& ml, bool is_dev) -> bool {
+            for (const auto& kv : ms) {
+                auto it = ml.find(kv.first);
+                if (it == ml.end() || it->second.size() != kv.second.size()) return false;
+                if (kv.second.size() > 1) {
+                    if (host_all_twins(off0, nbr0, elbl0, kv.second) && host_all_twins(off1, nbr1, elbl1, it->second)) {
+                        for (size_t k = 0; k < kv.second.size(); ++k) {
+                            uint64_t salt = host_splitmix64(0x7F4A7C159E3779B9ULL ^ (++twin_step * 0xBF58476D1CE4E5B9ULL));
+                            cs[kv.second[k]] = host_splitmix64(cs[kv.second[k]] ^ salt);
+                            cl[it->second[k]] = host_splitmix64(cl[it->second[k]] ^ salt);
+                        }
+                        broke_twin = true;
+                    } else if (kv.second.size() < best_sz) {
+                        best_sz = kv.second.size(); best_col = kv.first; best_is_dev = is_dev;
+                    }
+                }
+            }
+            return true;
+        };
+        if (!scan(ds, dl, true) || !scan(ns, nl, false)) return MIR_NON_ISO;
+        if (broke_twin) {
+            host_wl_refine(nv, off0, nbr0, elbl0, cs, 16);
+            host_wl_refine(nv, off1, nbr1, elbl1, cl, 16);
+            continue;
+        }
+        if (best_sz == (size_t)-1) {
+            std::vector<uint32_t> mp(nv);
+            for (const auto& kv : ds) mp[kv.second[0]] = dl[kv.first][0];
+            for (const auto& kv : ns) mp[kv.second[0]] = nl[kv.first][0];
+            return host_verify_bij(nv, ic0, off0, nbr0, elbl0, ic1, off1, nbr1, elbl1, mp) ? MIR_PROVED_ISO : MIR_NON_ISO;
+        }
+        if (budget <= 0 || depth >= 32) return MIR_INCONCLUSIVE;
+        const auto& s_cls = best_is_dev ? ds[best_col] : ns[best_col];
+        const auto& l_cls = best_is_dev ? dl[best_col] : nl[best_col];
+        uint32_t u0 = s_cls[0];
+        uint64_t salt = host_splitmix64(0xCAFEBABE12345678ULL + (uint64_t)depth * 0x9e3779b97f4a7c15ULL);
+        std::vector<uint64_t> ncs = cs; ncs[u0] = host_splitmix64(ncs[u0] ^ salt);
+        host_wl_refine(nv, off0, nbr0, elbl0, ncs, 64);
+        bool saw_inc = false;
+        for (uint32_t v0 : l_cls) {
+            if (budget <= 0) return MIR_INCONCLUSIVE;
+            budget--;
+            std::vector<uint64_t> ncl = cl; ncl[v0] = host_splitmix64(ncl[v0] ^ salt);
+            host_wl_refine(nv, off1, nbr1, elbl1, ncl, 64);
+            MetalIRState st = host_ir_search(nd, nv, ic0, off0, nbr0, elbl0, ic1, off1, nbr1, elbl1, ncs, ncl, depth + 1, budget);
+            if (st == MIR_PROVED_ISO) return MIR_PROVED_ISO;
+            if (st == MIR_INCONCLUSIVE) saw_inc = true;
+        }
+        return saw_inc ? MIR_INCONCLUSIVE : MIR_NON_ISO;
+    }
+}
+
 static int run_lvs(MetalCtx& M, const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) { perror("fopen"); return 1; }
@@ -573,11 +843,15 @@ static int run_lvs(MetalCtx& M, const char* path) {
                       std::vector<uint32_t>& nbr, std::vector<uint64_t>& elbl) -> bool {
         if (fread(&nd, 4, 1, f) != 1 || fread(&nn, 4, 1, f) != 1 || fread(&ne, 4, 1, f) != 1) return false;
         if (nd == 0 || nn == 0 || ne == 0) return false;
+        if ((uint64_t)nd + (uint64_t)nn > 0xFFFFFFFFULL) return false;
         uint32_t nv = nd + nn;
         ic.resize(nv); off.resize((size_t)nv + 1); nbr.resize(ne); elbl.resize(ne);
         if (fread(ic.data(), 8, nv, f) != nv || fread(off.data(), 4, (size_t)nv + 1, f) != (size_t)nv + 1 ||
             fread(nbr.data(), 4, ne, f) != ne || fread(elbl.data(), 8, ne, f) != ne) return false;
-        return off[nv] == ne;
+        if (off[0] != 0 || off[nv] != ne) return false;
+        for (uint32_t u = 0; u < nv; ++u) if (off[u] > off[u + 1]) return false;
+        for (uint32_t i = 0; i < ne; ++i) if (nbr[i] >= nv) return false;
+        return true;
     };
     uint32_t nd[2], nn[2], ne[2];
     std::vector<uint64_t> ic[2], elbl[2];
@@ -595,15 +869,16 @@ static int run_lvs(MetalCtx& M, const char* path) {
 
     for (int g = 0; g < 2; ++g) {
         uint32_t nv = nd[g] + nn[g];
-        id<MTLBuffer> b_c0   = [M.dev newBufferWithBytes:ic[g].data() length:(size_t)nv*8 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_c1   = [M.dev newBufferWithLength:(size_t)nv*8 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_off  = [M.dev newBufferWithBytes:off[g].data() length:((size_t)nv+1)*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_nbr  = [M.dev newBufferWithBytes:nbr[g].data() length:(size_t)ne[g]*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_elbl = [M.dev newBufferWithBytes:elbl[g].data() length:(size_t)ne[g]*8 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_c0   = metal_buf_bytes(M.dev, ic[g].data(), (size_t)nv*8, "lvs.c0");
+        id<MTLBuffer> b_c1   = metal_buf_len(M.dev, (size_t)nv*8, "lvs.c1");
+        id<MTLBuffer> b_off  = metal_buf_bytes(M.dev, off[g].data(), ((size_t)nv+1)*4, "lvs.off");
+        id<MTLBuffer> b_nbr  = metal_buf_bytes(M.dev, nbr[g].data(), (size_t)ne[g]*4, "lvs.nbr");
+        id<MTLBuffer> b_elbl = metal_buf_bytes(M.dev, elbl[g].data(), (size_t)ne[g]*8, "lvs.elbl");
 
         auto t0 = std::chrono::high_resolution_clock::now();
         id<MTLCommandBuffer> cb = [M.q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in lvs\n"); return 1; }
         [enc setComputePipelineState:pso];
         [enc setBuffer:b_off offset:0 atIndex:1];
         [enc setBuffer:b_nbr offset:0 atIndex:2];
@@ -614,7 +889,8 @@ static int run_lvs(MetalCtx& M, const char* path) {
             [enc setBuffer:(r % 2 == 0 ? b_c1 : b_c0) offset:0 atIndex:4];
             [enc dispatchThreads:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding];
+        metal_commit_check(cb, "run_lvs");
         gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         out_c[g].resize(nv);
         memcpy(out_c[g].data(), [b_c0 contents], (size_t)nv * 8);
@@ -635,18 +911,104 @@ static int run_lvs(MetalCtx& M, const char* path) {
     size_t n_diff = diff_multiset(std::vector<uint64_t>(out_c[0].begin()+nd[0], out_c[0].end()),
                                   std::vector<uint64_t>(out_c[1].begin()+nd[1], out_c[1].end()));
 
+    auto uniq_cnt = [](std::vector<uint64_t> v) {
+        std::sort(v.begin(), v.end());
+        size_t u = v.empty() ? 0 : 1;
+        for (size_t k = 1; k < v.size(); ++k) if (v[k] != v[k - 1]) u++;
+        return u;
+    };
+    size_t ud = uniq_cnt(std::vector<uint64_t>(out_c[0].begin(), out_c[0].begin() + nd[0]));
+    size_t un = uniq_cnt(std::vector<uint64_t>(out_c[0].begin() + nd[0], out_c[0].end()));
+
+    bool wl_ok = (nd[0] == nd[1] && nn[0] == nn[1] && ne[0] == ne[1] && d_diff == 0 && n_diff == 0);
+    MetalIRState final_st = MIR_NON_ISO;
+    if (wl_ok) {
+        uint32_t nv = nd[0] + nn[0];
+        if (ud == nd[0] && un == nn[0]) {
+            std::unordered_map<uint64_t, uint32_t> lay_dev, lay_net;
+            for (uint32_t u = 0; u < nd[1]; ++u) lay_dev[out_c[1][u]] = u;
+            for (uint32_t u = nd[1]; u < nv; ++u) lay_net[out_c[1][u]] = u;
+            std::vector<uint32_t> mp(nv);
+            for (uint32_t u = 0; u < nd[0]; ++u) mp[u] = lay_dev[out_c[0][u]];
+            for (uint32_t u = nd[0]; u < nv; ++u) mp[u] = lay_net[out_c[0][u]];
+            final_st = host_verify_bij(nv, ic[0], off[0], nbr[0], elbl[0], ic[1], off[1], nbr[1], elbl[1], mp)
+                ? MIR_PROVED_ISO : MIR_NON_ISO;
+        } else {
+            // O(N) true-twin (parallel finger) collapse at ANY graph scale before nv <= 50000 IR search!
+            uint64_t twin_step = 0;
+            bool resolved = false;
+            for (int iter = 0; iter < 16 && !resolved; ++iter) {
+                std::unordered_map<uint64_t, std::vector<uint32_t>> ds, dl, ns, nl;
+                for (uint32_t u = 0; u < nd[0]; ++u) { ds[out_c[0][u]].push_back(u); dl[out_c[1][u]].push_back(u); }
+                for (uint32_t u = nd[0]; u < nv; ++u) { ns[out_c[0][u]].push_back(u); nl[out_c[1][u]].push_back(u); }
+                if (ds.size() != dl.size() || ns.size() != nl.size()) { final_st = MIR_NON_ISO; resolved = true; break; }
+                bool broke_twin = false, has_non_twin = false;
+                auto scan_m = [&](const std::unordered_map<uint64_t, std::vector<uint32_t>>& ms,
+                                  const std::unordered_map<uint64_t, std::vector<uint32_t>>& ml) -> bool {
+                    for (const auto& kv : ms) {
+                        auto it = ml.find(kv.first);
+                        if (it == ml.end() || it->second.size() != kv.second.size()) return false;
+                        if (kv.second.size() > 1) {
+                            if (host_all_twins(off[0], nbr[0], elbl[0], kv.second) &&
+                                host_all_twins(off[1], nbr[1], elbl[1], it->second)) {
+                                for (size_t k = 0; k < kv.second.size(); ++k) {
+                                    uint64_t salt = host_splitmix64(0x7F4A7C159E3779B9ULL ^ (++twin_step * 0xBF58476D1CE4E5B9ULL));
+                                    out_c[0][kv.second[k]] = host_splitmix64(out_c[0][kv.second[k]] ^ salt);
+                                    out_c[1][it->second[k]] = host_splitmix64(out_c[1][it->second[k]] ^ salt);
+                                }
+                                broke_twin = true;
+                            } else {
+                                has_non_twin = true;
+                            }
+                        }
+                    }
+                    return true;
+                };
+                if (!scan_m(ds, dl) || !scan_m(ns, nl)) { final_st = MIR_NON_ISO; resolved = true; break; }
+                if (!broke_twin) {
+                    if (!has_non_twin) {
+                        std::vector<uint32_t> mp(nv);
+                        for (const auto& kv : ds) mp[kv.second[0]] = dl[kv.first][0];
+                        for (const auto& kv : ns) mp[kv.second[0]] = nl[kv.first][0];
+                        final_st = host_verify_bij(nv, ic[0], off[0], nbr[0], elbl[0], ic[1], off[1], nbr[1], elbl[1], mp)
+                            ? MIR_PROVED_ISO : MIR_NON_ISO;
+                        resolved = true;
+                    }
+                    break;
+                }
+                host_wl_refine(nv, off[0], nbr[0], elbl[0], out_c[0], 16);
+                host_wl_refine(nv, off[1], nbr[1], elbl[1], out_c[1], 16);
+            }
+            if (!resolved) {
+                if (nv <= 50000) {
+                    int budget = 512;
+                    final_st = host_ir_search(nd[0], nv, ic[0], off[0], nbr[0], elbl[0],
+                                              ic[1], off[1], nbr[1], elbl[1], out_c[0], out_c[1], 0, budget);
+                } else {
+                    final_st = MIR_INCONCLUSIVE;
+                }
+            }
+        }
+        if (final_st == MIR_NON_ISO) d_diff = std::max<size_t>(d_diff, 1);
+    }
+
+    const char* verdict = (final_st == MIR_PROVED_ISO)
+        ? "EXACT BIJECTION VERIFIED (100% PROVED GRAPH ISOMORPHISM)!"
+        : (final_st == MIR_INCONCLUSIVE)
+            ? "INCONCLUSIVE (0 WL diffs, unresolved symmetry / budget limit — run Netgen!)"
+            : "MISMATCH DETECTED!";
+
     printf("==============================================================================\n");
-    printf("  IronGPU-LVS (Apple Silicon Metal): 16-ROUND WEISFEILER-LEHMAN LVS PRE-CHECK\n");
+    printf("  IronGPU-LVS (Apple Silicon Metal): 16-ROUND WL + EXACT IR BIJECTION VERIFIER\n");
     printf("  GPU Device: %s (Unified Memory)\n", [[M.dev name] UTF8String]);
     printf("==============================================================================\n");
     printf("  Schematic: %u devices | %u nets | %u pin edges\n", nd[0], nn[0], ne[0] / 2);
     printf("  Layout:    %u devices | %u nets | %u pin edges\n", nd[1], nn[1], ne[1] / 2);
     printf("  Metal 16-Round WL Time: %.3f ms\n", gpu_ms);
     printf("  Device Mismatches: %zu  |  Net Mismatches: %zu\n", d_diff, n_diff);
-    printf("  VERDICT: %s\n", (d_diff == 0 && n_diff == 0) ?
-           "0 WL COLOR DIFFERENCES (1-WL PASS; run Netgen for final bijection signoff)" : "MISMATCH DETECTED!");
+    printf("  VERDICT: %s\n", verdict);
     printf("==============================================================================\n");
-    return (d_diff == 0 && n_diff == 0) ? 0 : 2;
+    return (final_st == MIR_PROVED_ISO) ? 0 : (final_st == MIR_INCONCLUSIVE ? 3 : 2);
 }
 
 static int run_antenna(MetalCtx& M, const char* path) {
@@ -660,21 +1022,22 @@ static int run_antenna(MetalCtx& M, const char* path) {
     fclose(f);
 
     id<MTLComputePipelineState> pso = M.pipe("antenna_v2_kernel");
-    id<MTLBuffer> b_n = [M.dev newBufferWithBytes:nets.data() length:nets.size()*sizeof(AntNet) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_v = [M.dev newBufferWithLength:5*4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_r = [M.dev newBufferWithLength:5*4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_n = metal_buf_bytes(M.dev, nets.data(), nets.size()*sizeof(AntNet), "ant.nets");
+    id<MTLBuffer> b_v = metal_buf_len(M.dev, 5*4, "ant.vios");
+    id<MTLBuffer> b_r = metal_buf_len(M.dev, 5*4, "ant.maxr");
     memset([b_v contents], 0, 20); memset([b_r contents], 0, 20);
 
     auto t0 = std::chrono::high_resolution_clock::now();
     id<MTLCommandBuffer> cb = [M.q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in antenna\n"); return 1; }
     [enc setComputePipelineState:pso];
     [enc setBuffer:b_n offset:0 atIndex:0];
     [enc setBytes:&n_nets length:4 atIndex:1];
     [enc setBuffer:b_v offset:0 atIndex:2];
     [enc setBuffer:b_r offset:0 atIndex:3];
     [enc dispatchThreads:MTLSizeMake(n_nets, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [enc endEncoding]; metal_commit_check(cb, "run_antenna");
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
     uint32_t* hv = (uint32_t*)[b_v contents];
@@ -694,7 +1057,7 @@ static int run_antenna(MetalCtx& M, const char* path) {
     return tot == 0 ? 0 : 2;
 }
 
-static int run_drc(MetalCtx& M, const char* dir) {
+static int run_drc(MetalCtx& M, const char* dir, bool require_all) {
     struct Rule { const char* name; int w, s, c; };
     static const Rule R[10] = {
         {"Nwell",860,600,8000},{"COMP",220,280,4000},{"Poly2",180,240,4000},{"Pplus",400,400,4000},{"Nplus",400,400,4000},
@@ -709,7 +1072,11 @@ static int run_drc(MetalCtx& M, const char* dir) {
     int loaded = 0;
     for (int li = 0; li < 10; ++li) {
         std::string p = std::string(dir) + "/" + R[li].name + "_edges.bin";
-        FILE* f = fopen(p.c_str(), "rb"); if (!f) continue;
+        FILE* f = fopen(p.c_str(), "rb");
+        if (!f) {
+            if (require_all) { fprintf(stderr, "ERROR: Required layer binary missing: %s (fail-closed)\n", p.c_str()); return 1; }
+            continue;
+        }
         char mag[8]; uint32_t ne = 0, np = 0; int32_t dx0, dy0, dx1, dy1;
         if (fread(mag,1,8,f)!=8 || memcmp(mag,"IGED0001",8)!=0 ||
             fread(&ne,4,1,f)!=1 || fread(&np,4,1,f)!=1 ||
@@ -750,26 +1117,27 @@ static int run_drc(MetalCtx& M, const char* dir) {
             int cy1 = std::max(0, std::min(gy-1, host_floor_div(y1 - dy0, R[li].c)));
             for (int cy=cy0; cy<=cy1; ++cy) for (int cx=cx0; cx<=cx1; ++cx) ce[cur[(size_t)cy*gx+cx]++] = i;
         }
-        id<MTLBuffer> be  = [M.dev newBufferWithBytes:edges.data() length:edges.size()*sizeof(Edge) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bo  = [M.dev newBufferWithBytes:off.data() length:off.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bce = [M.dev newBufferWithBytes:ce.data() length:ce.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bw  = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bs  = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bpl = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bph = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> be  = metal_buf_bytes(M.dev, edges.data(), edges.size()*sizeof(Edge), "drc.edges");
+        id<MTLBuffer> bo  = metal_buf_bytes(M.dev, off.data(), off.size()*4, "drc.off");
+        id<MTLBuffer> bce = metal_buf_bytes(M.dev, ce.data(), ce.size()*4, "drc.ce");
+        id<MTLBuffer> bw  = metal_buf_len(M.dev, 4, "drc.w");
+        id<MTLBuffer> bs  = metal_buf_len(M.dev, 4, "drc.s");
+        id<MTLBuffer> bpl = metal_buf_len(M.dev, 4, "drc.plo");
+        id<MTLBuffer> bph = metal_buf_len(M.dev, 4, "drc.phi");
         *(uint32_t*)[bw contents]=0; *(uint32_t*)[bs contents]=0; *(uint32_t*)[bpl contents]=0; *(uint32_t*)[bph contents]=0;
         struct { uint32_t ne; int32_t gx,gy,ox,oy,c,w,s; } prm = {ne, gx, gy, dx0, dy0, R[li].c, R[li].w, R[li].s};
 
         auto t0 = std::chrono::high_resolution_clock::now();
         id<MTLCommandBuffer> cb = [M.q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in drc\n"); return 1; }
         [enc setComputePipelineState:pso];
         [enc setBuffer:be offset:0 atIndex:0]; [enc setBuffer:bo offset:0 atIndex:1]; [enc setBuffer:bce offset:0 atIndex:2];
         [enc setBytes:&prm length:sizeof(prm) atIndex:3];
         [enc setBuffer:bw offset:0 atIndex:4]; [enc setBuffer:bs offset:0 atIndex:5];
         [enc setBuffer:bpl offset:0 atIndex:6]; [enc setBuffer:bph offset:0 atIndex:7];
         [enc dispatchThreads:MTLSizeMake(ne, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; metal_commit_check(cb, "run_drc");
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
         uint32_t hw = *(uint32_t*)[bw contents], hs = *(uint32_t*)[bs contents];
@@ -787,7 +1155,7 @@ static int run_drc(MetalCtx& M, const char* dir) {
     return (tot_w == 0 && tot_s == 0) ? 0 : 2;
 }
 
-static int run_viadrc(MetalCtx& M, const char* dir) {
+static int run_viadrc(MetalCtx& M, const char* dir, bool require_all) {
     struct VRule { const char* name; int exact_nm, min_s_nm, cell_nm; };
     static const VRule VR[5] = {
         {"Contact",220,250,2000},{"Via1",260,260,2000},{"Via2",260,260,2000},{"Via3",260,260,2000},{"Via4",260,260,2000},
@@ -801,7 +1169,11 @@ static int run_viadrc(MetalCtx& M, const char* dir) {
     int loaded = 0;
     for (int li = 0; li < 5; ++li) {
         std::string p = std::string(dir) + "/" + VR[li].name + "_vias.bin";
-        FILE* f = fopen(p.c_str(), "rb"); if (!f) continue;
+        FILE* f = fopen(p.c_str(), "rb");
+        if (!f) {
+            if (require_all) { fprintf(stderr, "ERROR: Required via layer binary missing: %s (fail-closed)\n", p.c_str()); return 1; }
+            continue;
+        }
         char mag[8]; uint32_t nv = 0; int32_t dx0, dy0, dx1, dy1;
         if (fread(mag,1,8,f)!=8 || memcmp(mag,"IGVI0001",8)!=0 ||
             fread(&nv,4,1,f)!=1 || fread(&dx0,4,1,f)!=1 || fread(&dy0,4,1,f)!=1 ||
@@ -818,16 +1190,14 @@ static int run_viadrc(MetalCtx& M, const char* dir) {
         int32_t max_w = VR[li].exact_nm, max_h = VR[li].exact_nm;
         for (uint32_t i = 0; i < nv; ++i) {
             int64_t w = (int64_t)vias[i].x1 - vias[i].x0, h = (int64_t)vias[i].y1 - vias[i].y0;
-            if (w > 10000 || h > 10000) continue;
-            if (w > max_w) max_w = (int32_t)w;
-            if (h > max_h) max_h = (int32_t)h;
+            if (w > max_w && w <= 20000) max_w = (int32_t)w;
+            if (h > max_h && h <= 20000) max_h = (int32_t)h;
         }
         int32_t gx = std::max<int32_t>(1, (int32_t)(((int64_t)dx1 - dx0) / VR[li].cell_nm + 2));
         int32_t gy = std::max<int32_t>(1, (int32_t)(((int64_t)dy1 - dy0) / VR[li].cell_nm + 2));
         size_t nc = (size_t)gx * (size_t)gy;
         std::vector<uint32_t> cnt(nc, 0);
         for (uint32_t i = 0; i < nv; ++i) {
-            if (((int64_t)vias[i].x1 - vias[i].x0) > 10000 || ((int64_t)vias[i].y1 - vias[i].y0) > 10000) continue;
             int cx = std::max(0, std::min(gx-1, host_floor_div((int64_t)vias[i].x0 - dx0, VR[li].cell_nm)));
             int cy = std::max(0, std::min(gy-1, host_floor_div((int64_t)vias[i].y0 - dy0, VR[li].cell_nm)));
             cnt[(size_t)cy * gx + cx]++;
@@ -837,31 +1207,31 @@ static int run_viadrc(MetalCtx& M, const char* dir) {
         std::vector<uint32_t> idx(std::max<size_t>(1, off[nc]), 0);
         auto cur = off;
         for (uint32_t i = 0; i < nv; ++i) {
-            if (((int64_t)vias[i].x1 - vias[i].x0) > 10000 || ((int64_t)vias[i].y1 - vias[i].y0) > 10000) continue;
             int cx = std::max(0, std::min(gx-1, host_floor_div((int64_t)vias[i].x0 - dx0, VR[li].cell_nm)));
             int cy = std::max(0, std::min(gy-1, host_floor_div((int64_t)vias[i].y0 - dy0, VR[li].cell_nm)));
             idx[cur[(size_t)cy * gx + cx]++] = i;
         }
-        id<MTLBuffer> bv  = [M.dev newBufferWithBytes:vias.data() length:vias.size()*sizeof(ViaBox) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bo  = [M.dev newBufferWithBytes:off.data() length:off.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bi  = [M.dev newBufferWithBytes:idx.data() length:idx.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bsz = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bsp = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bpl = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bph = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv  = metal_buf_bytes(M.dev, vias.data(), vias.size()*sizeof(ViaBox), "via.vias");
+        id<MTLBuffer> bo  = metal_buf_bytes(M.dev, off.data(), off.size()*4, "via.off");
+        id<MTLBuffer> bi  = metal_buf_bytes(M.dev, idx.data(), idx.size()*4, "via.idx");
+        id<MTLBuffer> bsz = metal_buf_len(M.dev, 4, "via.sz");
+        id<MTLBuffer> bsp = metal_buf_len(M.dev, 4, "via.sp");
+        id<MTLBuffer> bpl = metal_buf_len(M.dev, 4, "via.plo");
+        id<MTLBuffer> bph = metal_buf_len(M.dev, 4, "via.phi");
         *(uint32_t*)[bsz contents]=0; *(uint32_t*)[bsp contents]=0; *(uint32_t*)[bpl contents]=0; *(uint32_t*)[bph contents]=0;
         struct { uint32_t nv; int32_t gx,gy,ox,oy,c,ex,ms,mw,mh; } prm = {nv, gx, gy, dx0, dy0, VR[li].cell_nm, VR[li].exact_nm, VR[li].min_s_nm, max_w, max_h};
 
         auto t0 = std::chrono::high_resolution_clock::now();
         id<MTLCommandBuffer> cb = [M.q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in viadrc\n"); return 1; }
         [enc setComputePipelineState:pso];
         [enc setBuffer:bv offset:0 atIndex:0]; [enc setBuffer:bo offset:0 atIndex:1]; [enc setBuffer:bi offset:0 atIndex:2];
         [enc setBytes:&prm length:sizeof(prm) atIndex:3];
         [enc setBuffer:bsz offset:0 atIndex:4]; [enc setBuffer:bsp offset:0 atIndex:5];
         [enc setBuffer:bpl offset:0 atIndex:6]; [enc setBuffer:bph offset:0 atIndex:7];
         [enc dispatchThreads:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; metal_commit_check(cb, "run_viadrc");
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
         uint32_t hsz = *(uint32_t*)[bsz contents], hsp = *(uint32_t*)[bsp contents];
@@ -879,18 +1249,18 @@ static int run_viadrc(MetalCtx& M, const char* dir) {
     return (tot_sz == 0 && tot_sp == 0) ? 0 : 2;
 }
 
-static int run_enclose(MetalCtx& M, const char* vdir, const char* edir) {
+static int run_enclose(MetalCtx& M, const char* vdir, const char* edir, bool require_all) {
     struct EPair { const char* rule, *v, *m; int min_enc, eol_enc; };
     static const EPair EP[9] = {
-        {"CO.6  (Contact in Metal1)","Contact","Metal1", 5, 5},
+        {"CO.6  (Contact in Metal1)","Contact","Metal1", 5,60},
         {"V1.3  (Via1    in Metal1)","Via1",   "Metal1", 0,60},
-        {"V1.4  (Via1    in Metal2)","Via1",   "Metal2",10,10},
-        {"V2.3  (Via2    in Metal2)","Via2",   "Metal2",10,10},
-        {"V2.4  (Via2    in Metal3)","Via2",   "Metal3",10,10},
-        {"V3.3  (Via3    in Metal3)","Via3",   "Metal3",10,10},
-        {"V3.4  (Via3    in Metal4)","Via3",   "Metal4",10,10},
-        {"V4.3  (Via4    in Metal4)","Via4",   "Metal4",10,10},
-        {"V4.4  (Via4    in Metal5)","Via4",   "Metal5",40,40},
+        {"V1.4  (Via1    in Metal2)","Via1",   "Metal2",10,60},
+        {"V2.3  (Via2    in Metal2)","Via2",   "Metal2",10,60},
+        {"V2.4  (Via2    in Metal3)","Via2",   "Metal3",10,60},
+        {"V3.3  (Via3    in Metal3)","Via3",   "Metal3",10,60},
+        {"V3.4  (Via3    in Metal4)","Via3",   "Metal4",10,60},
+        {"V4.3  (Via4    in Metal4)","Via4",   "Metal4",10,60},
+        {"V4.4  (Via4    in Metal5)","Via4",   "Metal5",10,60},
     };
     const int CELL_NM = 4000;
     id<MTLComputePipelineState> pso = M.pipe("enclose_kernel");
@@ -904,7 +1274,12 @@ static int run_enclose(MetalCtx& M, const char* vdir, const char* edir) {
         std::string vp = std::string(vdir) + "/" + EP[pi].v + "_vias.bin";
         std::string ep = std::string(edir) + "/" + EP[pi].m + "_edges.bin";
         FILE* fv = fopen(vp.c_str(), "rb"); FILE* fe = fopen(ep.c_str(), "rb");
-        if (!fv || !fe) { if (fv) fclose(fv); if (fe) fclose(fe); continue; }
+        if (!fv || !fe) {
+            if (fv) fclose(fv);
+            if (fe) fclose(fe);
+            if (require_all) { fprintf(stderr, "ERROR: Required enclosure layer pair missing (%s / %s, fail-closed)\n", vp.c_str(), ep.c_str()); return 1; }
+            continue;
+        }
         char mv[8], me[8]; uint32_t nv=0, ne=0, np=0;
         int32_t vdx0,vdy0,vdx1,vdy1, dx0,dy0,dx1,dy1;
         if (fread(mv,1,8,fv)!=8 || memcmp(mv,"IGVI0001",8)!=0 || fread(&nv,4,1,fv)!=1 ||
@@ -923,10 +1298,8 @@ static int run_enclose(MetalCtx& M, const char* vdir, const char* edir) {
             continue;
         }
         if (ne == 0) {
-            uint32_t sv = 0;
-            for (const auto& vb : vias) if (((int64_t)vb.x1-vb.x0)<=10000 && ((int64_t)vb.y1-vb.y0)<=10000) sv++;
-            printf("  %-26s | %9u cuts | %11llu checks | enc(>=%2dnm) vios=%u |  0.00 ms\n", EP[pi].rule, nv, 0ULL, EP[pi].min_enc, sv);
-            tot_v += sv; continue;
+            printf("  %-26s | %9u cuts | %11llu checks | enc(>=%2dnm) vios=%u |  0.00 ms\n", EP[pi].rule, nv, 0ULL, EP[pi].min_enc, nv);
+            tot_v += nv; continue;
         }
         int32_t ox = std::min(dx0, vdx0), oy = std::min(dy0, vdy0);
         int32_t gx = std::max<int32_t>(1, (int32_t)(((int64_t)std::max(dx1, vdx1) - ox) / CELL_NM + 2));
@@ -955,26 +1328,27 @@ static int run_enclose(MetalCtx& M, const char* vdir, const char* edir) {
             int cy1 = std::max(0, std::min(gy-1, host_floor_div(y1 - oy, CELL_NM)));
             for (int cy=cy0; cy<=cy1; ++cy) for (int cx=cx0; cx<=cx1; ++cx) ce[cur[(size_t)cy*gx+cx]++] = i;
         }
-        id<MTLBuffer> bv  = [M.dev newBufferWithBytes:vias.data() length:vias.size()*sizeof(ViaBox) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> be  = [M.dev newBufferWithBytes:edges.data() length:edges.size()*sizeof(Edge) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bo  = [M.dev newBufferWithBytes:off.data() length:off.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bce = [M.dev newBufferWithBytes:ce.data() length:ce.size()*4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bvo = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bpl = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bph = [M.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv  = metal_buf_bytes(M.dev, vias.data(), vias.size()*sizeof(ViaBox), "enc.vias");
+        id<MTLBuffer> be  = metal_buf_bytes(M.dev, edges.data(), edges.size()*sizeof(Edge), "enc.edges");
+        id<MTLBuffer> bo  = metal_buf_bytes(M.dev, off.data(), off.size()*4, "enc.off");
+        id<MTLBuffer> bce = metal_buf_bytes(M.dev, ce.data(), ce.size()*4, "enc.ce");
+        id<MTLBuffer> bvo = metal_buf_len(M.dev, 4, "enc.vios");
+        id<MTLBuffer> bpl = metal_buf_len(M.dev, 4, "enc.plo");
+        id<MTLBuffer> bph = metal_buf_len(M.dev, 4, "enc.phi");
         *(uint32_t*)[bvo contents]=0; *(uint32_t*)[bpl contents]=0; *(uint32_t*)[bph contents]=0;
         struct { uint32_t nv; int32_t gx,gy,ox,oy,c,me,ee; } prm = {nv, gx, gy, ox, oy, CELL_NM, EP[pi].min_enc, EP[pi].eol_enc};
 
         auto t0 = std::chrono::high_resolution_clock::now();
         id<MTLCommandBuffer> cb = [M.q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in enclose\n"); return 1; }
         [enc setComputePipelineState:pso];
         [enc setBuffer:bv offset:0 atIndex:0]; [enc setBuffer:be offset:0 atIndex:1];
         [enc setBuffer:bo offset:0 atIndex:2]; [enc setBuffer:bce offset:0 atIndex:3];
         [enc setBytes:&prm length:sizeof(prm) atIndex:4];
         [enc setBuffer:bvo offset:0 atIndex:5]; [enc setBuffer:bpl offset:0 atIndex:6]; [enc setBuffer:bph offset:0 atIndex:7];
         [enc dispatchThreads:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; metal_commit_check(cb, "run_enclose");
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
         uint32_t hv = *(uint32_t*)[bvo contents];
@@ -991,7 +1365,110 @@ static int run_enclose(MetalCtx& M, const char* vdir, const char* edir) {
     return tot_v == 0 ? 0 : 2;
 }
 
-static int run_gds(MetalCtx& M, const char* path) {
+struct BBox64 {
+    int64_t x0 = LLONG_MAX, y0 = LLONG_MAX, x1 = LLONG_MIN, y1 = LLONG_MIN;
+    bool valid() const { return x0 <= x1 && y0 <= y1; }
+    void expand(int64_t x, int64_t y) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    void merge(const BBox64& o) { if (o.valid()) { expand(o.x0, o.y0); expand(o.x1, o.y1); } }
+};
+struct CellRef {
+    std::string target;
+    bool is_aref = false, reflect_x = false;
+    double mag = 1.0, angle_deg = 0.0;
+    int16_t cols = 1, rows = 1;
+    int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+};
+struct CellInfo {
+    BBox64 local_bb;
+    std::vector<CellRef> refs;
+    std::vector<uint32_t> poly_indices;
+    std::vector<uint32_t> guard_ring_polys;
+    std::vector<BBox64> guard_ring_path_boxes;
+    std::map<uint32_t, uint64_t> lhist;
+    uint32_t local_og = 0, local_ac = 0, local_badx = 0;
+    bool has_guard_ring_mk = false;
+};
+
+static inline bool host_pt_in_poly_m(double px, double py, const PolyMeta& pm, const std::vector<Pt2i>& pts) {
+    uint32_t n = pm.n_pts;
+    if (n < 3) return false;
+    uint32_t m = (pts[pm.pt_off].x == pts[pm.pt_off + n - 1].x &&
+                  pts[pm.pt_off].y == pts[pm.pt_off + n - 1].y) ? (n - 1) : n;
+    if (m < 3) return false;
+    bool inside = false;
+    for (uint32_t i = 0, j = m - 1; i < m; j = i++) {
+        double xi = pts[pm.pt_off + i].x, yi = pts[pm.pt_off + i].y;
+        double xj = pts[pm.pt_off + j].x, yj = pts[pm.pt_off + j].y;
+        if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+static inline bool is_gf180_mask_layer_m(uint16_t l, uint16_t d) {
+    if (d != 0) return false;
+    switch (l) {
+        case 12: case 21: case 22: case 30: case 31: case 32: case 33: case 34: case 35: case 36:
+        case 37: case 38: case 40: case 41: case 42: case 46: case 49: case 55: case 81: case 204:
+            return true;
+        default: return false;
+    }
+}
+
+static BBox64 transform_bb(const BBox64& bb, bool reflect_x, double mag, double angle_deg, int64_t tx, int64_t ty) {
+    if (!bb.valid()) return {};
+    int64_t xs[2] = {bb.x0, bb.x1}, ys[2] = {bb.y0, bb.y1};
+    double rad = angle_deg * 3.14159265358979323846 / 180.0;
+    double c = cos(rad), s = sin(rad);
+    BBox64 out;
+    for (int ix = 0; ix < 2; ++ix) for (int iy = 0; iy < 2; ++iy) {
+        double x = (double)xs[ix] * mag, y = (reflect_x ? -(double)ys[iy] : (double)ys[iy]) * mag;
+        out.expand(llround(x * c - y * s) + tx, llround(x * s + y * c) + ty);
+    }
+    return out;
+}
+
+static BBox64 compute_cell_bbox(const std::string& name, const std::unordered_map<std::string, CellInfo>& cells,
+                                std::unordered_map<std::string, BBox64>& memo, std::unordered_set<std::string>& vis,
+                                std::unordered_set<std::string>& reachable, uint32_t& ref_errs) {
+    reachable.insert(name);
+    auto mit = memo.find(name); if (mit != memo.end()) return mit->second;
+    auto cit = cells.find(name);
+    if (cit == cells.end()) { fprintf(stderr, "[Hierarchy FAIL] Undefined cell '%s'\n", name.c_str()); ref_errs++; return {}; }
+    if (vis.count(name))    { fprintf(stderr, "[Hierarchy FAIL] Cyclic ref '%s'\n", name.c_str()); ref_errs++; return {}; }
+    vis.insert(name);
+    BBox64 bb = cit->second.local_bb;
+    for (const auto& r : cit->second.refs) {
+        BBox64 cbb = compute_cell_bbox(r.target, cells, memo, vis, reachable, ref_errs);
+        if (!cbb.valid()) continue;
+        if (!r.is_aref || (r.cols <= 1 && r.rows <= 1)) {
+            bb.merge(transform_bb(cbb, r.reflect_x, r.mag, r.angle_deg, r.x0, r.y0));
+        } else {
+            double dxc = (r.cols > 0) ? ((double)(r.x1 - r.x0) / r.cols) : 0.0;
+            double dyc = (r.cols > 0) ? ((double)(r.y1 - r.y0) / r.cols) : 0.0;
+            double dxr = (r.rows > 0) ? ((double)(r.x2 - r.x0) / r.rows) : 0.0;
+            double dyr = (r.rows > 0) ? ((double)(r.y2 - r.y0) / r.rows) : 0.0;
+            int cs[2] = {0, std::max<int>(0, r.cols - 1)}, rs[2] = {0, std::max<int>(0, r.rows - 1)};
+            for (int ci : cs) for (int ri : rs)
+                bb.merge(transform_bb(cbb, r.reflect_x, r.mag, r.angle_deg, r.x0 + llround(ci*dxc + ri*dxr), r.y0 + llround(ci*dyc + ri*dyr)));
+        }
+    }
+    vis.erase(name); memo[name] = bb; return bb;
+}
+
+static int run_gds(MetalCtx& M, int argc, char** argv) {
+    const char* path = argv[2];
+    std::string req_top, req_slot;
+    bool ws_mode = false;
+    for (int a = 3; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--top" && a + 1 < argc) req_top = argv[++a];
+        else if (s == "--slot" && a + 1 < argc) { req_slot = argv[++a]; ws_mode = true; }
+        else if (s == "--wafer-space") ws_mode = true;
+    }
     auto t_start = std::chrono::high_resolution_clock::now();
     FILE* f = fopen(path, "rb"); if (!f) { perror("fopen"); return 1; }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
@@ -1004,75 +1481,235 @@ static int run_gds(MetalCtx& M, const char* path) {
 
     double dbu_m = 0.0; bool saw_units = false, saw_endlib = false, truncated = false;
     int64_t dbu_pm = 1000;
-    std::vector<PolyMeta> polys; std::vector<Pt2i> pts;
-    polys.reserve(1000000); pts.reserve(5000000);
-    std::string last_s, top_g; bool in_b = false, in_r = false; uint16_t cl = 0, cd = 0;
-    uint32_t sref_og = 0;
+    std::vector<PolyMeta> all_polys; std::vector<Pt2i> pts;
+    all_polys.reserve(1000000); pts.reserve(5000000);
+    std::unordered_map<std::string, CellInfo> cells;
+    std::unordered_set<std::string> all_c, ref_c;
+    std::string last_s; bool in_b = false, in_p = false, in_r = false; uint16_t cl = 0, cd = 0;
+    int32_t cur_pw = 0, cur_pt = 0, cur_be = 0, cur_ee = 0;
+    std::vector<Pt2i> cur_ppts;
+    uint32_t n_paths = 0;
+    CellRef cur_ref;
     size_t pos = 0;
     while (pos < fsz) {
         if (pos + 4 > fsz) { truncated = true; break; }
-        uint16_t rlen = rd_u16(&buf[pos]); if (rlen < 4 || pos + rlen > fsz) { truncated = true; break; }
-        uint8_t rt = buf[pos + 2]; const uint8_t* p = &buf[pos + 4]; size_t dl = rlen - 4;
+        uint16_t rlen = rd_u16(buf.data() + pos); if (rlen < 4 || pos + rlen > fsz) { truncated = true; break; }
+        uint8_t rt = buf[pos + 2]; const uint8_t* p = buf.data() + pos + 4; size_t dl = rlen - 4;
         if (rt == 0x03 && dl >= 16) { dbu_m = rd_real8(p + 8); saw_units = true; dbu_pm = llround(dbu_m * 1e12); }
         else if (rt == 0x04) { saw_endlib = true; }
-        else if (rt == 0x06) { last_s.assign((const char*)p, strnlen((const char*)p, dl)); if (last_s == "chip_top") top_g = last_s; }
-        else if (rt == 0x08) { in_b = true; in_r = false; cl = cd = 0; }
-        else if (rt == 0x0A || rt == 0x0B) { in_r = true; in_b = false; }
-        else if (rt == 0x0D && in_b && dl >= 2) cl = (uint16_t)rd_i16(p);
-        else if (rt == 0x0E && in_b && dl >= 2) cd = (uint16_t)rd_i16(p);
+        else if (rt == 0x06) { last_s.assign((const char*)p, strnlen((const char*)p, dl)); all_c.insert(last_s); cells[last_s]; }
+        else if (rt == 0x08 || rt == 0x2D) { in_b = true; in_p = false; in_r = false; cl = cd = 0; }
+        else if (rt == 0x09) { n_paths++; in_p = true; in_b = false; in_r = false; cl = cd = 0; cur_pw = cur_pt = cur_be = cur_ee = 0; cur_ppts.clear(); }
+        else if (rt == 0x0A || rt == 0x0B) { in_r = true; in_b = false; in_p = false; cur_ref = CellRef{}; cur_ref.is_aref = (rt == 0x0B); }
+        else if (rt == 0x12 && in_r) { cur_ref.target.assign((const char*)p, strnlen((const char*)p, dl)); ref_c.insert(cur_ref.target); }
+        else if (rt == 0x1A && in_r && dl >= 2) { cur_ref.reflect_x = (rd_u16(p) & 0x8000u) != 0; }
+        else if (rt == 0x1B && in_r && dl >= 8) { cur_ref.mag = rd_real8(p); }
+        else if (rt == 0x1C && in_r && dl >= 8) { cur_ref.angle_deg = rd_real8(p); }
+        else if (rt == 0x13 && in_r && dl >= 4) { cur_ref.cols = rd_i16(p); cur_ref.rows = rd_i16(p + 2); }
+        else if (rt == 0x0D && (in_b || in_p) && dl >= 2) cl = (uint16_t)rd_i16(p);
+        else if ((rt == 0x0E || rt == 0x2E) && (in_b || in_p) && dl >= 2) cd = (uint16_t)rd_i16(p);
+        else if (rt == 0x0F && in_p && dl >= 4) cur_pw = rd_i32(p);
+        else if (rt == 0x21 && in_p && dl >= 2) cur_pt = rd_i16(p);
+        else if (rt == 0x30 && in_p && dl >= 4) cur_be = rd_i32(p);
+        else if (rt == 0x31 && in_p && dl >= 4) cur_ee = rd_i32(p);
         else if (rt == 0x10 && in_b && dl >= 8) {
             uint32_t np = (uint32_t)(dl / 8), off = (uint32_t)pts.size();
-            for (uint32_t i = 0; i < np; ++i) pts.push_back({rd_i32(p+i*8), rd_i32(p+i*8+4)});
-            bool fa = (last_s.find("ws_ip__")!=std::string::npos || last_s.find("POWER_RAIL_COR")!=std::string::npos || last_s.find("3LM_METAL_RAIL")!=std::string::npos);
-            polys.push_back({off, (uint16_t)std::min<uint32_t>(np, 65535), cl, cd, (uint16_t)(fa ? 1 : 0)});
-        } else if (rt == 0x10 && in_r && dl >= 8 && dbu_pm > 0) {
-            if (last_s.find("ws_ip__") == std::string::npos) {
-                uint32_t np = (uint32_t)(dl / 8);
-                for (uint32_t i = 0; i < np; ++i) {
-                    int64_t rx = rd_i32(p+i*8), ry = rd_i32(p+i*8+4);
-                    if (((rx * dbu_pm) % 5000LL) != 0 || ((ry * dbu_pm) % 5000LL) != 0) { sref_og++; break; }
-                }
+            CellInfo& ci = cells[last_s];
+            for (uint32_t i = 0; i < np; ++i) {
+                int32_t vx = rd_i32(p+i*8), vy = rd_i32(p+i*8+4);
+                pts.push_back({vx, vy}); ci.local_bb.expand(vx, vy);
             }
-        } else if (rt == 0x11) { in_b = false; in_r = false; }
+            uint32_t pidx = (uint32_t)all_polys.size();
+            ci.poly_indices.push_back(pidx);
+            all_polys.push_back({off, (uint16_t)std::min<uint32_t>(np, 65535), cl, cd, 0});
+            if (cl == 167 && cd == 5) { ci.has_guard_ring_mk = true; ci.guard_ring_polys.push_back(pidx); }
+            ci.lhist[((uint32_t)cl << 16) | cd]++;
+        } else if (rt == 0x10 && in_p && dl >= 8) {
+            uint32_t np = (uint32_t)(dl / 8);
+            for (uint32_t i = 0; i < np; ++i) cur_ppts.push_back({rd_i32(p+i*8), rd_i32(p+i*8+4)});
+        } else if (rt == 0x10 && in_r && dl >= 8) {
+            uint32_t np = (uint32_t)(dl / 8);
+            cur_ref.x0 = rd_i32(p); cur_ref.y0 = rd_i32(p+4);
+            if (np >= 2) { cur_ref.x1 = rd_i32(p+8); cur_ref.y1 = rd_i32(p+12); }
+            if (np >= 3) { cur_ref.x2 = rd_i32(p+16); cur_ref.y2 = rd_i32(p+20); }
+        } else if (rt == 0x11) {
+            if (in_p && !cur_ppts.empty()) {
+                CellInfo& ci = cells[last_s];
+                int64_t aw = llabs((int64_t)cur_pw), hw = aw / 2;
+                int64_t bgn_ext = (cur_pt == 4) ? llabs((int64_t)cur_be) : ((cur_pt == 1 || cur_pt == 2) ? hw : 0LL);
+                int64_t end_ext = (cur_pt == 4) ? llabs((int64_t)cur_ee) : ((cur_pt == 1 || cur_pt == 2) ? hw : 0LL);
+                BBox64 path_bb;
+                if (is_gf180_mask_layer_m(cl, cd) && dbu_pm > 0) {
+                    if (((aw * dbu_pm) % 10000LL) != 0 || ((bgn_ext * dbu_pm) % 5000LL) != 0 || ((end_ext * dbu_pm) % 5000LL) != 0)
+                        ci.local_og++;
+                }
+                for (size_t i = 0; i < cur_ppts.size(); ++i) {
+                    int64_t vx = cur_ppts[i].x, vy = cur_ppts[i].y;
+                    if (is_gf180_mask_layer_m(cl, cd) && dbu_pm > 0 && (((vx*dbu_pm)%5000LL)!=0 || ((vy*dbu_pm)%5000LL)!=0))
+                        ci.local_og++;
+                    if (cur_ppts.size() == 1) {
+                        int64_t pad = std::max(hw, std::max(bgn_ext, end_ext));
+                        BBox64 seg_bb;
+                        seg_bb.expand(vx - pad, vy - pad); seg_bb.expand(vx + pad, vy + pad);
+                        path_bb.merge(seg_bb);
+                        if (cl == 167 && cd == 5) ci.guard_ring_path_boxes.push_back(seg_bb);
+                    } else if (i + 1 < cur_ppts.size()) {
+                        int64_t nx = cur_ppts[i+1].x, ny = cur_ppts[i+1].y;
+                        int64_t dx = nx - vx, dy = ny - vy, adx = llabs(dx), ady = llabs(dy);
+                        if (is_gf180_mask_layer_m(cl, cd) && adx != 0 && ady != 0 && adx != ady) ci.local_ac++;
+                        int64_t px = (dy == 0) ? 0 : hw, py = (dx == 0) ? 0 : hw;
+                        int64_t tx0 = (i == 0 && dx != 0) ? bgn_ext : 0, ty0 = (i == 0 && dy != 0) ? bgn_ext : 0;
+                        int64_t tx1 = (i + 2 == cur_ppts.size() && dx != 0) ? end_ext : 0, ty1 = (i + 2 == cur_ppts.size() && dy != 0) ? end_ext : 0;
+                        BBox64 seg_bb;
+                        seg_bb.expand(vx - px - tx0, vy - py - ty0); seg_bb.expand(vx + px + tx0, vy + py + ty0);
+                        seg_bb.expand(nx - px - tx1, ny - py - ty1); seg_bb.expand(nx + px + tx1, ny + py + ty1);
+                        path_bb.merge(seg_bb);
+                        if (cl == 167 && cd == 5) ci.guard_ring_path_boxes.push_back(seg_bb);
+                    }
+                }
+                ci.local_bb.merge(path_bb);
+                if (cl == 167 && cd == 5) ci.has_guard_ring_mk = true;
+                ci.lhist[((uint32_t)cl << 16) | cd]++;
+            } else if (in_r && !cur_ref.target.empty()) {
+                CellInfo& ci = cells[last_s];
+                if (dbu_pm > 0) {
+                    if (((cur_ref.x0 * dbu_pm) % 5000LL) != 0 || ((cur_ref.y0 * dbu_pm) % 5000LL) != 0) ci.local_og++;
+                    if (cur_ref.is_aref) {
+                        if (cur_ref.cols <= 0 || cur_ref.rows <= 0) ci.local_badx++;
+                        else {
+                            int64_t cmod = (int64_t)cur_ref.cols * 5000LL, rmod = (int64_t)cur_ref.rows * 5000LL;
+                            if ((((cur_ref.x1-cur_ref.x0)*dbu_pm)%cmod)!=0 || (((cur_ref.y1-cur_ref.y0)*dbu_pm)%cmod)!=0 ||
+                                (((cur_ref.x2-cur_ref.x0)*dbu_pm)%rmod)!=0 || (((cur_ref.y2-cur_ref.y0)*dbu_pm)%rmod)!=0)
+                                ci.local_og++;
+                        }
+                    }
+                }
+                if (fabs(cur_ref.mag - 1.0) > 1e-9) ci.local_badx++;
+                double rem90 = fmod(fabs(cur_ref.angle_deg), 90.0);
+                if (rem90 > 1e-6 && fabs(rem90 - 90.0) > 1e-6) ci.local_badx++;
+                ci.refs.push_back(cur_ref);
+            }
+            in_b = false; in_p = false; in_r = false;
+        }
         pos += rlen;
         if (saw_endlib) break;
     }
-    if (truncated || !saw_endlib || !saw_units || dbu_pm <= 0 || polys.empty()) {
+    if (truncated || !saw_endlib || !saw_units || dbu_pm <= 0 || (all_polys.empty() && n_paths == 0)) {
         fprintf(stderr, "ERROR: Corrupt, truncated, or empty GDSII stream!\n");
         return 1;
     }
+    std::vector<std::string> tops;
+    for (const auto& c : all_c) if (!ref_c.count(c)) tops.push_back(c);
+    std::sort(tops.begin(), tops.end());
+    std::string det_top = (!req_top.empty() && cells.count(req_top)) ? req_top : (tops.empty() ? last_s : tops[0]);
+    std::unordered_map<std::string, BBox64> bb_memo; std::unordered_set<std::string> bb_vis, reachable;
+    uint32_t ref_errs = 0;
+    BBox64 top_bb = compute_cell_bbox(det_top, cells, bb_memo, bb_vis, reachable, ref_errs);
+
+    std::vector<PolyMeta> polys; polys.reserve(all_polys.size());
+    std::map<uint32_t, uint64_t> lhist;
+    uint32_t sref_og = 0, path_ac = 0, bad_x = 0;
+    for (const auto& cname : reachable) {
+        auto it = cells.find(cname); if (it == cells.end()) continue;
+        const CellInfo& ci = it->second;
+        sref_og += ci.local_og; path_ac += ci.local_ac; bad_x += ci.local_badx;
+        for (const auto& kv : ci.lhist) lhist[kv.first] += kv.second;
+        uint16_t base_cf = 0u;
+        if (ws_mode && (cname == "3LM_METAL_RAIL" || cname == "POWER_RAIL_COR" ||
+                        cname == "POWER_RAIL_COR_0" || cname == "POWER_RAIL_COR_1")) {
+            base_cf |= 2u;
+        }
+        for (uint32_t pi : ci.poly_indices) {
+            PolyMeta pm = all_polys[pi];
+            uint16_t pf = base_cf;
+            if (ci.has_guard_ring_mk && pm.dtype == 0 &&
+                (pm.layer == 33 || pm.layer == 35 || pm.layer == 38 || pm.layer == 40 || pm.layer == 41) &&
+                pm.n_pts >= 3) {
+                int64_t vx0 = LLONG_MAX, vy0 = LLONG_MAX, vx1 = LLONG_MIN, vy1 = LLONG_MIN;
+                for (uint32_t k = 0; k < pm.n_pts; ++k) {
+                    int64_t x = pts[pm.pt_off + k].x, y = pts[pm.pt_off + k].y;
+                    if (x < vx0) vx0 = x; if (x > vx1) vx1 = x;
+                    if (y < vy0) vy0 = y; if (y > vy1) vy1 = y;
+                }
+                double vcx = 0.5 * (double)(vx0 + vx1), vcy = 0.5 * (double)(vy0 + vy1);
+                bool in_gr = false;
+                for (uint32_t gp : ci.guard_ring_polys)
+                    if (host_pt_in_poly_m(vcx, vcy, all_polys[gp], pts)) { in_gr = true; break; }
+                if (!in_gr)
+                    for (const auto& gb : ci.guard_ring_path_boxes)
+                        if (vcx >= gb.x0 && vcx <= gb.x1 && vcy >= gb.y0 && vcy <= gb.y1) { in_gr = true; break; }
+                if (in_gr) pf |= 1u;
+            }
+            pm.flags = pf;
+            polys.push_back(pm);
+        }
+    }
+
+    uint32_t ws_errs = ref_errs;
+    auto lcnt = [&](uint16_t l, uint16_t d) { auto it = lhist.find(((uint32_t)l << 16) | d); return it == lhist.end() ? 0ULL : it->second; };
+    if (!top_bb.valid()) { fprintf(stderr, "[CheckSize FAIL] Empty/invalid top bbox\n"); ws_errs++; }
+    if (!req_top.empty() && (tops.size() != 1 || tops[0] != req_top)) {
+        fprintf(stderr, "[CheckTopLevel FAIL] Expected '%s', found %zu\n", req_top.c_str(), tops.size()); ws_errs++;
+    } else if (req_top.empty() && ws_mode && tops.size() != 1) {
+        fprintf(stderr, "[CheckTopLevel FAIL] Expected 1 top cell, found %zu\n", tops.size()); ws_errs++;
+    }
+    if (ws_mode) {
+        if (dbu_pm != 1000) { fprintf(stderr, "[CheckSize FAIL] DBU != 1nm\n"); ws_errs++; }
+        if (top_bb.valid() && (top_bb.x0 != 0 || top_bb.y0 != 0)) { fprintf(stderr, "[CheckSize FAIL] Origin != (0,0)\n"); ws_errs++; }
+        if (lcnt(82, 0) > 0 || lcnt(53, 0) > 0 || lcnt(24, 0) > 0 || lcnt(96, 0) > 0) {
+            fprintf(stderr, "[Layer FAIL] Forbidden wafer.space layer present\n"); ws_errs++;
+        }
+        if (lcnt(167, 5) == 0) { fprintf(stderr, "[Layer FAIL] Missing GUARD_RING_MK (167/5)\n"); ws_errs++; }
+        if (!req_slot.empty() && top_bb.valid()) {
+            int64_t ew_pm = 0, eh_pm = 0;
+            if      (req_slot == "1x1")     { ew_pm = 3932000000LL; eh_pm = 5122000000LL; }
+            else if (req_slot == "1x0p5")   { ew_pm = 3932000000LL; eh_pm = 2531000000LL; }
+            else if (req_slot == "0p5x1")   { ew_pm = 1936000000LL; eh_pm = 5122000000LL; }
+            else if (req_slot == "0p5x0p5") { ew_pm = 1936000000LL; eh_pm = 2531000000LL; }
+            else { fprintf(stderr, "[CheckSize FAIL] Unknown slot '%s'\n", req_slot.c_str()); ws_errs++; }
+            if (ew_pm > 0 && ((top_bb.x1 - top_bb.x0) * dbu_pm != ew_pm || (top_bb.y1 - top_bb.y0) * dbu_pm != eh_pm)) {
+                fprintf(stderr, "[CheckSize FAIL] Exact die size mismatch for slot %s\n", req_slot.c_str()); ws_errs++;
+            }
+        }
+    }
     double parse_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_start).count();
 
-    id<MTLComputePipelineState> pso = M.pipe("gds_audit_kernel");
-    id<MTLBuffer> bp = [M.dev newBufferWithBytes:polys.data() length:polys.size()*sizeof(PolyMeta) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bx = [M.dev newBufferWithBytes:pts.data() length:pts.size()*sizeof(Pt2i) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bc = [M.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    memset([bc contents], 0, 16);
-    struct { uint32_t np, pad; int64_t dbu_pm; } prm = {(uint32_t)polys.size(), 0, dbu_pm};
+    uint32_t h_za = 0, h_og = 0, h_ac = 0, h_bv = 0;
+    double gpu_ms = 0.0;
+    if (!polys.empty()) {
+        id<MTLComputePipelineState> pso = M.pipe("gds_audit_kernel");
+        id<MTLBuffer> bp = metal_buf_bytes(M.dev, polys.data(), polys.size()*sizeof(PolyMeta), "gds.polys");
+        id<MTLBuffer> bx = metal_buf_bytes(M.dev, pts.data(), pts.size()*sizeof(Pt2i), "gds.pts");
+        id<MTLBuffer> bc = metal_buf_len(M.dev, 16, "gds.cnt");
+        memset([bc contents], 0, 16);
+        struct { uint32_t np, pad; int64_t dbu_pm; } prm = {(uint32_t)polys.size(), 0, dbu_pm};
 
-    auto t0 = std::chrono::high_resolution_clock::now();
-    id<MTLCommandBuffer> cb = [M.q commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:bp offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
-    [enc setBytes:&prm length:sizeof(prm) atIndex:2]; [enc setBuffer:bc offset:0 atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(polys.size(), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    double tot_ms = std::chrono::duration<double, std::milli>(t1 - t_start).count();
-    uint32_t* hc = (uint32_t*)[bc contents];
-    uint32_t h_og = hc[1] + sref_og;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        id<MTLCommandBuffer> cb = [M.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) { fprintf(stderr, "Metal ERROR: nil encoder in gds\n"); return 1; }
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bp offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
+        [enc setBytes:&prm length:sizeof(prm) atIndex:2]; [enc setBuffer:bc offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(polys.size(), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding]; metal_commit_check(cb, "run_gds");
+        gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        uint32_t* hc = (uint32_t*)[bc contents];
+        h_za = hc[0]; h_og = hc[1]; h_ac = hc[2]; h_bv = hc[3];
+    }
+    double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_start).count();
+    h_og += sref_og;
+    h_ac += path_ac + bad_x;
 
     printf("==============================================================================\n");
     printf("  IronGPU-GDSAudit (Apple Silicon Metal): ZERO-DEP RAW GDSII AUDITOR\n");
     printf("  GPU Device: %s (Unified Memory)\n", [[M.dev name] UTF8String]);
-    printf("  Raw GDSII:  %.1f MB | DBU=%.3f nm | %zu polys | %zu vertices | Top: %s\n",
-           fsz/1e6, dbu_pm/1000.0, polys.size(), pts.size(), top_g.c_str());
+    printf("  Raw GDSII:  %.1f MB | DBU=%.3f nm | %zu polys | %u paths | Top: %s (ws_errs=%u)\n",
+           fsz/1e6, dbu_pm/1000.0, polys.size(), n_paths, det_top.c_str(), ws_errs);
     printf("  Timings:    Disk+Parse=%.1f ms | Metal GPU=%.3f ms | TOTAL=%.1f ms!\n", parse_ms, gpu_ms, tot_ms);
-    printf("  [1] Zero-Area: %u | [2] Off-Grid 5nm: %u | [3] Acute: %u | [4] Bad Via: %u\n", hc[0], h_og, hc[2], hc[3]);
+    printf("  [1] Zero-Area: %u | [2] Off-Grid 5nm: %u | [3] Non-45/Xform: %u | [4] Bad Via: %u\n", h_za, h_og, h_ac, h_bv);
     printf("==============================================================================\n");
-    return (hc[0] == 0 && h_og == 0 && hc[2] == 0 && hc[3] == 0) ? 0 : 2;
+    return (ws_errs == 0 && h_za == 0 && h_og == 0 && h_ac == 0 && h_bv == 0) ? 0 : 2;
 }
 
 int main(int argc, char** argv) {
@@ -1090,15 +1727,17 @@ int main(int argc, char** argv) {
         }
         MetalCtx M = init_metal();
         std::string mode = argv[1];
+        bool require_all = false;
+        for (int a = 3; a < argc; ++a) if (std::string(argv[a]) == "--require-all-layers") require_all = true;
         if (mode == "lvs")     return run_lvs(M, argv[2]);
         if (mode == "antenna") return run_antenna(M, argv[2]);
-        if (mode == "drc")     return run_drc(M, argv[2]);
-        if (mode == "viadrc")  return run_viadrc(M, argv[2]);
+        if (mode == "drc")     return run_drc(M, argv[2], require_all);
+        if (mode == "viadrc")  return run_viadrc(M, argv[2], require_all);
         if (mode == "enclose") {
-            if (argc < 4) { fprintf(stderr, "Usage: %s enclose <vias_dir> <edges_dir>\n", argv[0]); return 1; }
-            return run_enclose(M, argv[2], argv[3]);
+            if (argc < 4) { fprintf(stderr, "Usage: %s enclose <vias_dir> <edges_dir> [--require-all-layers]\n", argv[0]); return 1; }
+            return run_enclose(M, argv[2], argv[3], require_all);
         }
-        if (mode == "gds")     return run_gds(M, argv[2]);
+        if (mode == "gds")     return run_gds(M, argc, argv);
         fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
         return 1;
     }

@@ -59,10 +59,7 @@ __global__ void via_drc_kernel(
     int64_t w = (int64_t)a.x1 - (int64_t)a.x0;
     int64_t h = (int64_t)a.y1 - (int64_t)a.y0;
 
-    // GF180MCU sealring uses continuous ring via bars (> 10 um); skip sealring bars for standard cut check
-    if (w > 10000 || h > 10000) return;
-
-    // Rule 1: Exact cut dimensions (CO.1 / V*.1)
+    // Rule 1: Exact cut dimensions (CO.1 / V*.1 — no blanket 10um exemption!)
     if (w != exact_nm || h != exact_nm) {
         atomicAdd(out_size_vios, 1u);
     }
@@ -87,7 +84,6 @@ __global__ void via_drc_kernel(
                 uint32_t j = cell_idx[k];
                 if (j <= i) continue; // canonical unordered pair (i < j)
                 ViaBox b = vias[j];
-                if (((int64_t)b.x1 - b.x0) > 10000 || ((int64_t)b.y1 - b.y0) > 10000) continue;
                 pairs++;
 
                 int64_t dx = max((int64_t)0, max((int64_t)a.x0 - b.x1, (int64_t)b.x0 - a.x1));
@@ -109,7 +105,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string dir = argv[1];
-    int gpu_id = gpu_select_device((argc >= 3) ? atoi(argv[2]) : 0);
+    int req_gpu = 0;
+    bool require_all = false;
+    for (int a = 2; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--require-all-layers") require_all = true;
+        else if (s[0] != '-') req_gpu = atoi(s.c_str());
+    }
+    int gpu_id = gpu_select_device(req_gpu);
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
@@ -127,7 +130,13 @@ int main(int argc, char** argv) {
         const ViaRule& R = GF180_VIAS[li];
         std::string path = dir + "/" + R.name + "_vias.bin";
         FILE* f = fopen(path.c_str(), "rb");
-        if (!f) continue;
+        if (!f) {
+            if (require_all) {
+                fprintf(stderr, "ERROR: Required via layer binary missing: %s (fail-closed)\n", path.c_str());
+                return 1;
+            }
+            continue;
+        }
 
         char magic[8];
         uint32_t n_vias = 0;
@@ -156,9 +165,8 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < n_vias; ++i) {
             int64_t w = (int64_t)vias[i].x1 - vias[i].x0;
             int64_t h = (int64_t)vias[i].y1 - vias[i].y0;
-            if (w > 10000 || h > 10000) continue;
-            if (w > max_via_w) max_via_w = (int32_t)w;
-            if (h > max_via_h) max_via_h = (int32_t)h;
+            if (w > max_via_w && w <= 20000) max_via_w = (int32_t)w;
+            if (h > max_via_h && h <= 20000) max_via_h = (int32_t)h;
         }
 
         int64_t gx64 = ((int64_t)dx1 - dx0) / R.cell_nm + 2;
@@ -169,7 +177,6 @@ int main(int argc, char** argv) {
         size_t n_cells = (size_t)gx * (size_t)gy;
         std::vector<uint32_t> counts(n_cells, 0);
         for (uint32_t i = 0; i < n_vias; ++i) {
-            if (((int64_t)vias[i].x1 - vias[i].x0) > 10000 || ((int64_t)vias[i].y1 - vias[i].y0) > 10000) continue;
             int32_t cx = std::max(0, std::min(gx - 1, gpu_floor_div((int64_t)vias[i].x0 - dx0, R.cell_nm)));
             int32_t cy = std::max(0, std::min(gy - 1, gpu_floor_div((int64_t)vias[i].y0 - dy0, R.cell_nm)));
             counts[(size_t)cy * (size_t)gx + (size_t)cx]++;
@@ -179,7 +186,6 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> idx(std::max<size_t>(1, off[n_cells]), 0);
         std::vector<uint32_t> cur = off;
         for (uint32_t i = 0; i < n_vias; ++i) {
-            if (((int64_t)vias[i].x1 - vias[i].x0) > 10000 || ((int64_t)vias[i].y1 - vias[i].y0) > 10000) continue;
             int32_t cx = std::max(0, std::min(gx - 1, gpu_floor_div((int64_t)vias[i].x0 - dx0, R.cell_nm)));
             int32_t cy = std::max(0, std::min(gy - 1, gpu_floor_div((int64_t)vias[i].y0 - dy0, R.cell_nm)));
             idx[cur[(size_t)cy * (size_t)gx + (size_t)cx]++] = i;

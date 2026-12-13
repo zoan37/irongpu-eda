@@ -20,7 +20,7 @@ def get_reg(ly, top, lnum, dnum):
     return r
 
 
-def emit_loop(pts, poly_id, edges_out, dbu_nm):
+def emit_loop(pts, poly_id, edges_out, dbu_nm, flags=0):
     n = len(pts)
     if n < 3:
         return
@@ -39,10 +39,38 @@ def emit_loop(pts, poly_id, edges_out, dbu_nm):
             d = 1 if y1 > y0 else 3
         else:
             d = 4
-        edges_out.append((x0, y0, x1, y1, poly_id, d, 0))
+        edges_out.append((x0, y0, x1, y1, poly_id, d, flags))
 
 
-def write_region_edges(reg, out_path, dx0, dy0, dx1, dy1, dbu_nm):
+def build_well_index(well_reg):
+    """Assign deterministic 1-based well IDs (1..32767) to merged well polygons for cross-well isolation."""
+    if well_reg.is_empty():
+        return []
+    well_reg.merge()
+    out = []
+    for idx, wp in enumerate(well_reg.each()):
+        if idx >= 32767:
+            raise ValueError(f"Well count ({idx + 1}) exceeds 15-bit well_id capacity (32767); fail-closed")
+        wid = idx + 1
+        out.append((wp.bbox(), pya.Region(wp), wid))
+    return out
+
+
+def find_well_id(poly, well_index):
+    if not well_index:
+        return 0
+    pb = poly.bbox()
+    preg = None
+    for wb, wreg, wid in well_index:
+        if wb.overlaps(pb) or wb.touches(pb):
+            if preg is None:
+                preg = pya.Region(poly)
+            if not (preg & wreg).is_empty():
+                return wid
+    return 0
+
+
+def write_region_edges(reg, out_path, dx0, dy0, dx1, dy1, dbu_nm, well_index=None):
     if reg.is_empty():
         with open(out_path, "wb") as f:
             f.write(struct.pack("<8sIIiiii", b"IGED0001", 0, 0, dx0, dy0, dx1, dy1))
@@ -51,19 +79,21 @@ def write_region_edges(reg, out_path, dx0, dy0, dx1, dy1, dbu_nm):
     edges = []
     pid = 0
     for poly in reg.each():
+        wid = find_well_id(poly, well_index) if well_index else 0
+        wflags = (wid & 0x7FFF) << 1
         hull = list(poly.each_point_hull())
         area2 = sum(hull[i].x * hull[(i + 1) % len(hull)].y - hull[(i + 1) % len(hull)].x * hull[i].y
                     for i in range(len(hull)))
         if area2 < 0:
             hull.reverse()
-        emit_loop(hull, pid, edges, dbu_nm)
+        emit_loop(hull, pid, edges, dbu_nm, flags=wflags)
         for hi in range(poly.holes()):
             hole = list(poly.each_point_hole(hi))
             harea2 = sum(hole[i].x * hole[(i + 1) % len(hole)].y - hole[(i + 1) % len(hole)].x * hole[i].y
                          for i in range(len(hole)))
             if harea2 > 0:
                 hole.reverse()
-            emit_loop(hole, pid, edges, dbu_nm)
+            emit_loop(hole, pid, edges, dbu_nm, flags=wflags | 1)
         pid += 1
     with open(out_path, "wb") as f:
         f.write(struct.pack("<8sIIiiii", b"IGED0001", len(edges), pid, dx0, dy0, dx1, dy1))
@@ -77,12 +107,16 @@ def write_region_vias(reg, out_path, dx0, dy0, dx1, dy1, dbu_nm):
     vias = []
     for p in reg.each():
         b = p.bbox()
-        vias.append((
-            int(round(b.left * dbu_nm)),
-            int(round(b.bottom * dbu_nm)),
-            int(round(b.right * dbu_nm)),
-            int(round(b.top * dbu_nm)),
-        ))
+        x0 = int(round(b.left * dbu_nm))
+        y0 = int(round(b.bottom * dbu_nm))
+        if not p.is_box():
+            vias.append((x0, y0, x0 + 1, y0 + 1))
+        else:
+            vias.append((
+                x0, y0,
+                int(round(b.right * dbu_nm)),
+                int(round(b.top * dbu_nm)),
+            ))
     with open(out_path, "wb") as f:
         f.write(struct.pack("<8sIiiii", b"IGVI0001", len(vias), dx0, dy0, dx1, dy1))
         for v in vias:
@@ -130,19 +164,20 @@ def main():
     metal5   = get_reg(ly, top, 81, 0)
 
     # Derived contextual FEOL layers matching official GF180MCU rule_decks!
+    # Use complementary not_interacting(mv_mask) vs interacting(mv_mask) so NO polygon is ever dropped!
     mv_mask  = dualgate | v5_xtor
     nwell_lv = nwell.not_interacting(mv_mask)
-    nwell_mv = nwell.overlapping(dualgate)
+    nwell_mv = nwell.interacting(mv_mask)
     nwell_in_dn = nwell & dnwell
 
     lvp_lv = lvpwell.not_interacting(mv_mask)
-    lvp_mv = lvpwell.overlapping(dualgate)
+    lvp_mv = lvpwell.interacting(mv_mask)
     lvp_in_dn = lvpwell & dnwell
     lvp_out_dn = lvpwell.outside(dnwell)
-    dn_in_dg = dnwell.inside(dualgate)
+    dn_in_dg = dnwell.interacting(dualgate)
 
     comp_lv = comp.not_interacting(mv_mask)
-    comp_mv = comp.inside(dualgate)
+    comp_mv = comp.interacting(mv_mask)
     comp_out_dg = comp.outside(dualgate)
     ncomp = comp & nplus
     pcomp = comp & pplus
@@ -150,24 +185,37 @@ def main():
     pcomp_in_nw_mv = (pcomp & nwell_mv).outside(dnwell)
     ncomp_in_nw_lv = (ncomp & nwell_lv).outside(dnwell)
     ncomp_in_nw_mv = (ncomp & nwell_mv).outside(dnwell)
-    ncomp_out_nw = ncomp.outside(nwell).outside(dnwell)
-    pcomp_out_nw = pcomp.outside(nwell).outside(dnwell)
+    # Subtract (not .outside()) so COMP crossing a Nwell/DNwell boundary abuts at 0nm and triggers DF.18/DF.19!
+    ncomp_out_nw = (ncomp - nwell) - dnwell
+    pcomp_out_nw = (pcomp - nwell) - dnwell
     ncomp_out_nw_lv = ncomp_out_nw.not_interacting(mv_mask)
-    ncomp_out_nw_mv = ncomp_out_nw.inside(dualgate)
+    ncomp_out_nw_mv = ncomp_out_nw.interacting(mv_mask)
     pcomp_out_nw_lv = pcomp_out_nw.not_interacting(mv_mask)
-    pcomp_out_nw_mv = pcomp_out_nw.inside(dualgate)
+    pcomp_out_nw_mv = pcomp_out_nw.interacting(mv_mask)
 
     gate = poly2 & comp
     gate_lv = gate.not_interacting(mv_mask)
-    gate_mv = gate.inside(dualgate)
+    gate_mv = gate.interacting(mv_mask)
+    gate_mv_pmos = gate_mv & pplus
+    gate_mv_nmos = gate_mv & nplus
     poly2_lv = poly2.not_interacting(mv_mask)
-    poly2_mv = poly2.inside(dualgate)
+    poly2_mv = poly2.interacting(mv_mask)
     poly2_field = poly2 - comp
     poly2_field_lv = poly2_field.not_interacting(mv_mask)
-    poly2_field_mv = poly2_field.inside(dualgate)
+    poly2_field_mv = poly2_field.interacting(mv_mask)
 
-    contact_comp = contact.interacting(comp).not_interacting(poly2)
-    contact_poly = contact.interacting(poly2).not_interacting(comp)
+    # Keep ALL contacts interacting with COMP or Poly2 (NEVER drop a contact straddling both!)
+    contact_comp = contact.interacting(comp)
+    contact_poly = contact.interacting(poly2)
+
+    nw_lv_idx = build_well_index(nwell_lv)
+    nw_mv_idx = build_well_index(nwell_mv)
+    well_idx_map = {
+        "PCOMP_in_NW_LV": nw_lv_idx,
+        "NCOMP_in_NW_LV": nw_lv_idx,
+        "PCOMP_in_NW_MV": nw_mv_idx,
+        "NCOMP_in_NW_MV": nw_mv_idx,
+    }
 
     edge_layers = {
         "Nwell": nwell, "Nwell_LV": nwell_lv, "Nwell_MV": nwell_mv, "Nwell_in_DN": nwell_in_dn,
@@ -182,6 +230,7 @@ def main():
         "NCOMP_out_NW_LV": ncomp_out_nw_lv, "NCOMP_out_NW_MV": ncomp_out_nw_mv,
         "PCOMP_out_NW": pcomp_out_nw, "PCOMP_out_NW_LV": pcomp_out_nw_lv, "PCOMP_out_NW_MV": pcomp_out_nw_mv,
         "Gate": gate, "Gate_LV": gate_lv, "Gate_MV": gate_mv,
+        "Gate_MV_PMOS": gate_mv_pmos, "Gate_MV_NMOS": gate_mv_nmos,
         "Poly2": poly2, "Poly2_LV": poly2_lv, "Poly2_MV": poly2_mv, "Poly2_in_DG": poly2_mv,
         "Poly2_field_LV": poly2_field_lv, "Poly2_field_MV": poly2_field_mv,
         "Nplus": nplus, "Pplus": pplus, "SAB": sab, "ESD": esd,
@@ -191,7 +240,8 @@ def main():
     }
 
     for name, reg in edge_layers.items():
-        np, ne = write_region_edges(reg, os.path.join(out_dir, f"{name}_edges.bin"), dx0, dy0, dx1, dy1, dbu_nm)
+        np, ne = write_region_edges(reg, os.path.join(out_dir, f"{name}_edges.bin"),
+                                    dx0, dy0, dx1, dy1, dbu_nm, well_index=well_idx_map.get(name))
         if np > 0:
             print(f"  [EDGE] {name:18s}: {np:>8,} polys | {ne:>10,} edges")
 

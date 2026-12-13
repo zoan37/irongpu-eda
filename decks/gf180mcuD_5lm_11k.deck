@@ -21,12 +21,15 @@ NW.1a_LV    WIDTH       Nwell_LV       -            860      0        # Min Nwel
 NW.1a_MV    WIDTH       Nwell_MV       -            860      0        # Min Nwell 5V width 0.86 um
 NW.2a_LV    SPACE       Nwell_LV       -            600      0        # Min Nwell 3.3V equi-potential spacing 0.60 um
 NW.2a_MV    SPACE       Nwell_MV       -            740      0        # Min Nwell 5V equi-potential spacing 0.74 um
+NW.2b_LV    DIFF_NET_SPACE Nwell_LV    -            1400     0        # Min Nwell 3.3V diff-potential spacing 1.40 um
+NW.2b_MV    DIFF_NET_SPACE Nwell_MV    -            1700     0        # Min Nwell 5V diff-potential spacing 1.70 um
 NW.3        SEPARATION  Nwell          DNwell       3100     1        # Min Nwell to DNWELL spacing 3.10 um
 NW.5        ENCLOSING   DNwell         Nwell_in_DN  500      500      # Min DNWELL enclose Nwell 0.50 um
 
 # --- [2] DNWELL & LVPWELL (dnwell.rb, lvpwell.rb) ---
 DN.1        WIDTH       DNwell         -            1700     0        # Min DNWELL width 1.70 um
 DN.2a       SPACE       DNwell         -            2500     0        # Min DNWELL equi-potential spacing 2.50 um
+DN.2b       DIFF_NET_SPACE DNwell      -            5420     0        # Min DNWELL diff-potential spacing 5.42 um
 LPW.1_LV    WIDTH       LVPwell_LV     -            600      0        # Min LVPWELL 3.3V width 0.60 um
 LPW.1_MV    WIDTH       LVPwell_MV     -            740      0        # Min LVPWELL 5V width 0.74 um
 LPW.2b      SPACE       LVPwell        -            860      0        # Min LVPWELL equi-potential spacing 0.86 um
@@ -52,6 +55,11 @@ DF.4c_MV    ENCLOSING   Nwell_MV       PCOMP_in_NW_MV 600    600      # Min Nwel
 DF.4d_LV    ENCLOSING   Nwell_LV       NCOMP_in_NW_LV 120    120      # Min Nwell 3.3V overlap of NCOMP tap 0.12 um
 DF.4d_MV    ENCLOSING   Nwell_MV       NCOMP_in_NW_MV 160    160      # Min Nwell 5V overlap of NCOMP tap 0.16 um
 DF.9        MIN_AREA    COMP           -            202500   0        # Min COMP area 0.2025 um^2
+DF.10       MIN_HOLE_AREA COMP         -            260000   0        # Min field area enclosed by COMP 0.26 um^2
+DF.13_LV    MAX_TAP_DIST PCOMP_in_NW_LV NCOMP_in_NW_LV 20000 0        # Max Nwell tap distance (3.3V) 20 um
+DF.13_MV    MAX_TAP_DIST PCOMP_in_NW_MV NCOMP_in_NW_MV 15000 0        # Max Nwell tap distance (5V) 15 um
+DF.14_LV    MAX_TAP_DIST NCOMP_out_NW_LV PCOMP_out_NW_LV 20000 0      # Max Psub tap distance (3.3V) 20 um
+DF.14_MV    MAX_TAP_DIST NCOMP_out_NW_MV PCOMP_out_NW_MV 15000 0      # Max Psub tap distance (5V) 15 um
 DF.16_LV    SEPARATION  Nwell_LV       NCOMP_out_NW_LV 430   1        # Min Nwell to outside NCOMP (3.3V) 0.43 um
 DF.16_MV    SEPARATION  Nwell_MV       NCOMP_out_NW_MV 600   1        # Min Nwell to outside NCOMP (5V) 0.60 um
 DF.17_LV    SEPARATION  Nwell_LV       PCOMP_out_NW_LV 120   1        # Min Nwell to outside PCOMP tap (3.3V) 0.12 um
@@ -64,18 +72,21 @@ DF.19_MV    SEPARATION  DNwell         NCOMP_out_NW_MV 3280  1        # Min DNWE
 PL.1_LV     WIDTH       Poly2_LV       -            180      0        # Min 3.3V Poly2 width 0.18 um
 PL.1_MV     WIDTH       Poly2_MV       -            200      0        # Min 5V Poly2 interconnect width 0.20 um
 PL.2_LV     WIDTH       Gate_LV        -            280      0        # Min 3.3V Gate length 0.28 um
-PL.2_MV     WIDTH       Gate_MV        -            500      0        # Min 5V Gate length 0.50 um (PMOS) / 0.60 um (NMOS)
+PL.2_MV_P   WIDTH       Gate_MV_PMOS   -            500      0        # Min 5V PMOS Gate length 0.50 um
+PL.2_MV_N   WIDTH       Gate_MV_NMOS   -            600      0        # Min 5V NMOS Gate length 0.60 um
 PL.3a       SPACE       Poly2          -            240      0        # Min Poly2 spacing 0.24 um
-PL.5a_LV    SEPARATION  Poly2_field_LV COMP_LV      100      1        # Min 3.3V field Poly2 to unrelated COMP 0.10 um
-PL.5a_MV    SEPARATION  Poly2_field_MV COMP_MV      300      1        # Min 5V field Poly2 to unrelated COMP 0.30 um
+PL.5a_LV    SEPARATION  Poly2_LV       COMP_LV      100      1        # Min 3.3V field Poly2 to unrelated COMP 0.10 um
+PL.5a_MV    SEPARATION  Poly2_MV       COMP_MV      300      1        # Min 5V field Poly2 to unrelated COMP 0.30 um
 
 # --- [6] NPLUS & PPLUS IMPLANTS (nplus.rb, pplus.rb) ---
 NP.1        WIDTH       Nplus          -            400      0        # Min Nplus width 0.40 um
 NP.2        SPACE       Nplus          -            400      0        # Min Nplus spacing 0.40 um
 NP.8a       MIN_AREA    Nplus          -            350000   0        # Min Nplus area 0.35 um^2
+NP.8b       MIN_HOLE_AREA Nplus        -            350000   0        # Min area enclosed by Nplus 0.35 um^2
 PP.1        WIDTH       Pplus          -            400      0        # Min Pplus width 0.40 um
 PP.2        SPACE       Pplus          -            400      0        # Min Pplus spacing 0.40 um
 PP.8a       MIN_AREA    Pplus          -            350000   0        # Min Pplus area 0.35 um^2
+PP.8b       MIN_HOLE_AREA Pplus        -            350000   0        # Min area enclosed by Pplus 0.35 um^2
 
 # --- [7] SAB & ESD (sab.rb, esd.rb) ---
 SB.1        WIDTH       SAB            -            420      0        # Min SAB width 0.42 um
@@ -93,7 +104,7 @@ ESD.7       FORBIDDEN_OVERLAP ESD      PCOMP        0        0        # No ESD i
 CO.1_2      VIA_ARRAY   Contact        -            220      250:280  # Contact 220nm, space 250nm, >=4x4 array 280nm
 CO.3        ENCLOSING   Poly2          Contact_Poly 70       70       # Poly2 enclose Poly-Contact >= 70 nm
 CO.4        ENCLOSING   COMP           Contact_COMP 70       70       # COMP enclose COMP-Contact >= 70 nm
-CO.6        ENCLOSING   Metal1         Contact      5        5        # Metal1 enclose Contact >= 5 nm
+CO.6        EXACT_EOL_ENCLOSING Metal1 Contact      5        60       # Metal1 enclose Contact (>=5 side, >=60 EOL if <40nm side)
 CO.7        SEPARATION  Contact_COMP   Poly2        150      1        # Space from COMP contact to Poly2 >= 150 nm
 CO.8        SEPARATION  Contact_Poly   COMP         170      1        # Space from Poly2 contact to COMP >= 170 nm
 CO.10       FORBIDDEN_OVERLAP Contact  Gate         0        0        # Contact on Poly2 gate over COMP forbidden
@@ -124,19 +135,19 @@ MT.2a       SPACE       Metal5         -            460      0        # Min Meta
 MT.2b       WIDE_SPACE  Metal5         -            10000    600      # Space to wide MetalTop (11K, >10um) 0.60 um
 MT.4        MIN_AREA    Metal5         -            562500   0        # Min MetalTop area 0.5625 um^2
 
-# --- [10] VIA1-VIA4 SIZE, BASE SPACE, >=4x4 ARRAY SPACE & ENCLOSURE (via.rb) ---
+# --- [10] VIA1-VIA4 SIZE, BASE SPACE, >=4x4 ARRAY SPACE & CONDITIONAL EOL ENCLOSURE (via.rb) ---
 V1.1_2      VIA_ARRAY   Via1           -            260      260:360  # Via1 260nm, space 260nm, >=4x4 array 360nm
-V1.3        ENCLOSING   Metal1         Via1         0        60       # Metal1 enclose Via1 (>=0 side, >=60 EOL)
-V1.4        ENCLOSING   Metal2         Via1         10       10       # Metal2 enclose Via1 (>=10 nm)
+V1.3        EXACT_EOL_ENCLOSING Metal1 Via1         0        60       # Metal1 enclose Via1 (>=0 side, >=60 EOL if <40nm side)
+V1.4        EXACT_EOL_ENCLOSING Metal2 Via1         10       60       # Metal2 enclose Via1 (>=10 side, >=60 EOL if <40nm side)
 
 V2.1_2      VIA_ARRAY   Via2           -            260      260:360  # Via2 260nm, space 260nm, >=4x4 array 360nm
-V2.3        ENCLOSING   Metal2         Via2         10       10       # Metal2 enclose Via2 (>=10 nm)
-V2.4        ENCLOSING   Metal3         Via2         10       10       # Metal3 enclose Via2 (>=10 nm)
+V2.3        EXACT_EOL_ENCLOSING Metal2 Via2         10       60       # Metal2 enclose Via2 (>=10 side, >=60 EOL if <40nm side)
+V2.4        EXACT_EOL_ENCLOSING Metal3 Via2         10       60       # Metal3 enclose Via2 (>=10 side, >=60 EOL if <40nm side)
 
 V3.1_2      VIA_ARRAY   Via3           -            260      260:360  # Via3 260nm, space 260nm, >=4x4 array 360nm
-V3.3        ENCLOSING   Metal3         Via3         10       10       # Metal3 enclose Via3 (>=10 nm)
-V3.4        ENCLOSING   Metal4         Via3         10       10       # Metal4 enclose Via3 (>=10 nm)
+V3.3        EXACT_EOL_ENCLOSING Metal3 Via3         10       60       # Metal3 enclose Via3 (>=10 side, >=60 EOL if <40nm side)
+V3.4        EXACT_EOL_ENCLOSING Metal4 Via3         10       60       # Metal4 enclose Via3 (>=10 side, >=60 EOL if <40nm side)
 
 V4.1_2      VIA_ARRAY   Via4           -            260      260:360  # Via4 260nm, space 260nm, >=4x4 array 360nm
-V4.3        ENCLOSING   Metal4         Via4         10       10       # Metal4 enclose Via4 (>=10 nm)
-V4.4        ENCLOSING   Metal5         Via4         40       40       # Metal5 enclose Via4 (>=40 nm)
+V4.3        EXACT_EOL_ENCLOSING Metal4 Via4         10       60       # Metal4 enclose Via4 (>=10 side, >=60 EOL if <40nm side)
+V4.4        EXACT_EOL_ENCLOSING Metal5 Via4         10       60       # Metal5 enclose Via4 (>=10 side, >=60 EOL if <40nm side)

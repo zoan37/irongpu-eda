@@ -50,16 +50,80 @@ struct EncPair {
 
 static const int NUM_PAIRS = 9;
 static const EncPair GF180_ENC[NUM_PAIRS] = {
-    {"CO.6  (Contact in Metal1)", "Contact", "Metal1",  5,  5},
+    {"CO.6  (Contact in Metal1)", "Contact", "Metal1",  5, 60},
     {"V1.3  (Via1    in Metal1)", "Via1",    "Metal1",  0, 60},
-    {"V1.4  (Via1    in Metal2)", "Via1",    "Metal2", 10, 10},
-    {"V2.3  (Via2    in Metal2)", "Via2",    "Metal2", 10, 10},
-    {"V2.4  (Via2    in Metal3)", "Via2",    "Metal3", 10, 10},
-    {"V3.3  (Via3    in Metal3)", "Via3",    "Metal3", 10, 10},
-    {"V3.4  (Via3    in Metal4)", "Via3",    "Metal4", 10, 10},
-    {"V4.3  (Via4    in Metal4)", "Via4",    "Metal4", 10, 10},
-    {"V4.4  (Via4    in Metal5)", "Via4",    "Metal5", 40, 40},
+    {"V1.4  (Via1    in Metal2)", "Via1",    "Metal2", 10, 60},
+    {"V2.3  (Via2    in Metal2)", "Via2",    "Metal2", 10, 60},
+    {"V2.4  (Via2    in Metal3)", "Via2",    "Metal3", 10, 60},
+    {"V3.3  (Via3    in Metal3)", "Via3",    "Metal3", 10, 60},
+    {"V3.4  (Via3    in Metal4)", "Via3",    "Metal4", 10, 60},
+    {"V4.3  (Via4    in Metal4)", "Via4",    "Metal4", 10, 60},
+    {"V4.4  (Via4    in Metal5)", "Via4",    "Metal5", 10, 60},
 };
+
+__device__ __forceinline__ bool enc_segs_intersect(const Edge& a, const Edge& b) {
+    int64_t ax0 = min(a.x0, a.x1), ax1 = max(a.x0, a.x1), ay0 = min(a.y0, a.y1), ay1 = max(a.y0, a.y1);
+    int64_t bx0 = min(b.x0, b.x1), bx1 = max(b.x0, b.x1), by0 = min(b.y0, b.y1), by1 = max(b.y0, b.y1);
+    if (ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0) return false;
+    auto ori = [](double x0, double y0, double x1, double y1, double x2, double y2) {
+        return (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    };
+    double o1 = ori(a.x0, a.y0, a.x1, a.y1, b.x0, b.y0);
+    double o2 = ori(a.x0, a.y0, a.x1, a.y1, b.x1, b.y1);
+    double o3 = ori(b.x0, b.y0, b.x1, b.y1, a.x0, a.y0);
+    double o4 = ori(b.x0, b.y0, b.x1, b.y1, a.x1, a.y1);
+    return (((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+            ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)));
+}
+
+__device__ __forceinline__ bool enc_edge_hits_box(const Edge& ed, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    int64_t ex0 = min(ed.x0, ed.x1), ex1 = max(ed.x0, ed.x1);
+    int64_t ey0 = min(ed.y0, ed.y1), ey1 = max(ed.y0, ed.y1);
+    if (ex1 <= x0 || ex0 >= x1 || ey1 <= y0 || ey0 >= y1) return false;
+    if ((ed.x0 > x0 && ed.x0 < x1 && ed.y0 > y0 && ed.y0 < y1) ||
+        (ed.x1 > x0 && ed.x1 < x1 && ed.y1 > y0 && ed.y1 < y1)) return true;
+    Edge b0{(int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y0, 0, 0, 0};
+    Edge b1{(int32_t)x1, (int32_t)y0, (int32_t)x1, (int32_t)y1, 0, 1, 0};
+    Edge b2{(int32_t)x1, (int32_t)y1, (int32_t)x0, (int32_t)y1, 0, 2, 0};
+    Edge b3{(int32_t)x0, (int32_t)y1, (int32_t)x0, (int32_t)y0, 0, 3, 0};
+    return enc_segs_intersect(ed, b0) || enc_segs_intersect(ed, b1) || enc_segs_intersect(ed, b2) || enc_segs_intersect(ed, b3);
+}
+
+__device__ __forceinline__ bool enc_pt_in_region(
+    double px, int64_t py_i,
+    const Edge* __restrict__ edges,
+    const uint32_t* __restrict__ cell_off,
+    const uint32_t* __restrict__ cell_edges,
+    int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm,
+    unsigned long long& checks
+) {
+    int32_t cy_mid = gpu_floor_div(py_i - oy, cell_nm);
+    int32_t cx_start = gpu_floor_div((int64_t)floor(px) - ox, cell_nm);
+    if (cy_mid < 0 || cy_mid >= gy || cx_start >= gx) return false;
+    if (cx_start < 0) cx_start = 0;
+    double py_ray = (double)py_i + 0.5;
+    bool found = false, best_up = false;
+    double best_x = 1e30;
+    for (int32_t cx = cx_start; cx < gx; ++cx) {
+        size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
+        uint32_t s = cell_off[cid], e = cell_off[cid + 1];
+        for (uint32_t k = s; k < e; ++k) {
+            Edge ed = edges[cell_edges[k]];
+            if (ed.y0 == ed.y1) continue;
+            int64_t ey_lo = (ed.y0 < ed.y1) ? ed.y0 : ed.y1;
+            int64_t ey_hi = (ed.y0 > ed.y1) ? ed.y0 : ed.y1;
+            if (py_i < ey_lo || py_i >= ey_hi) continue;
+            checks++;
+            double x_hit = (ed.x0 == ed.x1) ? (double)ed.x0
+                : ((double)ed.x0 + (py_ray - (double)ed.y0) * ((double)ed.x1 - ed.x0) / ((double)ed.y1 - ed.y0));
+            if (x_hit > px && x_hit < best_x) {
+                best_x = x_hit; best_up = (ed.y1 > ed.y0); found = true;
+            }
+        }
+        if (found && best_x <= (double)ox + (double)(cx + 1) * (double)cell_nm) break;
+    }
+    return (found && best_up);
+}
 
 __device__ __forceinline__ double pt_seg_dist2_enc(double px, double py, double x0, double y0, double x1, double y1) {
     double vx = x1 - x0, vy = y1 - y0;
@@ -69,6 +133,24 @@ __device__ __forceinline__ double pt_seg_dist2_enc(double px, double py, double 
     if (t > 1.0) t = 1.0;
     double dx = px - (x0 + t * vx), dy = py - (y0 + t * vy);
     return dx * dx + dy * dy;
+}
+
+__device__ __forceinline__ double enc_seg_seg_d2(const Edge& a, const Edge& b) {
+    if (enc_segs_intersect(a, b)) return 0.0;
+    double d0 = pt_seg_dist2_enc(a.x0, a.y0, b.x0, b.y0, b.x1, b.y1);
+    double d1 = pt_seg_dist2_enc(a.x1, a.y1, b.x0, b.y0, b.x1, b.y1);
+    double d2 = pt_seg_dist2_enc(b.x0, b.y0, a.x0, a.y0, a.x1, a.y1);
+    double d3 = pt_seg_dist2_enc(b.x1, b.y1, a.x0, a.y0, a.x1, a.y1);
+    return fmin(fmin(d0, d1), fmin(d2, d3));
+}
+
+__device__ __forceinline__ double enc_seg_to_box_d2(const Edge& ed, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    Edge b0{x0, y0, x1, y0, 0, 0, 0};
+    Edge b1{x1, y0, x1, y1, 0, 1, 0};
+    Edge b2{x1, y1, x0, y1, 0, 2, 0};
+    Edge b3{x0, y1, x0, y0, 0, 3, 0};
+    return fmin(fmin(enc_seg_seg_d2(ed, b0), enc_seg_seg_d2(ed, b1)),
+                fmin(enc_seg_seg_d2(ed, b2), enc_seg_seg_d2(ed, b3)));
 }
 
 __global__ void via_enclosure_kernel(
@@ -87,59 +169,18 @@ __global__ void via_enclosure_kernel(
     if (vi >= n_vias) return;
 
     ViaBox v = vias[vi];
-    if (((int64_t)v.x1 - v.x0) > 10000 || ((int64_t)v.y1 - v.y0) > 10000) return;
-
     unsigned long long checks = 0;
 
-    // ------------------------------------------------------------------------
-    // Phase 1: Exact Point-in-Polygon Containment Test at Via Center (mx, my+0.5)
-    // Proves via is strictly INSIDE a merged metal region (catches floating vias
-    // outside all metal AND vias sitting inside metal holes!).
-    // ------------------------------------------------------------------------
+    // Phase 1: Exact 5-Point Containment (center + all 4 inset corners!)
+    // Catches floating vias, vias inside metal holes, AND corners protruding past 45-deg edges!
     double mx = 0.5 * ((double)v.x0 + (double)v.x1);
     int64_t my_i = ((int64_t)v.y0 + (int64_t)v.y1) / 2;
-    double my_ray = (double)my_i + 0.5; // half-integer nm: never hits an integer vertex!
-
-    int32_t cy_mid = gpu_floor_div(my_i - oy, cell_nm);
-    int32_t cx_start = gpu_floor_div((int64_t)floor(mx) - ox, cell_nm);
-    bool inside_metal = false;
-
-    if (cy_mid >= 0 && cy_mid < gy && cx_start < gx) {
-        if (cx_start < 0) cx_start = 0;
-        bool found = false;
-        double best_x = 1e30;
-        bool best_up = false;
-
-        for (int32_t cx = cx_start; cx < gx; ++cx) {
-            size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
-            uint32_t s = cell_off[cid], e = cell_off[cid + 1];
-            for (uint32_t k = s; k < e; ++k) {
-                Edge ed = edges[cell_edges[k]];
-                if (ed.y0 == ed.y1) continue; // horizontal edges cannot cross y = my_i + 0.5
-                int64_t ey_lo = (ed.y0 < ed.y1) ? ed.y0 : ed.y1;
-                int64_t ey_hi = (ed.y0 > ed.y1) ? ed.y0 : ed.y1;
-                // Strictly straddles my_i + 0.5 iff ey_lo <= my_i && my_i < ey_hi
-                if (my_i < ey_lo || my_i >= ey_hi) continue;
-                checks++;
-                double x_hit;
-                if (ed.x0 == ed.x1) {
-                    x_hit = (double)ed.x0;
-                } else {
-                    x_hit = (double)ed.x0 + (my_ray - (double)ed.y0) * ((double)ed.x1 - (double)ed.x0) / ((double)ed.y1 - (double)ed.y0);
-                }
-                if (x_hit > mx && x_hit < best_x) {
-                    best_x = x_hit;
-                    best_up = (ed.y1 > ed.y0); // UP = material to LEFT -> inside! DOWN -> outside/hole!
-                    found = true;
-                }
-            }
-            // Safe early exit once best_x lies strictly inside or left of cell cx's right wall
-            if (found && best_x <= (double)ox + (double)(cx + 1) * (double)cell_nm) {
-                break;
-            }
-        }
-        inside_metal = (found && best_up);
-    }
+    bool inside_metal =
+        enc_pt_in_region(mx, my_i, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, checks) &&
+        enc_pt_in_region((double)v.x0 + 0.25, (int64_t)v.y0,     edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, checks) &&
+        enc_pt_in_region((double)v.x1 - 0.25, (int64_t)v.y0,     edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, checks) &&
+        enc_pt_in_region((double)v.x0 + 0.25, (int64_t)v.y1 - 1, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, checks) &&
+        enc_pt_in_region((double)v.x1 - 0.25, (int64_t)v.y1 - 1, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, checks);
 
     if (!inside_metal) {
         atomicAdd(out_vios, 1u);
@@ -167,6 +208,7 @@ __global__ void via_enclosure_kernel(
             for (uint32_t k = s; k < e; ++k) {
                 Edge ed = edges[cell_edges[k]];
                 checks++;
+                if (enc_edge_hits_box(ed, v.x0, v.y0, v.x1, v.y1)) { violated = true; continue; }
 
                 if (ed.dir == 0 || ed.dir == 2) {
                     int64_t ex0 = (ed.x0 < ed.x1) ? ed.x0 : ed.x1;
@@ -197,23 +239,21 @@ __global__ void via_enclosure_kernel(
                         int64_t dy = max((int64_t)0, max((int64_t)v.y0 - ey1, ey0 - v.y1));
                         if ((double)(dx * dx + dy * dy) < min_enc2) violated = true;
                     }
-                } else {
-                    // Diagonal edge clearance against all 4 via corners
-                    double d0 = pt_seg_dist2_enc(v.x0, v.y0, ed.x0, ed.y0, ed.x1, ed.y1);
-                    double d1 = pt_seg_dist2_enc(v.x1, v.y0, ed.x0, ed.y0, ed.x1, ed.y1);
-                    double d2 = pt_seg_dist2_enc(v.x0, v.y1, ed.x0, ed.y0, ed.x1, ed.y1);
-                    double d3 = pt_seg_dist2_enc(v.x1, v.y1, ed.x0, ed.y0, ed.x1, ed.y1);
-                    double dm = fmin(fmin(d0, d1), fmin(d2, d3));
-                    if (dm < min_enc2) violated = true;
+                } else if (min_enc_nm > 0) {
+                    // Exact diagonal segment-to-via-box perimeter clearance (catches 45-deg V-notches!)
+                    if (enc_seg_to_box_d2(ed, v.x0, v.y0, v.x1, v.y1) < min_enc2) violated = true;
                 }
             }
         }
     }
     if (enc_b < min_enc_nm || enc_t < min_enc_nm || enc_l < min_enc_nm || enc_r < min_enc_nm) violated = true;
-    if (eol_enc_nm > min_enc_nm) {
-        bool x_eol = (enc_l >= eol_enc_nm && enc_r >= eol_enc_nm);
-        bool y_eol = (enc_b >= eol_enc_nm && enc_t >= eol_enc_nm);
-        if (!x_eol && !y_eol) violated = true;
+    if (!violated && eol_enc_nm > min_enc_nm) {
+        bool all_wide = (enc_b >= 40 && enc_t >= 40 && enc_l >= 40 && enc_r >= 40);
+        if (!all_wide) {
+            bool x_eol = (enc_l >= eol_enc_nm && enc_r >= eol_enc_nm);
+            bool y_eol = (enc_b >= eol_enc_nm && enc_t >= eol_enc_nm);
+            if (!x_eol && !y_eol) violated = true;
+        }
     }
     if (violated) atomicAdd(out_vios, 1u);
     if (checks)   atomicAdd(out_checks, checks);
@@ -221,11 +261,18 @@ __global__ void via_enclosure_kernel(
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        printf("Usage: %s <vias_dir> <edges_dir> [gpu_id]\n", argv[0]);
+        printf("Usage: %s <vias_dir> <edges_dir> [gpu_id] [--require-all-layers]\n", argv[0]);
         return 1;
     }
     std::string vdir = argv[1], edir = argv[2];
-    int gpu_id = gpu_select_device((argc >= 4) ? atoi(argv[3]) : 0);
+    int req_gpu = 0;
+    bool require_all = false;
+    for (int a = 3; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--require-all-layers") require_all = true;
+        else if (s[0] != '-') req_gpu = atoi(s.c_str());
+    }
+    int gpu_id = gpu_select_device(req_gpu);
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
@@ -246,7 +293,15 @@ int main(int argc, char** argv) {
         std::string ep = edir + "/" + P.metal_layer + "_edges.bin";
         FILE* fv = fopen(vp.c_str(), "rb");
         FILE* fe = fopen(ep.c_str(), "rb");
-        if (!fv || !fe) { if (fv) fclose(fv); if (fe) fclose(fe); continue; }
+        if (!fv || !fe) {
+            if (fv) fclose(fv);
+            if (fe) fclose(fe);
+            if (require_all) {
+                fprintf(stderr, "ERROR: Required enclosure layer pair missing (%s / %s, fail-closed)\n", vp.c_str(), ep.c_str());
+                return 1;
+            }
+            continue;
+        }
 
         char mv[8], me[8];
         uint32_t nv = 0, ne = 0, np = 0;

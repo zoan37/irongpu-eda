@@ -29,7 +29,7 @@ LAYERS = [
     ("Metal5", 81, 0),
 ]
 
-def emit_loop(pts, poly_id, edges_out, dbu_nm):
+def emit_loop(pts, poly_id, edges_out, dbu_nm, flags=0):
     n = len(pts)
     if n < 3:
         return
@@ -48,7 +48,7 @@ def emit_loop(pts, poly_id, edges_out, dbu_nm):
             d = 1 if y1 > y0 else 3  # 1: right edge (interior LEFT/-X), 3: left edge (interior RIGHT/+X)
         else:
             d = 4  # diagonal / 45-deg edge (e.g. sealring chamfer)
-        edges_out.append((x0, y0, x1, y1, poly_id, d, 0))
+        edges_out.append((x0, y0, x1, y1, poly_id, d, flags))
 
 def main():
     if len(sys.argv) < 3:
@@ -66,18 +66,24 @@ def main():
     dx1, dy1 = int(round(bb.right * dbu_nm)), int(round(bb.top * dbu_nm))
     print(f"[Edges] Loaded {gds_path} | dbu={dbu_nm:.2f} nm | die=({dx0}..{dx1}, {dy0}..{dy1}) nm")
 
+    include_dummy = ("--include-dummy" in sys.argv)
     for name, lnum, dnum in LAYERS:
         li = ly.find_layer(lnum, dnum)
         edges = []
         pid = 0
-        if li >= 0:
-            reg = pya.Region(top.begin_shapes_rec(li))
+        reg = pya.Region()
+        if li is not None and li >= 0:
+            reg |= pya.Region(top.begin_shapes_rec(li))
+        if include_dummy and name in ("COMP", "Poly2", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"):
+            li_d = ly.find_layer(lnum, 4)
+            if li_d is not None and li_d >= 0:
+                reg |= pya.Region(top.begin_shapes_rec(li_d))
+        if not reg.is_empty():
             reg.merge()
             for poly in reg.each():
                 # KLayout merged polygons: hull is oriented CW or CCW; normalize hull to CCW (+area)
                 # and holes to CW (-area) so material interior is ALWAYS strictly to the LEFT of every edge!
                 hull = list(poly.each_point_hull())
-                # Signed area * 2
                 area2 = 0
                 nh = len(hull)
                 for i in range(nh):
@@ -85,7 +91,7 @@ def main():
                     area2 += p0.x * p1.y - p1.x * p0.y
                 if area2 < 0:
                     hull.reverse()
-                emit_loop(hull, pid, edges, dbu_nm)
+                emit_loop(hull, pid, edges, dbu_nm, flags=0)
                 for hi in range(poly.holes()):
                     hole = list(poly.each_point_hole(hi))
                     harea2 = 0
@@ -95,7 +101,7 @@ def main():
                         harea2 += p0.x * p1.y - p1.x * p0.y
                     if harea2 > 0:
                         hole.reverse()
-                    emit_loop(hole, pid, edges, dbu_nm)
+                    emit_loop(hole, pid, edges, dbu_nm, flags=1)
                 pid += 1
 
         out_p = os.path.join(out_dir, f"{name}_edges.bin")

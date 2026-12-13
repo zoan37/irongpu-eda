@@ -38,9 +38,13 @@ struct DensitySpec {
     float max_win_pct;
 };
 
+// Official GF180MCU (gf180mcuD) density.rb rules:
+//   DCF.1b / DCF.1d: COMP (+ dummy COMP) global 25%..70%
+//   PL.8:            Poly2 global >= 14%
+//   M1.4..M4.4, MT.3: Metal1..Metal5 global >= 30%
 static const int NUM_DENS = 7;
 static const DensitySpec GF180_DENS[NUM_DENS] = {
-    {"COMP",   20.0f, 80.0f,  0.0f, 95.0f},
+    {"COMP",   25.0f, 70.0f,  0.0f, 95.0f},
     {"Poly2",  14.0f, 80.0f,  0.0f, 95.0f},
     {"Metal1", 30.0f, 85.0f,  5.0f, 95.0f},
     {"Metal2", 30.0f, 85.0f,  5.0f, 95.0f},

@@ -57,22 +57,23 @@ static const LayerRule GF180_RULES[NUM_RULES] = {
     {"Metal5", 440, 460, 4000},
 };
 
-__device__ __forceinline__ double pt_seg_dist2(double px, double py, double x0, double y0, double x1, double y1) {
+__device__ __forceinline__ double pt_seg_closest_v2(double px, double py, double x0, double y0, double x1, double y1,
+                                                    double& cx, double& cy) {
     double vx = x1 - x0, vy = y1 - y0;
     double wx = px - x0, wy = py - y0;
     double len2 = vx * vx + vy * vy;
     double t = (len2 > 0.0) ? ((wx * vx + wy * vy) / len2) : 0.0;
     if (t < 0.0) t = 0.0;
     if (t > 1.0) t = 1.0;
-    double dx = px - (x0 + t * vx);
-    double dy = py - (y0 + t * vy);
+    cx = x0 + t * vx; cy = y0 + t * vy;
+    double dx = px - cx, dy = py - cy;
     return dx * dx + dy * dy;
 }
 
-__device__ __forceinline__ double seg_seg_dist2(const Edge& a, const Edge& b) {
+__device__ __forceinline__ double seg_seg_closest_v2(const Edge& a, const Edge& b,
+                                                     double& pax, double& pay, double& pbx, double& pby) {
     double ax0 = (double)a.x0, ay0 = (double)a.y0, ax1 = (double)a.x1, ay1 = (double)a.y1;
     double bx0 = (double)b.x0, by0 = (double)b.y0, bx1 = (double)b.x1, by1 = (double)b.y1;
-    // Check proper/improper intersection first
     auto orient = [](double x0, double y0, double x1, double y1, double x2, double y2) {
         return (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     };
@@ -82,15 +83,73 @@ __device__ __forceinline__ double seg_seg_dist2(const Edge& a, const Edge& b) {
     double o4 = orient(bx0, by0, bx1, by1, ax1, ay1);
     if (((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
         ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))) {
+        pax = pbx = ax0; pay = pby = ay0;
         return 0.0;
     }
-    double d0 = pt_seg_dist2(ax0, ay0, bx0, by0, bx1, by1);
-    double d1 = pt_seg_dist2(ax1, ay1, bx0, by0, bx1, by1);
-    double d2 = pt_seg_dist2(bx0, by0, ax0, ay0, ax1, ay1);
-    double d3 = pt_seg_dist2(bx1, by1, ax0, ay0, ax1, ay1);
-    double m0 = (d0 < d1) ? d0 : d1;
-    double m1 = (d2 < d3) ? d2 : d3;
-    return (m0 < m1) ? m0 : m1;
+    // Generalized arbitrary-angle parallel-overlap midpoint (0°, 90°, ±45°)
+    double dax = ax1 - ax0, day = ay1 - ay0, dbx = bx1 - bx0, dby = by1 - by0;
+    double la2 = dax * dax + day * day, lb2 = dbx * dbx + dby * dby;
+    if (la2 > 0.0 && lb2 > 0.0) {
+        double cross = dax * dby - day * dbx;
+        if (cross * cross <= 1e-12 * la2 * lb2) {
+            double tb0 = ((bx0 - ax0) * dax + (by0 - ay0) * day) / la2;
+            double tb1 = ((bx1 - ax0) * dax + (by1 - ay0) * day) / la2;
+            double ov0 = fmax(0.0, fmin(tb0, tb1));
+            double ov1 = fmin(1.0, fmax(tb0, tb1));
+            if (ov1 > ov0 + 1e-9) {
+                double tm = 0.5 * (ov0 + ov1);
+                pax = ax0 + tm * dax; pay = ay0 + tm * day;
+                return pt_seg_closest_v2(pax, pay, bx0, by0, bx1, by1, pbx, pby);
+            }
+        }
+    }
+    double cx, cy;
+    double best = pt_seg_closest_v2(ax0, ay0, bx0, by0, bx1, by1, cx, cy);
+    pax = ax0; pay = ay0; pbx = cx; pby = cy;
+    double d1 = pt_seg_closest_v2(ax1, ay1, bx0, by0, bx1, by1, cx, cy);
+    if (d1 < best) { best = d1; pax = ax1; pay = ay1; pbx = cx; pby = cy; }
+    double d2 = pt_seg_closest_v2(bx0, by0, ax0, ay0, ax1, ay1, cx, cy);
+    if (d2 < best) { best = d2; pax = cx; pay = cy; pbx = bx0; pby = by0; }
+    double d3 = pt_seg_closest_v2(bx1, by1, ax0, ay0, ax1, ay1, cx, cy);
+    if (d3 < best) { best = d3; pax = cx; pay = cy; pbx = bx1; pby = by1; }
+    return best;
+}
+
+__device__ __forceinline__ double seg_seg_dist2(const Edge& a, const Edge& b) {
+    double pax, pay, pbx, pby;
+    return seg_seg_closest_v2(a, b, pax, pay, pbx, pby);
+}
+
+__device__ __forceinline__ bool point_in_poly_v2(
+    double px, double py, uint32_t target_poly,
+    const Edge* __restrict__ edges,
+    const uint32_t* __restrict__ cell_off,
+    const uint32_t* __restrict__ cell_edges,
+    int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm
+) {
+    double py_ray = py + 1.13e-3;
+    int32_t cy_mid = gpu_floor_div((int64_t)floor(py_ray) - oy, cell_nm);
+    int32_t cx_start = gpu_floor_div((int64_t)floor(px) - ox, cell_nm);
+    if (cy_mid < 0 || cy_mid >= gy || cx_start >= gx) return false;
+    if (cx_start < 0) cx_start = 0;
+    bool found = false, best_up = false;
+    double best_x = 1e30;
+    for (int32_t cx = cx_start; cx < gx; ++cx) {
+        size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
+        for (uint32_t k = cell_off[cid]; k < cell_off[cid + 1]; ++k) {
+            Edge ed = edges[cell_edges[k]];
+            if (ed.poly_id != target_poly || ed.y0 == ed.y1) continue;
+            double ey_lo = (double)min(ed.y0, ed.y1), ey_hi = (double)max(ed.y0, ed.y1);
+            if (py_ray < ey_lo || py_ray >= ey_hi) continue;
+            double x_hit = (ed.x0 == ed.x1) ? (double)ed.x0
+                : ((double)ed.x0 + (py_ray - (double)ed.y0) * ((double)ed.x1 - ed.x0) / ((double)ed.y1 - ed.y0));
+            if (x_hit > px && x_hit < best_x) {
+                best_x = x_hit; best_up = (ed.y1 > ed.y0); found = true;
+            }
+        }
+        if (found && best_x <= (double)ox + (double)(cx + 1) * (double)cell_nm) break;
+    }
+    return (found && best_up);
 }
 
 __global__ void drc_v2_edge_kernel(
@@ -155,46 +214,37 @@ __global__ void drc_v2_edge_kernel(
                         if (seg_seg_dist2(a, b) < (double)min_s2) hit_s = true;
                     }
                 } else {
-                    // Same-polygon checks: min-width AND concave notch spacing
-                    if (a.dir == 0 && b.dir == 2) {
-                        local_p++;
-                        int64_t bx0 = (b.x0 < b.x1) ? b.x0 : b.x1;
-                        int64_t bx1 = (b.x0 > b.x1) ? b.x0 : b.x1;
-                        int64_t ov = min(ax1, bx1) - max(ax0, bx0);
-                        if (ov <= 0) continue;
-                        int64_t dy = (int64_t)b.y0 - ay0;
-                        if (dy > 0 && dy < min_w) hit_w = true;
-                        else if (dy < 0 && (-dy) < min_s) hit_s = true;
-                    } else if (a.dir == 3 && b.dir == 1) {
-                        local_p++;
-                        int64_t by0 = (b.y0 < b.y1) ? b.y0 : b.y1;
-                        int64_t by1 = (b.y0 > b.y1) ? b.y0 : b.y1;
-                        int64_t ov = min(ay1, by1) - max(ay0, by0);
-                        if (ov <= 0) continue;
-                        int64_t dx = (int64_t)b.x0 - ax0;
-                        if (dx > 0 && dx < min_w) hit_w = true;
-                        else if (dx < 0 && (-dx) < min_s) hit_s = true;
-                    } else if (a.dir == 4 && b.dir == 4 && ej > ei) {
-                        // Opposite-facing diagonal edges of the same polygon (e.g. rotated narrow strip)
-                        double adx = (double)a.x1 - a.x0, ady = (double)a.y1 - a.y0;
-                        double bdx = (double)b.x1 - b.x0, bdy = (double)b.y1 - b.y0;
-                        // Inward normals (left of edge): na = (-ady, adx), nb = (-bdy, bdx)
-                        double ndot = ady * bdy + adx * bdx; // dot(na, nb)
-                        if (ndot < 0.0) {
-                            local_p++;
-                            // Check non-adjacent edges (do not share a vertex)
-                            bool shared = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x0 == b.x1 && a.y0 == b.y1) ||
-                                          (a.x1 == b.x0 && a.y1 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
-                            if (!shared) {
-                                // Midpoint of b relative to a's inward normal
-                                double mx = 0.5 * (b.x0 + b.x1) - a.x0;
-                                double my = 0.5 * (b.y0 + b.y1) - a.y0;
-                                double side = -ady * mx + adx * my;
-                                double d2 = seg_seg_dist2(a, b);
-                                if (side > 0.0 && d2 < (double)min_w2) hit_w = true;
-                                else if (side < 0.0 && d2 < (double)min_s2) hit_s = true;
-                            }
-                        }
+                    if (ej <= ei) continue;
+                    // Bowtie / corner-touching self-pinch detection
+                    bool bowtie = (a.x0 == b.x0 && a.y0 == b.y0) || (a.x1 == b.x1 && a.y1 == b.y1);
+                    if (bowtie) { hit_s = true; continue; }
+                    bool consecutive = (a.x1 == b.x0 && a.y1 == b.y0) || (b.x1 == a.x0 && b.y1 == a.y0);
+                    if (consecutive) continue;
+                    local_p++;
+                    int64_t bx0 = (b.x0 < b.x1) ? b.x0 : b.x1;
+                    int64_t bx1 = (b.x0 > b.x1) ? b.x0 : b.x1;
+                    int64_t by0 = (b.y0 < b.y1) ? b.y0 : b.y1;
+                    int64_t by1 = (b.y0 > b.y1) ? b.y0 : b.y1;
+                    int64_t bdx = max((int64_t)0, max(ax0 - bx1, bx0 - ax1));
+                    int64_t bdy = max((int64_t)0, max(ay0 - by1, by0 - ay1));
+                    int64_t max_r2 = (min_w2 > min_s2) ? min_w2 : min_s2;
+                    if (bdx * bdx + bdy * bdy >= max_r2) continue;
+                    double pax, pay, pbx, pby;
+                    double d2 = seg_seg_closest_v2(a, b, pax, pay, pbx, pby);
+                    if (d2 <= 0.0 || d2 >= (double)max_r2) continue;
+                    double nax = -((double)a.y1 - a.y0), nay = ((double)a.x1 - a.x0);
+                    double nbx = -((double)b.y1 - b.y0), nby = ((double)b.x1 - b.x0);
+                    double vx = pbx - pax, vy = pby - pay;
+                    double sa = vx * nax + vy * nay;
+                    double sb = (-vx) * nbx + (-vy) * nby;
+                    if (sa > 0.0 && sb > 0.0 && d2 < (double)min_w2) {
+                        if (point_in_poly_v2(0.5 * (pax + pbx), 0.5 * (pay + pby), a.poly_id,
+                                             edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
+                            hit_w = true;
+                    } else if (sa < 0.0 && sb < 0.0 && d2 < (double)min_s2) {
+                        if (!point_in_poly_v2(0.5 * (pax + pbx), 0.5 * (pay + pby), a.poly_id,
+                                              edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm))
+                            hit_s = true;
                     }
                 }
             }
@@ -207,11 +257,18 @@ __global__ void drc_v2_edge_kernel(
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Usage: %s <edges_dir> [gpu_id]\n", argv[0]);
+        printf("Usage: %s <edges_dir> [gpu_id] [--require-all-layers]\n", argv[0]);
         return 1;
     }
     std::string dir = argv[1];
-    int gpu_id = gpu_select_device((argc >= 3) ? atoi(argv[2]) : 0);
+    int req_gpu = 0;
+    bool require_all = false;
+    for (int a = 2; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--require-all-layers") require_all = true;
+        else if (s[0] != '-') req_gpu = atoi(s.c_str());
+    }
+    int gpu_id = gpu_select_device(req_gpu);
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
@@ -229,7 +286,13 @@ int main(int argc, char** argv) {
         const LayerRule& R = GF180_RULES[li];
         std::string path = dir + "/" + R.name + "_edges.bin";
         FILE* f = fopen(path.c_str(), "rb");
-        if (!f) continue;
+        if (!f) {
+            if (require_all) {
+                fprintf(stderr, "ERROR: Required layer binary missing: %s (fail-closed)\n", path.c_str());
+                return 1;
+            }
+            continue;
+        }
 
         char magic[8];
         uint32_t n_edges = 0, n_polys = 0;

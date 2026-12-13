@@ -80,15 +80,26 @@ def main():
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--gpu-dir", default="build", help="Directory containing compiled IronGPU binaries")
     ap.add_argument("--data-dir", default=None, help="Directory containing extracted *_edges_dir/*_vias_dir/*.bin (defaults to --gpu-dir)")
+    ap.add_argument("--deck", default=None, help="Path to declarative .deck file (defaults to decks/gf180mcuD_5lm_11k.deck)")
+    ap.add_argument("--top", default="chip_top", help="Expected top-level GDSII cell name")
     ap.add_argument("--prefix", default="rev27")
     ap.add_argument("--slot", default="1x0p5", choices=sorted(SLOTS.keys()))
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--backend", default="auto", choices=["auto", "hip", "cuda", "metal"])
+    ap.add_argument("--allow-stale", action="store_true", help="Allow extracted artifacts older than chip_top.gds/spice/verilog")
+    ap.add_argument("--allow-partial-deck", action="store_true", help="Permit partial DRC deck execution if contextual layers are absent")
+    ap.add_argument("--allow-antenna-v2", action="store_true", help="Allow fallback to antenna_v2 when antenna_3d.bin is absent")
     args = ap.parse_args()
 
     backend = args.backend
     if backend == "auto":
-        backend = "metal" if platform.system() == "Darwin" else "hip"
+        sig_path = os.path.join(args.gpu_dir, ".build_sig")
+        if platform.system() == "Darwin":
+            backend = "metal"
+        elif os.path.isfile(sig_path) and open(sig_path).read().strip().startswith("cuda:"):
+            backend = "cuda"
+        else:
+            backend = "hip"
 
     def_path = os.path.join(args.run_dir, "final", "def", "chip_top.def")
     gds_path = os.path.join(args.run_dir, "final", "gds", "chip_top.gds")
@@ -101,39 +112,86 @@ def main():
     print(f"  IronGPU-Precheck v2 ({backend.upper()}): GPU PRE-FLIGHT VERIFIER (wafer.space {args.slot})")
     print("==============================================================================")
 
-    # Freshness check: warn if extracted binaries are older than chip_top.gds
+    # Freshness check: fail closed if ANY extracted artifact is older than chip_top.gds/spice/verilog!
+    stale_files = []
     if os.path.isfile(gds_path):
         gds_mt = os.path.getmtime(gds_path)
-        for dep in (os.path.join(d, f"{px}_edges_dir", "Metal1_edges.bin"),
-                    os.path.join(d, f"{px}_vias_dir", "Via1_vias.bin")):
+        check_deps = [
+            os.path.join(d, f"{px}_antenna_3d.bin"),
+            os.path.join(d, f"{px}_antenna_v2.bin"),
+            os.path.join(d, f"{px}_lvs_mosfet.bin"),
+            os.path.join(d, f"{px}_xtalk.bin"),
+            os.path.join(d, f"{px}_em.json"),
+        ]
+        for sub_dir in (f"{px}_gf180_layers", f"{px}_edges_dir", f"{px}_vias_dir"):
+            pdir = os.path.join(d, sub_dir)
+            if os.path.isdir(pdir):
+                for fn in sorted(os.listdir(pdir)):
+                    if fn.endswith(".bin"):
+                        check_deps.append(os.path.join(pdir, fn))
+        for dep in check_deps:
             if os.path.isfile(dep) and os.path.getmtime(dep) + 2.0 < gds_mt:
-                print(f"  [WARN] Extracted artifact {os.path.basename(dep)} is older than chip_top.gds — re-run extractors!")
+                stale_files.append(os.path.relpath(dep, d))
+    lvs_bin = os.path.join(d, f"{px}_lvs_mosfet.bin")
+    if os.path.isfile(lvs_bin):
+        lvs_mt = os.path.getmtime(lvs_bin)
+        for src in (
+            os.path.join(args.run_dir, "final", "spice", "chip_top.spice"),
+            os.path.join(args.run_dir, "final", "pnl", "chip_top.pnl.v"),
+            os.path.join(args.run_dir, "final", "nl", "chip_top.nl.v"),
+        ):
+            if os.path.isfile(src) and lvs_mt + 2.0 < os.path.getmtime(src):
+                stale_files.append(f"{os.path.basename(lvs_bin)}<older-than-{os.path.basename(src)}>")
+    if stale_files:
+        msg = f"Extracted artifacts older than inputs: {', '.join(stale_files[:8])}"
+        if len(stale_files) > 8:
+            msg += f" (+{len(stale_files) - 8} more)"
+        if not args.allow_stale:
+            print(f"  [FAIL] {msg} (re-run extractors or pass --allow-stale!)")
+            sys.exit(1)
+        print(f"  [WARN] {msg} (--allow-stale set)")
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    deck_path = args.deck or os.path.join(repo_root, "decks", "gf180mcuD_5lm_11k.deck")
 
     ok1, ms1, info1 = check_def_geometry(def_path, args.slot)
-    print(f"  [ 1/10] Slot & CoB Padframe Geometry         {'PASS' if ok1 else 'FAIL'}  ({ms1:6.1f} ms) | {info1}")
-
     if backend == "metal":
         mb = os.path.join(g, "irongpu_metal")
         stages = [
-            (" 2/7", "Raw GDSII Audit (ZeroArea/Grid/Acute)", [mb, "gds", gds_path]),
-            (" 3/7", "10-Layer FEOL+BEOL Euclidean DRC v2",   [mb, "drc", os.path.join(d, f"{px}_edges_dir")]),
-            (" 4/7", "5-Layer Contact + Via1-4 DRC",          [mb, "viadrc", os.path.join(d, f"{px}_vias_dir")]),
-            (" 5/7", "9-Rule 3D Via-in-Metal Enclosure",      [mb, "enclose", os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir")]),
+            (" 2/7", "Raw GDSII + wafer.space Audit",        [mb, "gds", gds_path, "--top", args.top, "--slot", args.slot, "--wafer-space"]),
+            (" 3/7", "10-Layer FEOL+BEOL Euclidean DRC v2",   [mb, "drc", os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]),
+            (" 4/7", "5-Layer Contact + Via1-4 DRC",          [mb, "viadrc", os.path.join(d, f"{px}_vias_dir"), "--require-all-layers"]),
+            (" 5/7", "9-Rule 3D Via-in-Metal Enclosure",      [mb, "enclose", os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]),
             (" 6/7", "Diode-Clamped 3D Plasma Antenna v2",    [mb, "antenna", os.path.join(d, f"{px}_antenna_v2.bin")]),
-            (" 7/7", "16-Round WL Graph LVS Pre-Check",       [mb, "lvs", os.path.join(d, f"{px}_lvs_mosfet.bin")]),
+            (" 7/7", "Exact IR+WL Graph LVS Verifier",        [mb, "lvs", os.path.join(d, f"{px}_lvs_mosfet.bin")]),
         ]
     else:
+        ctx_dir = os.path.join(d, f"{px}_gf180_layers")
+        drc_dir = ctx_dir if os.path.isdir(ctx_dir) else os.path.join(d, f"{px}_edges_dir")
+        drc_cmd = [os.path.join(g, "irongpu_drc_engine"), deck_path, drc_dir, "--gpu", gid,
+                   "--vias-dir", os.path.join(d, f"{px}_vias_dir")]
+        if args.allow_partial_deck:
+            drc_cmd.append("--allow-missing-layers")
+        ant3_bin = os.path.join(d, f"{px}_antenna_3d.bin")
+        ant3_exe = os.path.join(g, "irongpu_antenna_3d")
+        if not args.allow_antenna_v2:
+            ant_stage = (" 8/11", "Bottom-Up 11-Stage 3D Plasma Antenna", [ant3_exe, ant3_bin, gid])
+        else:
+            ant_stage = (" 8/11", "Diode-Clamped 3D Plasma Antenna v2",   [os.path.join(g, "irongpu_antenna_v2"), os.path.join(d, f"{px}_antenna_v2.bin"), gid])
         stages = [
-            (" 2/10", "Raw GDSII Audit (ZeroArea/Grid/Acute)", [os.path.join(g, "irongpu_gds_audit"), gds_path, gid]),
-            (" 3/10", "10-Layer FEOL+BEOL Euclidean DRC v2",   [os.path.join(g, "irongpu_drc_v2"), os.path.join(d, f"{px}_edges_dir"), gid]),
-            (" 4/10", "5-Layer Contact + Via1-4 DRC",          [os.path.join(g, "irongpu_viadrc"), os.path.join(d, f"{px}_vias_dir"), gid]),
-            (" 5/10", "9-Rule 3D Via-in-Metal Enclosure",      [os.path.join(g, "irongpu_enclose"), os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), gid]),
-            (" 6/10", "7-Layer Green's-Theorem CMP Density",   [os.path.join(g, "irongpu_density"), os.path.join(d, f"{px}_edges_dir"), gid]),
-            (" 7/10", "Diode-Clamped 3D Plasma Antenna v2",    [os.path.join(g, "irongpu_antenna_v2"), os.path.join(d, f"{px}_antenna_v2.bin"), gid]),
-            (" 8/10", "16-Round WL Graph LVS Pre-Check",       [os.path.join(g, "irongpu_lvs"), os.path.join(d, f"{px}_lvs_mosfet.bin"), gid]),
-            (" 9/10", "M1-M5 Capacitive Crosstalk & RO Lock",  [os.path.join(g, "irongpu_xtalk"), os.path.join(d, f"{px}_xtalk.bin"), gid]),
-            ("10/10", "40K-Node 2D Power-Grid IR-Drop PDE",    [os.path.join(g, "irongpu_ir"), os.path.join(d, f"{px}_em.json"), gid]),
+            (" 2/11", "Raw GDSII + wafer.space Audit",        [os.path.join(g, "irongpu_gds_audit"), gds_path, "--gpu", gid, "--top", args.top, "--slot", args.slot, "--wafer-space"]),
+            (" 3/11", "10-Layer FEOL+BEOL Euclidean DRC v2",  [os.path.join(g, "irongpu_drc_v2"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]),
+            (" 4/11", "Declarative Foundry DRC Engine",       drc_cmd),
+            (" 5/11", "5-Layer Contact + Via1-4 DRC",         [os.path.join(g, "irongpu_viadrc"), os.path.join(d, f"{px}_vias_dir"), gid, "--require-all-layers"]),
+            (" 6/11", "9-Rule 3D Via-in-Metal Enclosure",     [os.path.join(g, "irongpu_enclose"), os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]),
+            (" 7/11", "7-Layer Green's-Theorem CMP Density",  [os.path.join(g, "irongpu_density"), os.path.join(d, f"{px}_edges_dir"), gid]),
+            ant_stage,
+            (" 9/11", "Exact IR+WL Graph LVS Verifier",       [os.path.join(g, "irongpu_lvs"), os.path.join(d, f"{px}_lvs_mosfet.bin"), gid]),
+            ("10/11", "M1-M5 Capacitive Crosstalk & RO Lock", [os.path.join(g, "irongpu_xtalk"), os.path.join(d, f"{px}_xtalk.bin"), gid]),
+            ("11/11", "40K-Node 2D Power-Grid IR-Drop PDE",   [os.path.join(g, "irongpu_ir"), os.path.join(d, f"{px}_em.json"), gid]),
         ]
+    n_stages = 1 + len(stages)
+    print(f"  [ 1/{n_stages}] Slot & CoB Padframe Geometry         {'PASS' if ok1 else 'FAIL'}  ({ms1:6.1f} ms) | {info1}")
 
     all_ok = ok1
     gpu_ms_sum = 0.0

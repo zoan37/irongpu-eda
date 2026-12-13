@@ -35,16 +35,19 @@ else ifeq ($(BACKEND),metal)
   GPUCC := clang++
   GPUFLAGS := -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation
   BUILD_SIG := metal:darwin
-else
+else ifeq ($(BACKEND),hip)
   ROCM_PATH ?= /opt/rocm
   HIPCC := $(shell command -v hipcc 2>/dev/null || echo $(ROCM_PATH)/bin/hipcc)
-  AUTO_HIP_ARCHS := $(shell command -v rocm_agent_enumerator >/dev/null 2>&1 && rocm_agent_enumerator | grep -v '^gfx000$$' | sort -u)
+  ROCM_AGENT_ENUM := $(shell command -v rocm_agent_enumerator 2>/dev/null || (test -x $(ROCM_PATH)/bin/rocm_agent_enumerator && echo $(ROCM_PATH)/bin/rocm_agent_enumerator))
+  AUTO_HIP_ARCHS := $(if $(ROCM_AGENT_ENUM),$(shell $(ROCM_AGENT_ENUM) | grep -v '^gfx000$$' | sort -u))
   HIP_ARCH ?= $(if $(AUTO_HIP_ARCHS),$(AUTO_HIP_ARCHS),gfx1201)
   HIP_ARCH_FLAGS := $(foreach a,$(HIP_ARCH),--offload-arch=$(a))
   ROCM_LIB ?= $(ROCM_PATH)/lib
   GPUCC := $(HIPCC)
   GPUFLAGS := -O3 -std=c++17 $(HIP_ARCH_FLAGS) -Iinclude -I$(ROCM_PATH)/include -L$(ROCM_LIB) -Wl,-rpath,$(ROCM_LIB)
   BUILD_SIG := hip:$(subst $(eval) ,-,$(HIP_ARCH))
+else
+  $(error Unsupported BACKEND='$(BACKEND)'; expected hip, cuda, or metal)
 endif
 
 SIGNOFF_SRCS := $(wildcard signoff/*.hip)
@@ -55,7 +58,7 @@ SECURITY_BINS := $(patsubst security/%.hip,$(BUILD)/%,$(SECURITY_SRCS))
 
 SIG_FILE := $(BUILD)/.build_sig
 
-.PHONY: all signoff security metal clean info force_sig
+.PHONY: all signoff security metal test clean info force_sig
 
 ifeq ($(BACKEND),metal)
 all: info metal
@@ -81,7 +84,10 @@ security: $(SECURITY_BINS)
 metal: $(BUILD)/irongpu_metal
 
 $(BUILD)/irongpu_metal: metal/irongpu_metal.mm $(SIG_FILE) | $(BUILD)
-	clang++ -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation $< -o $@
+	$(GPUCC) $(GPUFLAGS) $< -o $@
+
+test: all
+	python3 tests/test_diff_equiv.py --backend $(BACKEND) --build-dir $(BUILD)
 
 $(BUILD)/%: signoff/%.hip include/gpu_compat.h $(SIG_FILE) | $(BUILD)
 	$(GPUCC) $(GPUFLAGS) $< -o $@

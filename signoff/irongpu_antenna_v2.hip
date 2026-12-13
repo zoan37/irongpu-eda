@@ -36,8 +36,8 @@ __global__ void antenna_v2_kernel(
     AntNet a = nets[i];
     if (a.gate_area <= 1e-6f) return;
 
-    // GF180MCU 5LM 11K MetalTop thicknesses (um)
-    const float thick[5] = {0.54f, 0.55f, 0.55f, 0.55f, 1.10f};
+    // GF180MCU 5LM 11K MetalTop thicknesses (um, exact official antenna.rb)
+    const float thick[5] = {0.54f, 0.54f, 0.54f, 0.54f, 1.19f};
     float cum_sw = 0.0f;
     for (int l = 0; l < 5; ++l) {
         if (a.len_m[l] <= 0.0f) continue;
