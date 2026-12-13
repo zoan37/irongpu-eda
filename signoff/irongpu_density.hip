@@ -41,7 +41,10 @@ struct DensitySpec {
     float max_win_pct;
 };
 
-static const DensitySpec GF180_DENS[5] = {
+static const int NUM_DENS = 7;
+static const DensitySpec GF180_DENS[NUM_DENS] = {
+    {"COMP",   20.0f, 15.0f, 85.0f},
+    {"Poly2",  14.0f, 10.0f, 80.0f},
     {"Metal1", 30.0f, 15.0f, 85.0f},
     {"Metal2", 30.0f, 15.0f, 85.0f},
     {"Metal3", 30.0f, 15.0f, 85.0f},
@@ -181,7 +184,7 @@ int main(int argc, char** argv) {
     double total_ms = 0.0;
     int fails = 0;
 
-    for (int li = 0; li < 5; ++li) {
+    for (int li = 0; li < NUM_DENS; ++li) {
         const DensitySpec& S = GF180_DENS[li];
         std::string path = dir + "/" + S.name + "_edges.bin";
         FILE* f = fopen(path.c_str(), "rb");
@@ -259,7 +262,7 @@ int main(int argc, char** argv) {
 
     printf("==============================================================================\n");
     printf("  TOTAL GPU DENSITY TIME: %.2f ms (vs 280,363 ms CPU KLayout -> ~%.0fx!) | Verdict: %s\n",
-           total_ms, 280363.0 / total_ms, fails == 0 ? "ALL 5/5 PASS!" : "FAIL");
+           total_ms, 280363.0 / total_ms, fails == 0 ? "ALL 7/7 PASS!" : "FAIL");
     printf("==============================================================================\n");
     return fails == 0 ? 0 : 1;
 }

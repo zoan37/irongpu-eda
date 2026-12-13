@@ -15,6 +15,13 @@ import sys
 import pya
 
 LAYERS = [
+    # Front-End-of-Line (FEOL) Transistor & Well Layers
+    ("Nwell",  21, 0),
+    ("COMP",   22, 0),
+    ("Poly2",  30, 0),
+    ("Pplus",  31, 0),
+    ("Nplus",  32, 0),
+    # Back-End-of-Line (BEOL) 5-Metal Interconnect Stack
     ("Metal1", 34, 0),
     ("Metal2", 36, 0),
     ("Metal3", 42, 0),

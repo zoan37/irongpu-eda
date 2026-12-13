@@ -17,9 +17,9 @@ Same exact source code (`make BACKEND=hip` vs `make BACKEND=cuda`) running on fi
 | **`irongpu_lvs`** | 16-round WL Graph-Isomorphism LVS (`68K` devs, `222K` edges) | `2.055 ms` | **`0.733 ms`** | — | **`~265,923×`** vs Netgen | **Bit-Exact (`0` diff)** |
 | **`irongpu_antenna`** | 3D Metal1–5 Plasma-Charging `ANT.16` (`629K` segs, `68K` nets) | `1.49 ms` | **`0.321 ms`** | — | **`~2,241,057×`** vs CPU | **Bit-Exact (`9263.7:1`)** |
 | **`irongpu_drc`** | Spatial-Grid Metal2–5 DRC & Density (`1.08M` rects, `22M` pairs) | **`13.16 ms`** | `22.73 ms` | — | **`~20,000×+`** vs CPU | **Bit-Exact (all 4 layers)** |
-| **`irongpu_drc_v2`** | **True Polygon-Edge Zero-FP DRC (`Metal1–5`, `13.98M` edges, `110.3M` checks)** | **`12.88 ms`** | CUDA native | — | **`~50,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
+| **`irongpu_drc_v2`** | **10-Layer FEOL+BEOL Polygon DRC (`Nwell..Metal5`, `23.68M` edges, `145.9M` checks)** | **`17.29 ms`** | CUDA native | — | **`~100,000×+`** vs CPU | **`0 == 0` KLayout Parity across ALL 10 layers!** |
 | **`irongpu_viadrc`** | **Exact `Contact` + `Via1–Via4` DRC (`24.54M` cuts, `141.1M` pair checks)** | **`7.42 ms`** | CUDA native | — | **`~120,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
-| **`irongpu_density`** | **Exact Green's-Theorem GPU CMP Density (`Metal1–5`, `0%` overlap)** | **`75.32 ms`** | CUDA native | — | **`~3,722×`** vs KLayout | **ALL `5/5 PASS` (`<=80%` max 400 µm window!)** |
+| **`irongpu_density`** | **Exact Green's-Theorem 7-Layer CMP Density (`COMP`, `Poly2`, `Metal1–5`)** | **`113.95 ms`** | CUDA native | — | **`~2,460×`** vs KLayout | **ALL `7/7 PASS` (`0.00%` overlap error!)** |
 | **`irongpu_xtalk`** | Metal1–5 Capacitive Crosstalk & RO Lock (`307.18M` wire pairs) | **`9.87 ms`** | `22.59 ms` | — | **`~10,000×+`** | **Bit-Exact (`2.88 fF` RO)** |
 | **`irongpu_fib`** | 3D Ga⁺ Focused Ion Beam Microprobe Ray-Tracer (`1.36B` cones) | **`55.74 ms`** | `231.97 ms` | — | **`~5,000×+`** | **Bit-Exact (`89.6%` occ)** |
 | **`irongpu_ir`** | 40,960-Node 2D Red-Black SOR Dynamic Power-Grid IR PDE | **`32.4 ms`** | `~35 ms` | — | **`~5,000×`** | **Bit-Exact (`1.687 mV`)** |

@@ -41,8 +41,14 @@ struct LayerRule {
     int32_t cell_nm; // spatial hash cell size (nm)
 };
 
-// Official GF180MCU 5-metal (gf180mcuD) minimum width & minimum spacing rules!
-static const LayerRule GF180_RULES[5] = {
+// Official GF180MCU (gf180mcuD) FEOL + 5-Metal BEOL min-width & min-spacing rules!
+static const int NUM_RULES = 10;
+static const LayerRule GF180_RULES[NUM_RULES] = {
+    {"Nwell",  860, 600, 8000},
+    {"COMP",   220, 280, 4000},
+    {"Poly2",  180, 240, 4000},
+    {"Pplus",  400, 400, 4000},
+    {"Nplus",  400, 400, 4000},
     {"Metal1", 230, 230, 4000},
     {"Metal2", 280, 280, 4000},
     {"Metal3", 280, 280, 4000},
@@ -173,7 +179,7 @@ int main(int argc, char** argv) {
     uint64_t total_edges = 0, total_pairs = 0;
     uint32_t total_w = 0, total_s = 0;
 
-    for (int li = 0; li < 5; ++li) {
+    for (int li = 0; li < NUM_RULES; ++li) {
         const LayerRule& R = GF180_RULES[li];
         std::string path = dir + "/" + R.name + "_edges.bin";
         FILE* f = fopen(path.c_str(), "rb");
