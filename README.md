@@ -17,6 +17,7 @@ Same exact source code (`make BACKEND=hip` vs `make BACKEND=cuda`) running on fi
 | **`irongpu_lvs`** | 16-round WL Graph-Isomorphism LVS (`68K` devs, `222K` edges) | `2.055 ms` | **`0.733 ms`** | — | **`~265,923×`** vs Netgen | **Bit-Exact (`0` diff)** |
 | **`irongpu_antenna`** | 3D Metal1–5 Plasma-Charging `ANT.16` (`629K` segs, `68K` nets) | `1.49 ms` | **`0.321 ms`** | — | **`~2,241,057×`** vs CPU | **Bit-Exact (`9263.7:1`)** |
 | **`irongpu_drc`** | Spatial-Grid Metal2–5 DRC & Density (`1.08M` rects, `22M` pairs) | **`13.16 ms`** | `22.73 ms` | — | **`~20,000×+`** vs CPU | **Bit-Exact (all 4 layers)** |
+| **`irongpu_drc_v2`** | **True Polygon-Edge Zero-FP DRC (`Metal1–5`, `13.98M` edges, `110.3M` checks)** | **`12.88 ms`** | CUDA native | — | **`~50,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
 | **`irongpu_xtalk`** | Metal1–5 Capacitive Crosstalk & RO Lock (`307.18M` wire pairs) | **`9.87 ms`** | `22.59 ms` | — | **`~10,000×+`** | **Bit-Exact (`2.88 fF` RO)** |
 | **`irongpu_fib`** | 3D Ga⁺ Focused Ion Beam Microprobe Ray-Tracer (`1.36B` cones) | **`55.74 ms`** | `231.97 ms` | — | **`~5,000×+`** | **Bit-Exact (`89.6%` occ)** |
 | **`irongpu_ir`** | 40,960-Node 2D Red-Black SOR Dynamic Power-Grid IR PDE | **`32.4 ms`** | `~35 ms` | — | **`~5,000×`** | **Bit-Exact (`1.687 mV`)** |
