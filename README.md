@@ -15,7 +15,8 @@ Same exact source code (`make BACKEND=hip` vs `make BACKEND=cuda`) running on fi
 | Tool | Workload | **1× AMD R9700 (HIP)** | **NVIDIA GB10 (CUDA 13)** | **4× AMD R9700 (HIP)** | Speedup vs CPU | Cross-Vendor Match |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`irongpu_lvs`** | 16-round WL Graph-Isomorphism LVS (`68K` stdcells · **`1.33M` flat MOSFETs!**) | `2.055 ms` (`12.67 ms` 1.33M FETs) | **`0.733 ms`** | — | **`~265,923×`** vs Netgen | **Bit-Exact (`0` diff on all `1,327,280` MOSFETs!)** |
-| **`irongpu_antenna`** | 3D Metal1–5 Plasma-Charging `ANT.16` (`629K` segs, `68K` nets) | `1.49 ms` | **`0.321 ms`** | — | **`~2,241,057×`** vs CPU | **Bit-Exact (`9263.7:1`)** |
+| **`irongpu_antenna_v2`** | **Diode-Clamped 3D Plasma Antenna `ANT.16` (`68,119` nets, `362` diodes)** | **`1.20 ms`** | CUDA native | — | **`~600,000×`** vs KLayout | **`0 == 0` KLayout Antenna Parity!** |
+| **`irongpu_precheck.py`** | **10-Stage Zero-FP `wafer.space` GPU Precheck (`0 == 0` KLayout/Netgen!)** | **`209.9 ms` total GPU** | CUDA native | — | **`~33,000×`** vs 100m+ CPU | **ALL `10/10 PASS` (`614M` DRC/Enc + `1.33M` FET LVS!)** |
 | **`irongpu_drc`** | Spatial-Grid Metal2–5 DRC & Density (`1.08M` rects, `22M` pairs) | **`13.16 ms`** | `22.73 ms` | — | **`~20,000×+`** vs CPU | **Bit-Exact (all 4 layers)** |
 | **`irongpu_drc_v2`** | **10-Layer FEOL+BEOL Polygon DRC (`Nwell..Metal5`, `23.68M` edges, `145.9M` checks)** | **`17.29 ms`** | CUDA native | — | **`~100,000×+`** vs CPU | **`0 == 0` KLayout Parity across ALL 10 layers!** |
 | **`irongpu_viadrc`** | **Exact `Contact` + `Via1–Via4` DRC (`24.54M` cuts, `141.1M` pair checks)** | **`7.42 ms`** | CUDA native | — | **`~120,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
