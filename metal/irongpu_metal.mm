@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include "irongpu_gf180_extract.h"
 
 static inline int32_t host_floor_div(int64_t a, int64_t b) {
     int64_t q = a / b, r = a % b;
@@ -2213,10 +2214,43 @@ static int run_gds(MetalCtx& M, int argc, char** argv) {
     return (ws_errs == 0 && h_za == 0 && h_og == 0 && h_ac == 0 && h_bv == 0) ? 0 : 2;
 }
 
+static int run_extract(int argc, char** argv) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s extract <chip_top.gds> <out_dir> [--top CELL] [--antenna3d OUT.bin] [--metal-top 11] [--threads N] [--quiet]\n", argv[0]);
+        return 1;
+    }
+    irongpu::gf180::ExtractOptions opt;
+    opt.gds_path = argv[2];
+    opt.out_dir  = argv[3];
+    for (int i = 4; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--top" && i + 1 < argc) opt.top_cell = argv[++i];
+        else if (a == "--antenna3d" && i + 1 < argc) opt.antenna3d_path = argv[++i];
+        else if (a == "--metal-top" && i + 1 < argc) {
+            int mt = std::atoi(argv[++i]);
+            if (mt != 6 && mt != 9 && mt != 11 && mt != 30) {
+                fprintf(stderr, "Invalid --metal-top %d (must be 6, 9, 11, or 30)\n", mt);
+                return 1;
+            }
+            opt.metal_top = (uint32_t)mt;
+        }
+        else if (a == "--threads" && i + 1 < argc) opt.num_threads = std::atoi(argv[++i]);
+        else if (a == "--quiet" || a == "-q") opt.quiet = true;
+        else { fprintf(stderr, "Unknown argument: %s\n", a.c_str()); return 1; }
+    }
+    auto st = irongpu::gf180::run_gf180_extract(opt);
+    if (!st.ok) { fprintf(stderr, "[IronGPU-Extract ERROR] %s\n", st.error.c_str()); return 1; }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
+        if (argc >= 2 && std::string(argv[1]) == "extract") {
+            return run_extract(argc, argv);
+        }
         if (argc < 3) {
             printf("Usage:\n"
+                   "  %s extract    <chip_top.gds> <out_dir> [--top NAME] [--antenna3d OUT.bin] [--metal-top 11]\n"
                    "  %s gds        <chip_top.gds> [--top NAME] [--slot SLOT] [--cob-mask MASK.gds] [--wafer-space]\n"
                    "  %s drc        <edges_dir> [--require-all-layers]\n"
                    "  %s drc_engine <deck_file> <layers_dir> [--vias-dir DIR] [--allow-missing-layers]\n"
@@ -2226,7 +2260,7 @@ int main(int argc, char** argv) {
                    "  %s antenna    <antenna_v2.bin>\n"
                    "  %s antenna3d  <antenna_3d.bin>\n"
                    "  %s lvs        <lvs.bin>\n",
-                   argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                   argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 1;
         }
         MetalCtx M = init_metal();

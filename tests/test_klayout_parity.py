@@ -729,6 +729,39 @@ def build_cases():
         ("R3-DCF5-OVERLAP-CLEAN: DCF.5 partial overlap dummy/Poly2", "drc", "dummy_comp",
          "DCF.5 SEPARATION COMP_dummy Poly2 1500 1",
          [(22, 4, rect(0, 0, 2000, 2000)), (30, 0, rect(1500, 0, 3500, 500))], True),
+        # --- Round 4 Native Extractor 3-engine audit differential regression cases ---
+        # (n) Codex P0-2: Corner-touching M1 conductors stay electrically unified for ANT.16 (450x2um M1 sidewall ~488:1 > 400:1) -> FAIL on BOTH!
+        ("R4-CORNER-ANT-FAIL: Corner-touching M1 antenna (ANT.16)", "ant3d", "antenna", None,
+         [(22, 0, rect(0, 0, 1000, 1000)), (30, 0, rect(0, 0, 1000, 1000)),
+          (33, 0, rect(390, 390, 610, 610)),
+          (34, 0, rect(0, 0, 1000, 1000)),
+          (34, 0, rect(1000, 1000, 451000, 3000))], False),
+        # (o) Codex P0-3: Single raw GDSII keyhole-slit COMP ring preserves 0.16um^2 hole (DF.10) -> FAIL on BOTH!
+        ("R4-KEYHOLE-HOLE-FAIL: Single GDS keyhole ring hole (DF.10)", "drc", "comp",
+         "DF.10 MIN_HOLE_AREA COMP - 202500 0",
+         [(22, 0, [(0,0),(3000,0),(3000,3000),(0,3000),(0,1500),(1300,1500),(1300,1700),(1700,1700),(1700,1300),(1300,1300),(1300,1500),(0,1500),(0,0)]),
+          (32, 0, rect(-500, -500, 3500, 3500))], False),
+        # (p) Codex P0-4: Vertical 90-deg OTP Poly2 gate violates O.PL.ORT -> FAIL on BOTH!
+        ("R4-OPLORT-VERT-FAIL: Vertical 90-deg OTP gate (O.PL.ORT)", "drc", "otp_mk",
+         "O.PL.ORT NON_EMPTY O_PL_ORT_vio - 0 0",
+         [(173, 5, rect(0, 0, 5000, 5000)), (22, 0, rect(1000, 1000, 4000, 4000)),
+          (32, 0, rect(500, 500, 4500, 4500)), (30, 0, rect(2000, 500, 2500, 4500))], False),
+        # (q) Codex P0-5: Acute triangular Poly2 gate inside COMP violates PL.2_LV -> FAIL on BOTH!
+        ("R4-ACUTE-GATE-FAIL: Acute triangular Poly2 gate (PL.2_LV)", "drc", "poly2",
+         "PL.2_LV NON_EMPTY PL2_LV_vio - 0 0",
+         [(22, 0, rect(-500, -500, 2500, 2500)), (32, 0, rect(-1000, -1000, 3000, 3000)),
+          (30, 0, [(0, 0), (1500, 0), (0, 1500), (0, 0)])], False),
+        # (r) Antigravity P0-3: Non-box Nwell diagonal 19x19um (26.87um > 20um) tap distance (DF.13_LV) -> FAIL on BOTH!
+        ("R4-DF13-DIAG20-FAIL: Non-box Nwell 19x19um diag (DF.13_LV)", "drc", "comp",
+         "DF.13_LV MAX_TAP_DIST Pactive_LV Ntap 20000 1",
+         [(21, 0, [(0,0),(25000,0),(25000,25000),(16000,25000),(16000,22000),(0,22000),(0,0)]),
+          (22, 0, rect(1000, 1000, 2000, 2000)), (32, 0, rect(700, 700, 2300, 2300)),
+          (22, 0, rect(21000, 21000, 22000, 22000)), (31, 0, rect(20700, 20700, 22300, 22300))], False),
+        # (s) Official lres.rb:93 parity: wider RES_MK covering Poly2 with length matching SAB is CLEAN on BOTH!
+        ("R4-LRES9A-WIDER-CLEAN: Wider RES_MK matching SAB (LRES.9a)", "drc", "lres",
+         "LRES.9a NON_EMPTY LRES9a_vio - 0 0",
+         [(30, 0, rect(1000, 1000, 2000, 6000)), (32, 0, rect(0, 0, 3000, 7000)),
+          (49, 0, rect(500, 2000, 2500, 5000)), (110, 5, rect(500, 2000, 2500, 5000))], True),
     ]
 
 
@@ -840,12 +873,12 @@ def run_job(job):
         else:
             raise RuntimeError(f"Unexpected KLayout output ({job['name']}): {txt[-300:]}")
 
-    if mode in ("drc", "full_drc", "hier_drc", "density"):
+    if mode in ("drc", "full_drc", "hier_drc", "density") and not job.get("skip_kl_extract", False):
         pe = subprocess.run(["python3", "/repo/extractors/extract_gf180_layers.py", gds, ldir],
                             capture_output=True, text=True, timeout=120)
         if pe.returncode != 0:
             raise RuntimeError(f"extract_gf180_layers failed ({job['name']}): {pe.stderr[-400:]}")
-    elif mode == "ant3d":
+    elif mode == "ant3d" and not job.get("skip_kl_extract", False):
         pe = subprocess.run(["python3", "/repo/extractors/extract_antenna_3d.py", gds,
                              os.path.join(cdir, "ant3d.bin")],
                             capture_output=True, text=True, timeout=120)
@@ -873,7 +906,14 @@ def main():
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--container", default="ghcr.io/wafer-space/gf180mcu-precheck:latest")
+    ap.add_argument("--extractor", default="auto", choices=["auto", "native", "klayout"],
+                    help="Layer/antenna extractor for IronGPU side (auto=native irongpu_extract if built)")
     args = ap.parse_args()
+
+    native_ext = os.path.join(args.build_dir, "irongpu_extract")
+    use_native = (args.extractor == "native") or (args.extractor == "auto" and os.path.isfile(native_ext))
+    if args.extractor == "native" and not os.path.isfile(native_ext):
+        sys.exit(f"ERROR: --extractor native requested but {native_ext} not found (run `make`)")
 
     cases = build_cases()
     probes = build_upstream_bug_probes()
@@ -903,7 +943,8 @@ def main():
                 elif mode == "drc":
                     open(os.path.join(cdir, "rule.deck"), "w").write(extra + "\n")
             manifest.append({"id": f"case_{idx}", "kind": "case", "name": name,
-                             "mode": mode, "kl_deck": kl_deck, "cdir": f"/w/case_{idx}"})
+                             "mode": mode, "kl_deck": kl_deck, "cdir": f"/w/case_{idx}",
+                             "skip_kl_extract": use_native})
 
         for idx, (name, kl_deck, ir_deck, polys, kl_bug_clean, gpu_exp_rc) in enumerate(probes):
             bdir = os.path.join(tmp, f"probe_{idx}")
@@ -914,7 +955,8 @@ def main():
             if pmode == "drc":
                 open(os.path.join(bdir, "rule.deck"), "w").write(ir_deck + "\n")
             manifest.append({"id": f"probe_{idx}", "kind": "probe", "name": name,
-                             "mode": pmode, "kl_deck": kl_deck, "cdir": f"/w/probe_{idx}"})
+                             "mode": pmode, "kl_deck": kl_deck, "cdir": f"/w/probe_{idx}",
+                             "skip_kl_extract": use_native})
 
         open(os.path.join(tmp, "manifest.json"), "w").write(json.dumps(manifest))
         open(os.path.join(tmp, "worker.py"), "w").write(CONTAINER_WORKER_PY)
@@ -929,6 +971,28 @@ def main():
         ], check=True, timeout=600)
 
         kl_results = json.load(open(os.path.join(tmp, "kl_results.json")))
+
+        if use_native:
+            print(f"  [IronGPU-Extract] Running ZERO-KLAYOUT native C++17 extractor across {len(manifest)} layouts...")
+            def run_nat(j):
+                hdir = os.path.join(tmp, j["id"])
+                gds_p = os.path.join(hdir, "test.gds")
+                ldir_p = os.path.join(hdir, "layers")
+                m = j["mode"]
+                if m in ("drc", "full_drc", "hier_drc", "density"):
+                    p = subprocess.run([native_ext, gds_p, ldir_p, "--threads", "2", "--quiet"],
+                                       capture_output=True, text=True, timeout=60)
+                    if p.returncode != 0:
+                        raise RuntimeError(f"irongpu_extract failed ({j['name']}): {p.stderr[-300:]}")
+                elif m == "ant3d":
+                    p = subprocess.run([native_ext, gds_p, ldir_p,
+                                        "--antenna3d", os.path.join(hdir, "ant3d.bin"),
+                                        "--threads", "2", "--quiet"],
+                                       capture_output=True, text=True, timeout=60)
+                    if p.returncode != 0:
+                        raise RuntimeError(f"irongpu_extract ant3d failed ({j['name']}): {p.stderr[-300:]}")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                list(ex.map(run_nat, manifest))
 
         # Run native GPU binaries on host!
         for idx, (name, mode, kl_deck, extra, polys, expect_clean) in enumerate(cases):

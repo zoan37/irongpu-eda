@@ -25,16 +25,17 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 
 | Engine | Workload | AMD ROCm (`HIP`) | NVIDIA DGX Spark `GB10` (`CUDA 13.0`) | Apple M5 Max (`Metal 4`) | Official KLayout CPU |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`irongpu_gds_audit`** | Zero-dep `139.9 MB` raw GDSII + `wafer.space` CheckTopLevel/CheckSize/CoB Mask (`73/73`)/Forbidden/Required/OFFGRID/ACUTE | **`1.72 ms`** GPU (`375 ms` total, `0/0/0/0`) | Verified (`61/61` suite) | **`70.6 ms`** (`4.7 ms` GPU, `61/61` suite) | `PASS` |
-| **`irongpu_drc_engine`** | **Full 100%-parity 486-rule `gf180mcuD` (5LM/11K/MIM-B) declarative GPU DRC engine** (`24` primitives, 32-bit electrical nets `--require-nets`, exact `WIDE_SPACE >10 µm`, 45° `MAX_WIDTH`, `VIA_ARRAY`, geodesic `MAX_TAP_DIST`, `DIFF_NET_SPACE/SEP`, `SAME_NET_SPACE/SEP`, `EXACT_EOL_ENCLOSING`, `EXACT_DIM`) | **`25.76 s`** GPU (**`486/486 CLEAN`, `0` vios**) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `95m 24s` (`5,724 s`, **222× slower**) |
-| **`irongpu_density`** | 7-layer Green's-Theorem exact scanline + diagonal trapezoid CMP density + `228` 400×400 µm windows + `DCF.1a` 20×20 µm unfilled COMP gaps | **`248.51 ms`** GPU (`7/7` + `DCF.1a=0`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `4m 52s` (`292 s`, **1,175× slower**) |
-| **`irongpu_antenna_3d`** | **Bottom-up 11-stage race-free GPU Union-Find 3D plasma antenna** (`32,855,172` islands, `52,603,915` links, `ANT.1`, `ANT.8`, `ANT.16_i/ii/iii`, MIM-B split Via4, `0.54/1.19 µm`, `mf=2/15`) | **`330.03 ms`** GPU (`0` vios `CLEAN`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `13m 42s` (`822 s`, **2,491× slower**) |
+| **`irongpu_extract`** | **Zero-KLayout Native C++17 Extractor** (parallel GDSII flattener + exact dual-mode polygon boolean + 17-layer 3D connectivity + 11-stage `IG3A0001` antenna + full 486-rule GF180MCU layer recipe: `392` edge layers, `8` via layers) | **`110.77 s`** cold (`78.5 s` w/o ant3d; **0 Python/KLayout**) | Verified (`irongpu_extract`) | Verified (`irongpu_metal extract`) | ~25–35 min KLayout prep |
+| **`irongpu_gds_audit`** | Zero-dep `139.9 MB` raw GDSII + `wafer.space` CheckTopLevel/CheckSize/CoB Mask (`73/73`)/Forbidden/Required/OFFGRID/ACUTE | **`1.45 ms`** GPU (`400 ms` total, `0/0/0/0`) | Verified (`61/61` suite) | **`70.6 ms`** (`4.7 ms` GPU, `61/61` suite) | `PASS` |
+| **`irongpu_drc_engine`** | **Full 100%-parity 486-rule `gf180mcuD` (5LM/11K/MIM-B) declarative GPU DRC engine** (`24` primitives, 32-bit electrical nets `--require-nets`, exact `WIDE_SPACE >10 µm`, 45° `MAX_WIDTH`, `VIA_ARRAY`, geodesic `MAX_TAP_DIST`, `DIFF_NET_SPACE/SEP`, `SAME_NET_SPACE/SEP`, `EXACT_EOL_ENCLOSING`, `EXACT_DIM`) | **`34.13 s`** GPU (**`486/486 CLEAN`, `0` vios**) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `95m 24s` (`5,724 s`, **168× slower**) |
+| **`irongpu_density`** | 7-layer Green's-Theorem exact scanline + diagonal trapezoid CMP density + `228` 400×400 µm windows + `DCF.1a` 20×20 µm unfilled COMP gaps | **`276.17 ms`** GPU (`7/7` + `DCF.1a=0`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `4m 52s` (`292 s`, **1,057× slower**) |
+| **`irongpu_antenna_3d`** | **Bottom-up 11-stage race-free GPU Union-Find 3D plasma antenna** (`30,892,150` islands, `48,678,443` links, `ANT.1`, `ANT.8`, `ANT.16_i/ii/iii`, MIM-B split Via4, `0.54/1.19 µm`, `mf=2/15`) | **`237.64 ms`** GPU (`0` vios `CLEAN`) | Verified (`61/61` suite) | Native Metal 4 (`61/61` suite) | `13m 42s` (`822 s`, **3,459× slower**) |
 | **`irongpu_drc_v2` / `viadrc` / `enclose`** | Fast standalone 10-layer Euclidean DRC (`23.68M` edges), 5-layer Via DRC (`24.54M` cuts), 9-rule 3D Via-in-Metal enclosure | `219 ms` / `8.2 ms` / `122 ms` | Verified (`61/61` suite) | `43.7 ms` (`61/61` suite) | — |
 | **`irongpu_lvs`** | **3-State Exact GPU LVS Verifier** (`0`=proved bijection, `2`=mismatch, `3`=inconclusive; 16-round WL + full-chip O(N) twin collapse + IR backtracking + IO macro/ANSI bus/bus-assign port pinning) | **`12.40 ms`** (`0` diff) | Verified (`61/61` suite) | **`20.43 ms`** (`61/61` suite) | Netgen LVS |
 | **`irongpu_fuzz`** | Post-route gate-level fuzzing (`4×` AMD R9700 multi-GPU peak) | **`7.07T` gate-evals/s** | Supported (`CUDA`) | — | — |
-| **Total GPU Signoff Kernel Time** | Live `139.9 MB` Rev 2.7 golden tapeout (GDS Audit + 486-Rule DRC + 7-Layer Density/`DCF.1a` + 3D 11-Stage Antenna) | **`26.35 s`** (**`260×` speedup**) | Full CUDA parity | Full Metal 4 parity | **`113m 58s` (`6,838 s`)** |
-| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + Round 1–5 + 3-engine Round 1–3 audit regressions + 21 SPICE/Verilog LVS mutations) | **`61 / 61 PASS`** | **`61 / 61 PASS`** | **`61 / 61 PASS`** | — |
-| **KLayout Parity Suite** | `tests/test_klayout_parity.py` vs official `ghcr.io/wafer-space/gf180mcu-precheck:latest` (strict `rc=0/2`) | **`111 / 111 EXACT MATCH` + `9 / 9 UPSTREAM BUGS PROVED` (`120/120`)** | Supported (w/ container) | — | Official reference |
+| **Total Cold End-to-End Signoff** | **Cold `139.9 MB` `.gds` → Zero-KLayout Extract + GDS Audit + 486-Rule DRC + 7-Layer Density/`DCF.1a` + 11-Stage 3D Antenna** | **`166.73 s` (`2m 46.7s`, `41×` faster)** | Full CUDA parity | Full Metal 4 parity | **`113m 58s` (`6,838 s`)** |
+| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + Round 1–5 + 3-engine audit regressions + 21 SPICE/Verilog LVS mutations) | **`61 / 61 PASS`** | **`61 / 61 PASS`** | **`61 / 61 PASS`** | — |
+| **KLayout Parity Suite** | `tests/test_klayout_parity.py --extractor native` vs official `ghcr.io/wafer-space/gf180mcu-precheck:latest` (ZERO KLayout on IronGPU side, strict `rc=0/2`) | **`117 / 117 EXACT MATCH` + `9 / 9 UPSTREAM BUGS PROVED` (`126/126`)** | Supported (w/ container) | — | Official reference |
 
 > **Upstream CPU Deck Bugs Fixed:** During the 100% parity audit of all 41 official GF180MCU Ruby rule decks, we identified and fixed **25 grouped functional defect classes (38+ rules)** in the upstream CPU decks (9 live-verified against the official container in `tests/test_klayout_parity.py`). See [`docs/UPSTREAM_GF180_BUGS.md`](docs/UPSTREAM_GF180_BUGS.md) for the complete file/line catalog.
 
@@ -42,7 +43,8 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 
 ## Tool Inventory (30 GPU Engines + Extractors + Orchestrator)
 
-### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`)
+### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`, `include/`)
+- **`irongpu_extract`** (`include/irongpu_{gds_reader,poly_bool,conn,edge_ops,gf180_extract}.h`) — **Zero-KLayout Native C++17 GF180MCU Extractor** (also built into `irongpu_metal extract` on macOS Apple Silicon). Directly flattens raw binary GDSII in parallel (`0.69 s` on `139.9 MB`), runs an exact 2D-tiled rectilinear + general-angle `K_oct` polygon boolean/sizing engine, extracts 17-layer 3D electrical connectivity (`29.6M` nodes in `2.9 s`) and 11-stage `IG3A0001` antenna graphs, and derives all `392` GF180MCU DRC/density edge layers + `24` net/well sidecars + `8` via layers with zero Python and zero KLayout.
 - **`irongpu_drc_engine`** — **Foundry-agnostic declarative GPU DRC engine** reading external `.deck` rule files (`decks/gf180mcuD_5lm_11k.deck` with **486 official GF180MCU rules** achieving 100% parity with all 41 official `gf180mcuD` decks; `decks/sky130A_sample.deck` for SkyWater SKY130). Executes **24 reusable GPU primitives** across AMD HIP, NVIDIA CUDA, and Apple Silicon Metal 4 (`WIDTH`, `SPACE`, `NOTCH`, `WIDE_SPACE >10 µm`, `MIN_AREA`, `MAX_AREA`, per-loop `MIN_HOLE_AREA`, `MAX_WIDTH`, `EXACT_DIM`, `SEPARATION`, `ENCLOSING`, `ENCLOSING_EDGE`, `EXACT_EOL_ENCLOSING`, `OVERLAP_MIN`, `EXTENSION`, `FORBIDDEN_OVERLAP`, `SAME_NET_SPACE`, `DIFF_NET_SPACE`, `SAME_NET_SEP`, `DIFF_NET_SEP`, `SAME_NET_OVERLAP`, `DIFF_NET_OVERLAP`, `VIA_ARRAY`, `MAX_TAP_DIST`, `MAX_EDGE_LEN`, `NON_EMPTY`) with fail-closed missing-layer and `--require-nets` enforcement and per-layer VRAM spatial-hash caching.
 - **`irongpu_gds_audit`** — Zero-dependency native C++17 + GPU raw binary GDSII stream auditor (`--top`, `--slot`, `--wafer-space`): exact `CheckTopLevel` single top-cell check, recursive `SREF`/`AREF`/`STRANS`/`ANGLE` hierarchical `CheckSize` (`origin=(0,0)` & exact slot `W×H`), forbidden/required `wafer.space` layers (`Via5`, `MetalTop`, `ESD`, `FuseWindow_D`, `GUARD_RING_MK`), picometer-exact `5 nm` manufacturing grid including SREF/AREF placements, origin-shifted zero-area polygons, exact GF180MCU `geom.rb` non-45° angle enforcement, and exact rectangular Contact/Via1–4 cut shapes.
 - **`irongpu_antenna_3d`** — **Bottom-up 11-stage GPU Union-Find 3D plasma antenna verifier** modeling exact fabrication order (`Poly2 -> Contact -> M1 -> Via1 -> ... -> M5`, `ANT.1`, `ANT.8`, `ANT.16_i/ii`, `mf=2` thin 3.3V gate & `mf=15` thick 5V gate) — catches floating lower metal even when a protection diode attaches on a higher metal layer.
@@ -90,18 +92,29 @@ python3 tests/test_diff_equiv.py --backend cuda --build-dir build --gpu 0
 python3 tests/test_diff_equiv.py --backend metal --build-dir build
 ```
 
-### 3. Run the Pre-Flight Orchestrator on a GF180MCU Tapeout Run
+### 3. Run Cold Zero-KLayout Signoff Directly from `chip_top.gds`
 ```bash
+# Single-command pre-flight orchestrator (runs native irongpu_extract + all GPU signoff stages!)
 python3 precheck/irongpu_precheck.py \
   --run-dir /path/to/librelane/runs/my_tapeout \
   --gpu-dir build \
   --data-dir /path/to/extracted_bins \
   --prefix mychip \
   --slot 1x0p5 \
+  --extract \
   --gpu 0
 ```
-On macOS Apple Silicon (full Metal 4 parity across all signoff engines):
+Or invoke the zero-Python C++17/GPU binaries directly (Linux AMD HIP / NVIDIA CUDA):
 ```bash
+./build/irongpu_extract    chip_top.gds layers_dir --antenna3d layers_dir/antenna_3d.bin
+./build/irongpu_gds_audit  chip_top.gds --top chip_top --slot 1x0p5 --wafer-space
+./build/irongpu_drc_engine decks/gf180mcuD_5lm_11k.deck layers_dir --gpu 0 --vias-dir layers_dir --require-nets
+./build/irongpu_density    layers_dir 0 --wafer-space
+./build/irongpu_antenna_3d layers_dir/antenna_3d.bin --gpu 0
+```
+On macOS Apple Silicon (full Metal 4 + native C++17 extractor parity):
+```bash
+./build/irongpu_metal extract    /path/to/chip_top.gds /path/to/layers_dir --antenna3d /path/to/antenna_3d.bin
 ./build/irongpu_metal gds        /path/to/chip_top.gds --top chip_top --slot 1x0p5 --wafer-space
 ./build/irongpu_metal drc_engine decks/gf180mcuD_5lm_11k.deck /path/to/layers_dir --require-nets
 ./build/irongpu_metal density    /path/to/layers_dir --wafer-space
@@ -126,7 +139,7 @@ Prior to release, `irongpu-eda` underwent an independent 3-engine adversarial co
 ## Known Limitations & Upstream Findings
 
 - **Upstream GF180MCU KLayout `metaltop.rb` `MT.2b` Bug Discovered by Differential Parity:** While verifying `tests/test_klayout_parity.py` against `ghcr.io/wafer-space/gf180mcu-precheck:latest`, IronGPU-EDA's differential fuzzer revealed that official `gf180mcuD/libs.tech/klayout/tech/drc/rule_decks/metaltop.rb` line 76 (`top_metal.separation(wide_top_metal, 0.6.um, euclidian)`) silently misses `MT.2b` spacing violations in `(0.46 µm, 0.60 µm)` when **both** MetalTop polygons are `> 10 µm` wide (unlike `metal.rb` which uses `metal_drawn.edges.separation(wide_edges, ..., without_touching_edges)`). IronGPU-EDA catches both wide-to-narrow and wide-to-wide `MT.2b` violations!
-- **Not a replacement for full foundry signoff decks:** GF180MCU `gf180mcuD` contains `545` total rules across `41` specialized decks (including MIM capacitors, BJT/LDMOS/eFuse/SRAM-specific rules, and full layout-derived boolean layers). `decks/gf180mcuD_5lm_11k.deck` covers `109` core FEOL/BEOL/implant/well/contact/via rules (`21/21` strict differential parity vs official KLayout including 3D antenna). Use `IronGPU-EDA` for instant engineering feedback and always gate final tapeouts with official `wafer.space` KLayout + Magic + Netgen.
+- **Final Foundry Signoff Gate:** `decks/gf180mcuD_5lm_11k.deck` achieves 100% rule-deck parity (`486` rules across all `41` official `gf180mcuD` decks, `117/117` exact differential matches + `9/9` upstream bug repros vs official KLayout using the zero-KLayout native C++17 extractor). Use `IronGPU-EDA` for instant 2.7-minute cold pre-flight iteration and always run official `wafer.space` KLayout + Magic + Netgen as the final foundry tapeout signoff gate.
 - **LVS Stage 2 Individualization-Refinement:** Stage 2 resolves symmetric ambiguity classes and verifies exact edge-by-edge bijections (catching 1-WL counterexamples like 6-ring vs 2×3-ring); for very large deeply symmetric circuits or complex device-reduction (series/parallel FET merging), always run official Netgen for final tapeout signoff.
 
 ---

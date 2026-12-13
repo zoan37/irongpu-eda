@@ -90,6 +90,7 @@ def main():
     ap.add_argument("--allow-stale", action="store_true", help="Allow extracted artifacts older than chip_top.gds/spice/verilog")
     ap.add_argument("--allow-partial-deck", action="store_true", help="Permit partial DRC deck execution if contextual layers are absent")
     ap.add_argument("--allow-antenna-v2", action="store_true", help="Allow fallback to antenna_v2 when antenna_3d.bin is absent")
+    ap.add_argument("--extract", action="store_true", help="Run zero-KLayout native irongpu_extract directly from chip_top.gds before GPU stages")
     args = ap.parse_args()
 
     backend = args.backend
@@ -112,6 +113,25 @@ def main():
     print("==============================================================================")
     print(f"  IronGPU-Precheck v2 ({backend.upper()}): GPU PRE-FLIGHT VERIFIER (wafer.space {args.slot})")
     print("==============================================================================")
+
+    # Optional zero-KLayout native C++17 extraction directly from chip_top.gds!
+    if args.extract:
+        if not os.path.isfile(gds_path):
+            print(f"  [FAIL] --extract requested but GDSII missing: {gds_path}")
+            sys.exit(1)
+        ctx_out = os.path.join(d, f"{px}_gf180_layers")
+        ant_out = os.path.join(d, f"{px}_antenna_3d.bin")
+        ext_cmd = ([os.path.join(g, "irongpu_metal"), "extract", gds_path, ctx_out, "--antenna3d", ant_out]
+                   if backend == "metal"
+                   else [os.path.join(g, "irongpu_extract"), gds_path, ctx_out, "--antenna3d", ant_out])
+        if args.top:
+            ext_cmd += ["--top", args.top]
+        te0 = time.perf_counter()
+        pe = subprocess.run(ext_cmd, capture_output=True, text=True, timeout=300)
+        if pe.returncode != 0:
+            print(f"  [FAIL] Native extractor failed (rc={pe.returncode}): {pe.stderr.strip()[:240]}")
+            sys.exit(1)
+        print(f"  [0/EXT] Zero-KLayout Native GDS Extract   PASS  ({(time.perf_counter()-te0):.2f} s)")
 
     # Freshness check: fail closed if ANY extracted artifact is older than chip_top.gds/spice/verilog!
     stale_files = []
@@ -179,7 +199,7 @@ def main():
             raw_stages.append(("5-Layer Contact + Via1-4 DRC", [mb, "viadrc", os.path.join(d, f"{px}_vias_dir"), "--require-all-layers"]))
             raw_stages.append(("9-Rule 3D Via-in-Metal Enclosure", [mb, "enclose", os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), "--require-all-layers"]))
         raw_stages.append(("7-Layer Green's-Theorem CMP Density", [mb, "density", dens_dir, "--wafer-space"]))
-        if not args.allow_antenna_v2:
+        if args.extract or not args.allow_antenna_v2:
             raw_stages.append(("Bottom-Up 11-Stage 3D Plasma Antenna", [mb, "antenna3d", os.path.join(d, f"{px}_antenna_3d.bin")]))
         else:
             raw_stages.append(("Diode-Clamped 3D Plasma Antenna v2", [mb, "antenna", os.path.join(d, f"{px}_antenna_v2.bin")]))
@@ -201,7 +221,7 @@ def main():
             raw_stages.append(("5-Layer Contact + Via1-4 DRC", [os.path.join(g, "irongpu_viadrc"), os.path.join(d, f"{px}_vias_dir"), gid, "--require-all-layers"]))
             raw_stages.append(("9-Rule 3D Via-in-Metal Enclosure", [os.path.join(g, "irongpu_enclose"), os.path.join(d, f"{px}_vias_dir"), os.path.join(d, f"{px}_edges_dir"), gid, "--require-all-layers"]))
         raw_stages.append(("7-Layer Green's-Theorem CMP Density", [os.path.join(g, "irongpu_density"), dens_dir, gid, "--wafer-space"]))
-        if not args.allow_antenna_v2:
+        if args.extract or not args.allow_antenna_v2:
             raw_stages.append(("Bottom-Up 11-Stage 3D Plasma Antenna", [os.path.join(g, "irongpu_antenna_3d"), os.path.join(d, f"{px}_antenna_3d.bin"), gid]))
         else:
             raw_stages.append(("Diode-Clamped 3D Plasma Antenna v2", [os.path.join(g, "irongpu_antenna_v2"), os.path.join(d, f"{px}_antenna_v2.bin"), gid]))

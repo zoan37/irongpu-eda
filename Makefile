@@ -51,7 +51,7 @@ else
 endif
 
 SIGNOFF_SRCS := $(wildcard signoff/*.hip)
-SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS))
+SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract
 
 SECURITY_SRCS := $(wildcard security/*.hip)
 SECURITY_BINS := $(patsubst security/%.hip,$(BUILD)/%,$(SECURITY_SRCS))
@@ -83,13 +83,17 @@ security: $(SECURITY_BINS)
 
 metal: $(BUILD)/irongpu_metal
 
-$(BUILD)/irongpu_metal: metal/irongpu_metal.mm $(wildcard metal/*.h) $(SIG_FILE) | $(BUILD)
-	$(GPUCC) $(GPUFLAGS) -Imetal $< -o $@
+$(BUILD)/irongpu_metal: metal/irongpu_metal.mm $(wildcard metal/*.h) $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) -Imetal -Iinclude $< -o $@
 
 test: all
 	python3 tests/test_diff_equiv.py --backend $(BACKEND) --build-dir $(BUILD)
 
-$(BUILD)/%: signoff/%.hip include/gpu_compat.h $(SIG_FILE) | $(BUILD)
+CXX ?= c++
+$(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(wildcard include/*.h) | $(BUILD)
+	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
+
+$(BUILD)/%: signoff/%.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
 
 $(BUILD)/%: security/%.hip include/gpu_compat.h $(SIG_FILE) | $(BUILD)

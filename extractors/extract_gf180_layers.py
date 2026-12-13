@@ -1077,7 +1077,7 @@ def main():
     hres12a_vio = E
     if not hres_poly.is_empty():
         hres10_vio = (pplus.not_overlapping(sab) & hres_poly)
-        mk_e = res_mk.edges().not_in(((poly2_drawn - pplus) & sab).edges()).inside_part(poly2_drawn)
+        mk_e = (res_mk.edges() - ((poly2_drawn - pplus) & sab).edges()).inside_part(poly2_drawn)
         if not mk_e.is_empty():
             hres12a_vio = res_mk.interacting(resistor).interacting(edges_to_boxes(mk_e))
 
@@ -1085,7 +1085,7 @@ def main():
     lres_cont  = (contact & lres_poly) if not lres_poly.is_empty() else E
     lres9a_vio = E
     if not lres_poly.is_empty():
-        mk_e = res_mk.edges().not_in(((poly2_drawn & nplus) & sab).edges()).inside_part(poly2_drawn)
+        mk_e = (res_mk.edges() - ((poly2_drawn & nplus) & sab).edges()).inside_part(poly2_drawn)
         if not mk_e.is_empty():
             lres9a_vio = res_mk.interacting(lres_poly).interacting(edges_to_boxes(mk_e))
 
@@ -1093,7 +1093,7 @@ def main():
     pres_cont  = (contact & pres_poly) if not pres_poly.is_empty() else E
     pres9a_vio = E
     if not pres_poly.is_empty():
-        mk_e = res_mk.edges().not_in(((poly2_drawn & pplus) & sab).edges()).inside_part(poly2_drawn)
+        mk_e = (res_mk.edges() - ((poly2_drawn & pplus) & sab).edges()).inside_part(poly2_drawn)
         if not mk_e.is_empty():
             pres9a_vio = res_mk.interacting(pres_poly).interacting(edges_to_boxes(mk_e))
 

@@ -1,0 +1,1454 @@
+#pragma once
+// ============================================================================
+// IronGPU-EDA: Zero-KLayout Native C++17 Complete GF180MCU (gf180mcuD) Extractor
+// ============================================================================
+// 100% algorithmic parity with extractors/extract_gf180_layers.py AND
+// extractors/extract_antenna_3d.py — ZERO Python, ZERO KLayout!
+//   - Covers ALL 35 polygon/via/connectivity official GF180MCU DRC decks +
+//     density.rb (7 layers + DCF.1a) + 11-stage 3D Antenna (IG3A0001)!
+//   - Exact 17-layer 3D electrical connectivity (fixing upstream dnwell_n & MIM-B)
+//   - Exact DF.13/14 well-ID isolation + U-shaped non-box well geodesic reachability
+//   - Parallel raw-layer merge, parallel derivation, and hardlink-dedup binary export!
+// ============================================================================
+
+#include "irongpu_edge_ops.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <future>
+#include <map>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+namespace irongpu {
+namespace gf180 {
+
+using gds::Pt32;
+using gds::Box32;
+using poly::Poly;
+using poly::Region;
+using poly::RelOp;
+using poly::op_or;
+using poly::op_and;
+using poly::op_sub;
+using poly::sized;
+using poly::holes_only;
+using poly::spatial_filter;
+using poly::merge_region;
+using edge::DirEdge;
+
+struct ExtractOptions {
+    std::string gds_path;
+    std::string out_dir;
+    std::string top_cell;       // empty = auto-detect top cell
+    std::string antenna3d_path; // optional: emit IG3A0001 directly in the same pass!
+    uint32_t metal_top = 11;    // 6, 9, 11, or 30
+    int num_threads = 0;        // 0 = hardware_concurrency
+    bool quiet = false;
+};
+
+struct ExtractStats {
+    double flatten_ms = 0.0;
+    double raw_merge_ms = 0.0;
+    double conn_ms = 0.0;
+    double derive_ms = 0.0;
+    double write_ms = 0.0;
+    double antenna_ms = 0.0;
+    double total_ms = 0.0;
+    uint32_t edge_layers_total = 0;
+    uint32_t edge_layers_populated = 0;
+    uint32_t via_layers_total = 0;
+    uint32_t ant_nodes = 0;
+    uint32_t ant_links = 0;
+    bool ok = false;
+    std::string error;
+};
+
+inline int32_t um_to_dbu(double val_um, double dbu_nm) {
+    return (int32_t)llround(val_um * 1000.0 / dbu_nm);
+}
+
+inline const Region& empty_region() {
+    static const Region E = []() { Region r; r.is_merged = true; return r; }();
+    return E;
+}
+
+// Identity-preserving pointer-or-value helpers (mirroring extract_gf180_layers.py sub_r / identity reuse!)
+inline Region sub_fast(const Region& a, const Region& b, int nthr) {
+    if (a.empty()) return empty_region();
+    if (b.empty()) return a;
+    if (a.all_boxes && a.is_merged && a.polys.size() > 65536) return conn::box_array_bool_exact(a, b, false, nthr);
+    return op_sub(a, b, nthr);
+}
+inline Region or_fast(const Region& a, const Region& b, int nthr) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return op_or(a, b, nthr);
+}
+inline Region and_fast(const Region& a, const Region& b, int nthr) {
+    if (a.empty() || b.empty()) return empty_region();
+    if (a.all_boxes && a.is_merged && a.polys.size() > 65536) return conn::box_array_bool_exact(a, b, true, nthr);
+    if (b.all_boxes && b.is_merged && b.polys.size() > 65536) return conn::box_array_bool_exact(b, a, true, nthr);
+    return op_and(a, b, nthr);
+}
+
+inline Region rel_int(const Region& a, const Region& b, int nthr, int mn = 1, int mx = INT32_MAX) {
+    return conn::fast_spatial_filter(a, b, RelOp::INTERACTING, mn, mx, nthr);
+}
+inline Region rel_not_int(const Region& a, const Region& b, int nthr, int mn = 1, int mx = INT32_MAX) {
+    return conn::fast_spatial_filter(a, b, RelOp::NOT_INTERACTING, mn, mx, nthr);
+}
+inline Region rel_ov(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::OVERLAPPING, 1, INT32_MAX, nthr);
+}
+inline Region rel_not_ov(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::NOT_OVERLAPPING, 1, INT32_MAX, nthr);
+}
+inline Region rel_in(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::INSIDE, 1, INT32_MAX, nthr);
+}
+inline Region rel_not_in(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::NOT_INSIDE, 1, INT32_MAX, nthr);
+}
+inline Region rel_out(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::OUTSIDE, 1, INT32_MAX, nthr);
+}
+inline Region rel_not_out(const Region& a, const Region& b, int nthr) {
+    return conn::fast_spatial_filter(a, b, RelOp::OVERLAPPING, 1, INT32_MAX, nthr);
+}
+inline Region rel_cov(const Region& a, const Region& b, int nthr, int mn = 1, int mx = INT32_MAX) {
+    return conn::fast_spatial_filter(a, b, RelOp::COVERING, mn, mx, nthr);
+}
+inline Region rel_not_cov(const Region& a, const Region& b, int nthr, int mn = 1, int mx = INT32_MAX) {
+    if (a.empty()) return empty_region();
+    if (b.empty()) return a;
+    Region cov = rel_cov(a, b, nthr, mn, mx);
+    return sub_fast(a, cov, nthr);
+}
+
+inline bool safe_link_or_copy(const std::string& src, const std::string& dst) {
+    std::remove(dst.c_str());
+#ifndef _WIN32
+    if (::link(src.c_str(), dst.c_str()) == 0) return true;
+#endif
+    std::error_code ec;
+    return std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+}
+
+inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
+    ExtractStats st;
+    auto t_total0 = std::chrono::steady_clock::now();
+    auto ms_from = [](std::chrono::steady_clock::time_point t0) -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    int nthr = (opt.num_threads > 0) ? opt.num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    std::error_code ec;
+    std::filesystem::create_directories(opt.out_dir, ec);
+    if (ec) {
+        st.error = "Cannot create output directory " + opt.out_dir + ": " + ec.message();
+        return st;
+    }
+
+    // 1. Native GDSII Read + Parallel Hierarchical Flattening
+    auto t0 = std::chrono::steady_clock::now();
+    // All 67 official GF180MCU raw (layer, dtype) pairs
+    static const std::pair<int, int> RAW_SPECS[] = {
+        {21,0}, {12,0}, {204,0}, {55,0}, {112,1}, {22,0}, {22,4}, {30,0}, {30,4},
+        {31,0}, {32,0}, {49,0}, {24,0}, {24,5}, {5,0}, {62,0}, {75,0}, {96,1},
+        {220,0}, {210,0}, {11,39}, {241,0}, {110,5}, {111,5}, {152,5}, {117,5},
+        {166,5}, {151,5}, {127,5}, {118,5}, {167,5}, {173,5}, {122,5}, {88,17},
+        {108,5}, {119,5}, {100,8}, {153,51}, {226,0}, {125,5}, {80,5}, {11,17},
+        {86,17}, {37,0}, {183,0}, {184,0}, {185,0},
+        {33,0}, {34,0}, {34,3}, {34,4}, {35,0}, {36,0}, {36,3}, {36,4}, {38,0},
+        {42,0}, {42,3}, {42,4}, {40,0}, {46,0}, {46,3}, {46,4}, {41,0}, {81,0}, {81,3}, {81,4}
+    };
+    std::unordered_set<uint32_t> keep_keys;
+    for (auto& sp : RAW_SPECS) keep_keys.insert(gds::layer_key(sp.first, sp.second));
+
+    gds::FlattenedGDS flat = gds::read_and_flatten_gds(opt.gds_path, opt.top_cell, keep_keys, nthr);
+    if (!flat.ok) {
+        st.error = flat.error;
+        return st;
+    }
+    st.flatten_ms = ms_from(t0);
+    double dbu_nm = flat.dbu_nm;
+    // NOTE: read_and_flatten_gds() ALREADY converts all coordinates & die_bbox to exact nanometers!
+    // Never rescale by dbu_nm a second time; all internal thresholds and areas are in exact nm / nm^2.
+    Box32 die_bb = flat.die_bbox;
+    if (!die_bb.valid()) die_bb = {0, 0, 0, 0};
+    auto um = [](double v) -> int32_t { return (int32_t)std::llround(v * 1000.0); };
+    Box32 die_nm = die_bb;
+    if (!opt.quiet) {
+        printf("[IronGPU-Extract] %s | dbu=%.3f nm | die=(%d..%d, %d..%d) nm | threads=%d | flatten=%.1f ms\n",
+               opt.gds_path.c_str(), dbu_nm, die_nm.x0, die_nm.x1, die_nm.y0, die_nm.y1, nthr, st.flatten_ms);
+        fflush(stdout);
+    }
+
+    // 2. Parallel Raw Layer Merge across all populated raw layers!
+    // Sort populated layers largest-first so heavy layers (Contact, Via3, Via4, M1) overlap concurrently!
+    auto t1 = std::chrono::steady_clock::now();
+    std::unordered_map<uint32_t, Region> raw_merged;
+    std::vector<std::pair<size_t, uint32_t>> work_layers;
+    for (const auto& kv : flat.layers) {
+        size_t sz = kv.second.boxes.size() + kv.second.polys.size();
+        if (sz > 0) work_layers.push_back({sz, kv.first});
+    }
+    std::sort(work_layers.begin(), work_layers.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<Region> merged_results(work_layers.size());
+    {
+        // Run up to 4 concurrent layer merges, each using nthr/4 threads (minimizes tail stalls & maximizes L3/RAM bw!)
+        int conc = std::min<int>(4, std::max<int>(1, (int)work_layers.size()));
+        if (nthr < 8) conc = 1;
+        int sub_thr = std::max(1, nthr / conc);
+        std::atomic<size_t> next_l{0};
+        auto mworker = [&]() {
+            while (true) {
+                size_t wi = next_l.fetch_add(1, std::memory_order_relaxed);
+                if (wi >= work_layers.size()) break;
+                uint32_t lk = work_layers[wi].second;
+                auto& raw = flat.layers.at(lk);
+                Region r = Region::from_raw(raw);
+                // Free raw vectors immediately to save RAM!
+                raw.boxes.clear(); raw.boxes.shrink_to_fit();
+                raw.polys.clear(); raw.polys.shrink_to_fit();
+                merged_results[wi] = merge_region(r, sub_thr);
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int c = 0; c < conc; ++c) ths.emplace_back(mworker);
+        for (auto& th : ths) th.join();
+    }
+    for (size_t i = 0; i < work_layers.size(); ++i) {
+        raw_merged.emplace(work_layers[i].second, std::move(merged_results[i]));
+    }
+    flat.layers.clear();
+    st.raw_merge_ms = ms_from(t1);
+    if (!opt.quiet) {
+        printf("[IronGPU-Extract] Merged %zu populated raw layers in %.1f ms\n", work_layers.size(), st.raw_merge_ms);
+        fflush(stdout);
+    }
+
+    auto L = [&](int l, int d = 0) -> const Region& {
+        auto it = raw_merged.find(gds::layer_key(l, d));
+        return (it == raw_merged.end()) ? empty_region() : it->second;
+    };
+
+    const Region& E              = empty_region();
+    const Region& nwell          = L(21, 0);
+    const Region& dnwell         = L(12, 0);
+    const Region& lvpwell        = L(204, 0);
+    const Region& dualgate       = L(55, 0);
+    const Region& v5_xtor        = L(112, 1);
+    const Region& comp           = L(22, 0);
+    const Region& comp_dummy     = L(22, 4);
+    const Region& poly2_drawn    = L(30, 0);
+    const Region& poly2_dummy    = L(30, 4);
+    const Region& pplus          = L(31, 0);
+    const Region& nplus          = L(32, 0);
+    const Region& sab            = L(49, 0);
+    const Region& esd            = L(24, 0);
+    const Region& esd_mk         = L(24, 5);
+    const Region& nat            = L(5, 0);
+    const Region& resistor       = L(62, 0);
+    const Region& fusetop        = L(75, 0);
+    const Region& fusewindow_d   = L(96, 1);
+    const Region& polyfuse       = L(220, 0);
+    const Region& mvsd           = L(210, 0);
+    const Region& mvpsd          = L(11, 39);
+    const Region& schottky_diode = L(241, 0);
+    const Region& res_mk         = L(110, 5);
+    const Region& ndmy           = L(111, 5);
+    const Region& pmndmy         = L(152, 5);
+    const Region& cap_mk         = L(117, 5);
+    const Region& mos_cap_mk     = L(166, 5);
+    const Region& ind_mk         = L(151, 5);
+    const Region& drc_bjt        = L(127, 5);
+    const Region& lvs_bjt        = L(118, 5);
+    const Region& guard_ring_mk  = L(167, 5);
+    const Region& otp_mk         = L(173, 5);
+    const Region& mtpmark        = L(122, 5);
+    const Region& neo_ee_mk      = L(88, 17);
+    const Region& sramcore       = L(108, 5);
+    const Region& lvs_io         = L(119, 5);
+    const Region& lvs_source     = L(100, 8);
+    const Region& ldmos_xtor     = L(226, 0);
+    const Region& plfuse         = L(125, 5);
+    const Region& efuse_mk       = L(80, 5);
+    const Region& mcell_feol_mk  = L(11, 17);
+    const Region& ymtp_mk        = L(86, 17);
+    const Region& pad            = L(37, 0);
+    const Region& ubmpperi       = L(183, 0);
+    const Region& ubmparray      = L(184, 0);
+    const Region& ubmeplate      = L(185, 0);
+
+    const Region& contact        = L(33, 0);
+    const Region& m1_drawn       = L(34, 0);
+    const Region& m1_slot        = L(34, 3);
+    const Region& m1_dummy       = L(34, 4);
+    const Region& via1           = L(35, 0);
+    const Region& m2_drawn       = L(36, 0);
+    const Region& m2_slot        = L(36, 3);
+    const Region& m2_dummy       = L(36, 4);
+    const Region& via2           = L(38, 0);
+    const Region& m3_drawn       = L(42, 0);
+    const Region& m3_slot        = L(42, 3);
+    const Region& m3_dummy       = L(42, 4);
+    const Region& via3           = L(40, 0);
+    const Region& m4_drawn       = L(46, 0);
+    const Region& m4_slot        = L(46, 3);
+    const Region& m4_dummy       = L(46, 4);
+    const Region& via4           = L(41, 0);
+    const Region& m5_drawn       = L(81, 0);
+    const Region& m5_slot        = L(81, 3);
+    const Region& m5_dummy       = L(81, 4);
+
+    Region extent_reg = die_bb.valid() ? Region::from_box(die_bb) : E;
+
+    // 3. Core Generic Layers (generic_layers.rb)
+    auto t2 = std::chrono::steady_clock::now();
+    Region comp_all   = comp_dummy.empty()  ? comp        : or_fast(comp, comp_dummy, nthr);
+    Region poly2_all  = poly2_dummy.empty() ? poly2_drawn : or_fast(poly2_drawn, poly2_dummy, nthr);
+    Region m1_all     = m1_dummy.empty()    ? m1_drawn    : or_fast(m1_drawn, m1_dummy, nthr);
+    Region m2_all     = m2_dummy.empty()    ? m2_drawn    : or_fast(m2_drawn, m2_dummy, nthr);
+    Region m3_all     = m3_dummy.empty()    ? m3_drawn    : or_fast(m3_drawn, m3_dummy, nthr);
+    Region m4_all     = m4_dummy.empty()    ? m4_drawn    : or_fast(m4_drawn, m4_dummy, nthr);
+    Region m5_all     = m5_dummy.empty()    ? m5_drawn    : or_fast(m5_drawn, m5_dummy, nthr);
+
+    Region dnwell_n   = sub_fast(dnwell, lvpwell, nthr);
+    Region dnwell_p   = and_fast(dnwell, lvpwell, nthr);
+    Region all_nwell  = or_fast(dnwell_n, nwell, nthr);
+    Region ncomp      = and_fast(comp, nplus, nthr);
+    Region pcomp      = and_fast(comp, pplus, nthr);
+    Region ncomp_con  = sub_fast(ncomp, poly2_drawn, nthr);
+    Region pcomp_con  = sub_fast(pcomp, poly2_drawn, nthr);
+    Region tgate      = sub_fast(and_fast(poly2_drawn, comp, nthr), res_mk, nthr);
+
+    Region nactive    = sub_fast(ncomp, all_nwell, nthr);
+    Region ngate      = and_fast(nactive, tgate, nthr);
+    Region ptap       = sub_fast(sub_fast(pcomp, all_nwell, nthr), res_mk, nthr);
+    Region pactive    = and_fast(pcomp, all_nwell, nthr);
+    Region pgate      = and_fast(pactive, tgate, nthr);
+    Region ntap       = sub_fast(and_fast(ncomp, all_nwell, nthr), res_mk, nthr);
+    Region ntap_dn    = and_fast(ntap, dnwell_n, nthr);
+    Region natcomp    = and_fast(nat, comp, nthr);
+    Region natcomp_con = sub_fast(natcomp, poly2_drawn, nthr);
+
+    Region mv_mask    = or_fast(dualgate, v5_xtor, nthr);
+    Region dnwell_3p3v = rel_not_int(dnwell, mv_mask, nthr);
+    Region dnwell_56v  = rel_int(dnwell, mv_mask, nthr);
+    Region lvpwell_dn  = rel_int(lvpwell, dnwell, nthr);
+    Region lvpwell_out = rel_not_int(lvpwell, dnwell, nthr);
+    Region lvpwell_dn3p3v = and_fast(lvpwell, dnwell_3p3v, nthr);
+    Region lvpwell_dn56v  = and_fast(lvpwell, dnwell_56v, nthr);
+    Region nwell_dn    = rel_int(nwell, dnwell, nthr);
+    Region nwell_n_dn  = rel_not_int(nwell, dnwell, nthr);
+
+    Region v4_no_mim   = fusetop.empty() ? via4 : sub_fast(via4, fusetop, nthr);
+    Region v4_mim      = fusetop.empty() ? E    : and_fast(via4, fusetop, nthr);
+
+    // 4. Native 17-Layer 3D Electrical Connectivity!
+    auto tc0 = std::chrono::steady_clock::now();
+    conn::GF180ConnectivityInput ci;
+    ci.dnwell_n = &dnwell_n; ci.nwell = &nwell; ci.lvp_out = &lvpwell_out; ci.lvp_dn = &lvpwell_dn;
+    ci.mvsd = &mvsd; ci.mvpsd = &mvpsd;
+    ci.ncomp_con = &ncomp_con; ci.pcomp_con = &pcomp_con; ci.nat_con = &natcomp_con;
+    ci.poly2 = &poly2_drawn; ci.contact = &contact;
+    ci.m1 = &m1_drawn; ci.v1 = &via1; ci.m2 = &m2_drawn; ci.v2 = &via2;
+    ci.m3 = &m3_drawn; ci.v3 = &via3; ci.m4 = &m4_drawn;
+    ci.v4_no_mim = &v4_no_mim; ci.v4_mim = &v4_mim; ci.m5 = &m5_drawn; ci.fusetop = &fusetop;
+    auto conn_res = conn::extract_gf180_connectivity(ci, nthr);
+    st.conn_ms = ms_from(tc0);
+    if (!opt.quiet) {
+        printf("[IronGPU-Extract] 3D Connectivity: %u nodes, %u unique nets in %.1f ms\n",
+               conn_res.total_nodes, conn_res.unique_nets, st.conn_ms);
+        fflush(stdout);
+    }
+
+    // Optional: Direct 11-Stage 3D Antenna IG3A0001 export in the SAME pass!
+    if (!opt.antenna3d_path.empty()) {
+        auto ta0 = std::chrono::steady_clock::now();
+        Region nom_gate   = sub_fast(tgate, dualgate, nthr);
+        Region thick_gate = and_fast(tgate, dualgate, nthr);
+        Region n_diode    = sub_fast(ncomp_con, nwell, nthr);
+        Region p_diode    = and_fast(pcomp_con, nwell, nthr);
+        conn::GF180AntennaInput ai;
+        ai.nom_gate = &nom_gate; ai.thick_gate = &thick_gate;
+        ai.n_diode = &n_diode; ai.p_diode = &p_diode;
+        ai.nwell = &nwell; ai.ntap = &ntap; ai.poly2 = &poly2_drawn;
+        ai.contact = &contact; ai.m1 = &m1_drawn; ai.v1 = &via1;
+        ai.m2 = &m2_drawn; ai.v2 = &via2; ai.m3 = &m3_drawn; ai.v3 = &via3;
+        ai.m4 = &m4_drawn; ai.fusetop = &fusetop; ai.v4_no_mim = &v4_no_mim; ai.v4_mim = &v4_mim; ai.m5 = &m5_drawn;
+        ai.dbu_um = 0.001; // flat coordinates are already in exact nm!
+        ai.metal_top = opt.metal_top;
+        if (!conn::write_gf180_antenna_3d_bin(ai, opt.antenna3d_path, &st.ant_nodes, &st.ant_links, nthr)) {
+            st.error = "Failed writing Antenna3D binary: " + opt.antenna3d_path;
+            return st;
+        }
+        st.antenna_ms = ms_from(ta0);
+        if (!opt.quiet) {
+            printf("[IronGPU-Extract] Antenna3D IG3A0001: %u islands, %u links -> %s in %.1f ms\n",
+                   st.ant_nodes, st.ant_links, opt.antenna3d_path.c_str(), st.antenna_ms);
+            fflush(stdout);
+        }
+    }
+
+    // =========================================================================
+    // 5. FEOL & BEOL Parallel Derivation (overlaps MSLOT+DCF1a concurrently with FEOL!)
+    // =========================================================================
+    int thr_hi = (nthr >= 8) ? (nthr / 2) : nthr;
+    int thr_q  = std::max(1, thr_hi / 2);
+
+    // Background Stream A: MSLOT 1..5 (via_s200 + metal slotting) + DCF.1a keepout!
+    struct MslotDcfOut {
+        Region top_dont_slot_raw, m4_dont_slot_raw;
+        Region m1_slotted, m2_slotted, m3_slotted, m4_slotted, m5_slotted;
+        Region dcf1a_unfilled;
+    };
+    auto mslot_fut = std::async(std::launch::async, [&]() -> MslotDcfOut {
+        MslotDcfOut r;
+        int32_t d5um = um(5.0), d200 = um(0.20);
+        r.top_dont_slot_raw = or_fast(or_fast(or_fast(and_fast(m5_drawn, pad, thr_q), and_fast(m5_drawn, fusewindow_d, thr_q), thr_q),
+                                              or_fast(and_fast(m5_drawn, ubmpperi, thr_q), and_fast(m5_drawn, ubmparray, thr_q), thr_q), thr_q),
+                                      and_fast(m5_drawn, ubmeplate, thr_q), thr_q);
+        r.m4_dont_slot_raw = fusetop.empty() ? E : and_fast(m4_drawn, fusetop, thr_q);
+        auto fc  = std::async(std::launch::async, [&]() { return contact.empty() ? E : sized(contact, d200, true, thr_q); });
+        auto fv1 = std::async(std::launch::async, [&]() { return via1.empty()    ? E : sized(via1,    d200, true, thr_q); });
+        auto fv2 = std::async(std::launch::async, [&]() { return via2.empty()    ? E : sized(via2,    d200, true, thr_q); });
+        auto fv3 = std::async(std::launch::async, [&]() { return via3.empty()    ? E : sized(via3,    d200, true, thr_q); });
+        Region via4_s200    = via4.empty() ? E : sized(via4, d200, true, thr_q);
+        Region contact_s200 = fc.get();
+        Region via1_s200    = fv1.get();
+        Region via2_s200    = fv2.get();
+        Region via3_s200    = fv3.get();
+
+        auto make_slotted = [&](const Region& mdr, const Region& msl, const Region& vbs, const Region& vas, const Region& dsr, int mt) -> Region {
+            if (mdr.empty()) return E;
+            Region cur = msl.empty() ? mdr : sub_fast(mdr, msl, mt);
+            if (!dsr.empty() && !cur.empty()) cur = sub_fast(cur, sized(dsr, d5um, true, mt), mt);
+            if (!vbs.empty() && !cur.empty()) cur = sub_fast(cur, vbs, mt);
+            if (!vas.empty() && !cur.empty()) cur = sub_fast(cur, vas, mt);
+            return cur;
+        };
+        auto fm1 = std::async(std::launch::async, [&]() { return make_slotted(m1_drawn, m1_slot, contact_s200, via1_s200, E, thr_hi); });
+        auto fm2 = std::async(std::launch::async, [&]() { return make_slotted(m2_drawn, m2_slot, via1_s200,    via2_s200, E, thr_q); });
+        auto fm3 = std::async(std::launch::async, [&]() { return make_slotted(m3_drawn, m3_slot, via2_s200,    via3_s200, E, thr_q); });
+        auto fm4 = std::async(std::launch::async, [&]() { return make_slotted(m4_drawn, m4_slot, via3_s200,    via4_s200, r.m4_dont_slot_raw, thr_q); });
+        r.m5_slotted = make_slotted(m5_drawn, m5_slot, via4_s200, E, r.top_dont_slot_raw, thr_hi);
+        r.m1_slotted = fm1.get();
+        r.m2_slotted = fm2.get();
+        r.m3_slotted = fm3.get();
+        r.m4_slotted = fm4.get();
+
+        int32_t d1u = um(1.0), d2u = um(2.0);
+        Region nw_ring  = nwell.empty()    ? E : sub_fast(sized(nwell,    d1u, true, thr_hi), sized(nwell,    -d1u, true, thr_hi), thr_hi);
+        Region dn_ring  = dnwell.empty()   ? E : sub_fast(sized(dnwell,   d2u, true, thr_hi), sized(dnwell,   -d2u, true, thr_hi), thr_hi);
+        Region lpw_ring = lvpwell.empty()  ? E : sub_fast(sized(lvpwell,  d1u, true, thr_hi), sized(lvpwell,  -d1u, true, thr_hi), thr_hi);
+        Region dg_ring  = dualgate.empty() ? E : sub_fast(sized(dualgate, d1u, true, thr_hi), sized(dualgate, -d1u, true, thr_hi), thr_hi);
+        Region dcf1a_keepout = or_fast(or_fast(or_fast(ndmy, res_mk, thr_hi), or_fast(pad, ind_mk, thr_hi), thr_hi),
+                                       or_fast(or_fast(nw_ring, dn_ring, thr_hi), or_fast(lpw_ring, dg_ring, thr_hi), thr_hi), thr_hi);
+        r.dcf1a_unfilled = sub_fast(sub_fast(extent_reg, comp_all, thr_hi), dcf1a_keepout, thr_hi);
+        return r;
+    });
+    Region nwell_lv      = rel_not_int(nwell, mv_mask, nthr);
+    Region nwell_mv      = rel_int(nwell, mv_mask, nthr);
+    Region nwell_n_dn_lv = rel_not_int(nwell_n_dn, mv_mask, nthr);
+    Region nwell_n_dn_mv = rel_int(nwell_n_dn, mv_mask, nthr);
+    Region nwell_n_dn_lv_noymtp = sub_fast(nwell_n_dn_lv, ymtp_mk, nthr);
+    Region nwell_n_dn_mv_noymtp = sub_fast(nwell_n_dn_mv, ymtp_mk, nthr);
+    Region nw_res_mk     = res_mk.empty() ? E : rel_not_in(rel_int(res_mk, nwell, nthr), nwell, nthr);
+    Region nwell_res_lv  = nw_res_mk.empty() ? E : and_fast(rel_out(nwell_lv, dnwell, nthr), nw_res_mk, nthr);
+    Region nwell_res_mv  = nw_res_mk.empty() ? E : and_fast(rel_out(nwell_mv, dnwell, nthr), nw_res_mk, nthr);
+    Region nwell_in_dn_lv = rel_int(nwell_lv, dnwell, nthr);
+    Region nwell_in_dn_mv = rel_int(nwell_mv, dnwell, nthr);
+    Region nw6_vio       = (res_mk.empty() || dnwell.empty()) ? E : and_fast(rel_int(nwell, res_mk, nthr), dnwell, nthr);
+
+    // DN.3
+    Region dn3_vio = E;
+    if (!dnwell.empty()) {
+        Region p_holes = sub_fast(holes_only(pcomp, nthr), pcomp, nthr);
+        Region good_rings = rel_int(p_holes, dnwell, nthr, 1, 1);
+        Region other = rel_not_int(or_fast(or_fast(nat, ncomp, nthr), nwell, nthr), dnwell, nthr);
+        Region bad_other = rel_cov(p_holes, other, nthr);
+        dn3_vio = or_fast(rel_not_in(dnwell, good_rings, nthr), rel_in(dnwell, bad_other, nthr), nthr);
+    }
+
+    Region lvp_dn_lv  = rel_not_int(lvpwell_dn, mv_mask, nthr);
+    Region lvp_dn_mv  = rel_int(lvpwell_dn, mv_mask, nthr);
+    Region lvp_out_dn = rel_out(lvpwell, dnwell, nthr);
+    Region lpw5_vio   = E;
+    if (!res_mk.empty() && !lvpwell.empty()) {
+        Region pwell_res = sub_fast(and_fast(rel_int(lvpwell, pcomp, nthr), res_mk, nthr),
+                                    or_fast(or_fast(poly2_drawn, resistor, nthr), sab, nthr), nthr);
+        lpw5_vio = sub_fast(pwell_res, dnwell, nthr);
+    }
+
+    // Dualgate
+    Region dn_in_dg    = rel_int(dnwell, dualgate, nthr);
+    Region comp_dv     = sub_fast(comp, rel_out(rel_out(pcomp, nwell, nthr), dnwell, nthr), nthr);
+    Region comp_in_dg  = rel_int(comp_dv, dualgate, nthr);
+    Region comp_out_dg = rel_out(comp, dualgate, nthr);
+    Region poly_in_dg  = rel_int(poly2_drawn, dualgate, nthr);
+    Region dv7_vio     = dualgate.empty() ? E : sub_fast(rel_int(comp_dv, dualgate, nthr), dualgate, nthr);
+    Region dv9_vio     = dualgate.empty() ? E : rel_cov(rel_cov(nwell, and_fast(pgate, dualgate, nthr), nthr),
+                                                        rel_not_in(pgate, mv_mask, nthr), nthr);
+
+    // COMP (comp.rb)
+    Region comp_lv       = rel_not_int(comp, mv_mask, nthr);
+    Region comp_mv       = rel_int(comp, mv_mask, nthr);
+    Region comp_mv_nomv  = sub_fast(comp_mv, or_fast(mvsd, mvpsd, nthr), nthr);
+    Region comp_moscap   = mos_cap_mk.empty() ? E : and_fast(comp, mos_cap_mk, nthr);
+    Region comp_nomoscap = sub_fast(comp, mos_cap_mk, nthr);
+    Region comp_lv_nootp = sub_fast(comp_lv, otp_mk, nthr);
+    Region comp_mv_nootp = sub_fast(comp_mv, otp_mk, nthr);
+
+    auto tgate_edges = edge::region_to_edges(tgate);
+    Region df2a_lv_vio = E, df2a_mv_vio = E;
+    if (!tgate.empty()) {
+        auto lv_ce = edge::region_to_edges(sub_fast(comp_lv, poly2_drawn, nthr));
+        df2a_lv_vio = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(lv_ce, tgate_edges, nthr), 0.0, (double)um(0.22), false), 1, nthr);
+        if (!comp_mv.empty()) {
+            auto mv_ce = edge::region_to_edges(sub_fast(comp_mv, poly2_drawn, nthr));
+            df2a_mv_vio = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(mv_ce, tgate_edges, nthr), 0.0, (double)um(0.30), false), 1, nthr);
+        }
+    }
+    Region df3b_vio = and_fast(comp, or_fast(or_fast(rel_not_out(ntap, pactive, nthr), rel_not_out(ptap, nactive, nthr), nthr),
+                                             mos_cap_mk.empty() ? E : and_fast(rel_int(ncomp, pcomp, nthr), mos_cap_mk, nthr), nthr), nthr);
+    Region comp_bjt_lv = drc_bjt.empty() ? E : and_fast(comp_lv, drc_bjt, nthr);
+    Region df3c_mv_vio = drc_bjt.empty() ? E : and_fast(comp_mv, rel_int(drc_bjt, comp_mv, nthr, 2, INT32_MAX), nthr);
+
+    Region ntap_dn_lv   = and_fast(ntap_dn, dnwell_3p3v, nthr);
+    Region ntap_dn_mv   = and_fast(ntap_dn, dnwell_56v, nthr);
+    Region pcomp_dn_lv  = and_fast(pcomp, dnwell_3p3v, nthr);
+    Region pcomp_dn_mv  = and_fast(pcomp, dnwell_56v, nthr);
+    Region pcomp_dn_mv_nosr = sub_fast(pcomp_dn_mv, sramcore, nthr);
+    Region ptap_dn_lv   = and_fast(ptap, lvpwell_dn3p3v, nthr);
+    Region ptap_dn_mv   = and_fast(ptap, lvpwell_dn56v, nthr);
+    Region ncomp_lpw_lv = and_fast(ncomp, lvpwell_dn3p3v, nthr);
+    Region ncomp_lpw_mv = sub_fast(and_fast(ncomp, lvpwell_dn56v, nthr), sramcore, nthr);
+
+    Region sram_lv = sramcore.empty() ? E : rel_not_ov(sramcore, v5_xtor, nthr);
+    Region sram_mv = sramcore.empty() ? E : rel_ov(sramcore, v5_xtor, nthr);
+    Region nw_nosr_lv = sub_fast(nwell_n_dn_lv, sramcore, nthr);
+    Region nw_nosr_mv = sub_fast(nwell_n_dn_mv, sramcore, nthr);
+    Region pcomp_in_nw_lv = rel_out(and_fast(pcomp, nw_nosr_lv, nthr), dnwell, nthr);
+    Region pcomp_in_nw_mv = rel_out(and_fast(pcomp, nw_nosr_mv, nthr), dnwell, nthr);
+    Region df4d_nw_lv = sub_fast(sub_fast(nwell_n_dn_lv, ymtp_mk, nthr), neo_ee_mk, nthr);
+    Region df4d_nw_mv = sub_fast(sub_fast(nwell_n_dn_mv, ymtp_mk, nthr), neo_ee_mk, nthr);
+    Region ncomp_in_nw_lv = rel_out(and_fast(ncomp, df4d_nw_lv, nthr), dnwell, nthr);
+    Region ncomp_in_nw_mv = rel_out(and_fast(ncomp, df4d_nw_mv, nthr), dnwell, nthr);
+
+    Region df6_excl    = or_fast(or_fast(or_fast(otp_mk, ymtp_mk, nthr), or_fast(sramcore, mvsd, nthr), nthr), or_fast(mvpsd, res_mk, nthr), nthr);
+    Region comp_int_tg = rel_int(comp, tgate, nthr);
+    Region comp_df6_lv = sub_fast(and_fast(comp_lv, comp_int_tg, nthr), df6_excl, nthr);
+    Region poly_df6_lv = rel_out(rel_int(poly2_drawn, comp_df6_lv, nthr), df6_excl, nthr);
+    Region comp_df6_mv = sub_fast(and_fast(comp_mv, comp_int_tg, nthr), df6_excl, nthr);
+    Region poly_df6_mv = rel_out(rel_int(poly2_drawn, comp_df6_mv, nthr), df6_excl, nthr);
+
+    Region comp_nootp  = sub_fast(comp, otp_mk, nthr);
+    auto ncomp_edges   = edge::region_to_edges(ncomp);
+    auto pcomp_edges   = edge::region_to_edges(pcomp);
+    auto butt_np_edges = edge::edges_and(ncomp_edges, pcomp_edges, nthr);
+    Region df11_vio    = edge::edges_to_boxes(edge::edges_with_length(butt_np_edges, 0.0, (double)um(0.30), false), 1, nthr);
+    Region df12_vio    = sub_fast(sub_fast(rel_not_int(comp, schottky_diode, nthr), nplus, nthr), pplus, nthr);
+
+    // DF.13 & DF.14 latch-up tap distance
+    Region pactive_lv     = rel_not_int(pactive, mv_mask, nthr);
+    Region pactive_mv     = rel_int(pactive, mv_mask, nthr);
+    Region nactive_lv     = rel_not_int(nactive, mv_mask, nthr);
+    Region nactive_mv     = rel_int(nactive, mv_mask, nthr);
+    Region nactive_psub_lv = rel_out(nactive_lv, dnwell, nthr);
+    Region nactive_psub_mv = rel_out(nactive_mv, dnwell, nthr);
+    Region ptap_psub      = rel_out(ptap, dnwell, nthr);
+    Region nactive_lpw_lv = and_fast(nactive_lv, dnwell_p, nthr);
+    Region nactive_lpw_mv = and_fast(nactive_mv, dnwell_p, nthr);
+    Region ptap_lpw       = and_fast(ptap, dnwell_p, nthr);
+
+    // DF.16..19
+    Region ncomp_out_nw    = sub_fast(sub_fast(ncomp, nwell, nthr), dnwell, nthr);
+    Region pcomp_out_nw    = sub_fast(sub_fast(pcomp, nwell, nthr), dnwell, nthr);
+    Region ncomp_out_nw_lv = sub_fast(sub_fast(rel_not_int(ncomp_out_nw, mv_mask, nthr), ymtp_mk, nthr), sramcore, nthr);
+    Region ncomp_out_nw_mv = sub_fast(sub_fast(rel_int(ncomp_out_nw, mv_mask, nthr), ymtp_mk, nthr), sramcore, nthr);
+    Region pcomp_out_nw_lv = rel_not_int(pcomp_out_nw, mv_mask, nthr);
+    Region pcomp_out_nw_mv = rel_int(pcomp_out_nw, mv_mask, nthr);
+
+    // Poly2 (poly2.rb)
+    Region poly2_lv      = rel_not_int(poly2_drawn, mv_mask, nthr);
+    Region poly2_mv      = rel_int(poly2_drawn, mv_mask, nthr);
+    Region poly2_pl1_lv  = sub_fast(rel_out(poly2_lv, plfuse, nthr), ymtp_mk, nthr);
+    Region poly2_pl1_mv  = sub_fast(rel_out(poly2_mv, plfuse, nthr), ymtp_mk, nthr);
+    Region poly2_pl1a_lv = plfuse.empty() ? E : rel_in(poly2_lv, plfuse, nthr);
+    Region poly2_pl1a_mv = plfuse.empty() ? E : rel_in(poly2_mv, plfuse, nthr);
+
+    Region gate_lv       = sub_fast(sub_fast(rel_int(tgate, poly2_lv, nthr), otp_mk, nthr), ymtp_mk, nthr);
+    Region ngate_56v     = and_fast(ngate, dualgate, nthr);
+    Region pgate_56v     = and_fast(pgate, dualgate, nthr);
+    Region gate_5v_n     = and_fast(ngate_56v, v5_xtor, nthr);
+    Region gate_5v_p     = and_fast(pgate_56v, v5_xtor, nthr);
+    Region gate_6v_n     = sub_fast(ngate_56v, v5_xtor, nthr);
+    Region gate_6v_p     = sub_fast(pgate_56v, v5_xtor, nthr);
+    Region pl2_lv_vio    = edge::gate_len_vio(gate_lv,   comp, um(0.28), nthr);
+    Region pl2_5vn_vio   = edge::gate_len_vio(gate_5v_n, comp, um(0.60), nthr);
+    Region pl2_5vp_vio   = edge::gate_len_vio(gate_5v_p, comp, um(0.50), nthr);
+    Region pl2_6vn_vio   = edge::gate_len_vio(gate_6v_n, comp, um(0.70), nthr);
+    Region pl2_6vp_vio   = edge::gate_len_vio(gate_6v_p, comp, um(0.55), nthr);
+    Region poly_pl3a     = sub_fast(or_fast(tgate, sub_fast(poly2_drawn, comp, nthr), nthr), otp_mk, nthr);
+
+    // PL.4_LV / PL.4_MV exact 220 nm gate endcap check
+    Region poly_pl_lv = rel_not_int(rel_not_int(poly2_lv, otp_mk, nthr), ymtp_mk, nthr);
+    Region poly_pl_mv = rel_not_int(rel_not_int(poly2_mv, otp_mk, nthr), ymtp_mk, nthr);
+    Region comp_pl    = rel_not_int(rel_not_int(comp, otp_mk, nthr), ymtp_mk, nthr);
+    int32_t d220      = um(0.22);
+    Region comp_pl_s220 = (!poly_pl_lv.empty() || !poly_pl_mv.empty()) ? sized(comp_pl, d220, true, nthr) : E;
+    auto comp_pl_e    = (!poly_pl_lv.empty() || !poly_pl_mv.empty()) ? edge::region_to_edges(comp_pl) : std::vector<DirEdge>{};
+    Region pl4_lv_vio = E, pl4_mv_vio = E;
+    if (!poly_pl_lv.empty() && !comp_pl.empty()) {
+        auto ge = edge::clip_edges_with_region(comp_pl_e, poly_pl_lv, 0, nthr);
+        if (!ge.empty()) pl4_lv_vio = sub_fast(and_fast(edge::edges_extended_out(ge, d220, nthr), comp_pl_s220, nthr), poly_pl_lv, nthr);
+    }
+    if (!poly_pl_mv.empty() && !comp_pl.empty()) {
+        auto ce_mv = edge::edges_outside_region(edge::edges_outside_region(comp_pl_e, mvsd, nthr), mvpsd, nthr);
+        auto ge = edge::clip_edges_with_region(ce_mv, poly_pl_mv, 0, nthr);
+        if (!ge.empty()) pl4_mv_vio = sub_fast(and_fast(edge::edges_extended_out(ge, d220, nthr), comp_pl_s220, nthr), poly_pl_mv, nthr);
+    }
+    Region poly_pl5a_mv = rel_out(rel_out(rel_out(poly_pl_mv, sramcore, nthr), mvsd, nthr), mvpsd, nthr);
+    Region pl6_vio      = edge::poly_90_corners_in_region(sub_fast(poly2_drawn, ymtp_mk, nthr), sub_fast(comp, ymtp_mk, nthr), nthr);
+
+    // PL.7 (+/-45-deg bent gate min width)
+    Region pl7_lv_vio = E, pl7_mv_vio = E;
+    if (!tgate.empty() && !tgate.all_ortho) {
+        Region nom_g = sub_fast(tgate, dualgate, nthr);
+        Region thk_g = and_fast(tgate, dualgate, nthr);
+        auto check_pl7 = [&](const Region& g, int32_t minw) -> Region {
+            if (g.empty() || g.all_ortho) return E;
+            auto ge = edge::clip_edges_with_region(edge::region_to_edges(g), comp, 1, nthr);
+            auto b1 = edge::edges_with_angle(ge, 25.0, 65.0, false, false);
+            auto b2 = edge::edges_with_angle(ge, -65.0, -25.0, false, false);
+            b1.insert(b1.end(), b2.begin(), b2.end());
+            if (b1.empty()) return E;
+            return edge::edges_to_boxes(edge::edges_width_check(b1, minw, nthr), 1, nthr);
+        };
+        pl7_lv_vio = check_pl7(nom_g, um(0.30));
+        pl7_mv_vio = check_pl7(thk_g, um(0.70));
+    }
+    Region pl9_vio  = dualgate.empty() ? E : rel_int(rel_int(poly2_drawn, sub_fast(poly2_drawn, mv_mask, nthr), nthr),
+                                                     and_fast(poly2_drawn, dualgate, nthr), nthr);
+    Region pl11_vio = v5_xtor.empty() ? E : rel_not_int(v5_xtor, or_fast(dualgate, otp_mk, nthr), nthr);
+    Region pl12_vio = v5_xtor.empty() ? E : sub_fast(rel_int(rel_int(comp, poly2_drawn, nthr), v5_xtor, nthr), v5_xtor, nthr);
+
+    // Nplus & Pplus (nplus.rb, pplus.rb)
+    Region ncomp_butted = rel_int(ncomp, pcomp, nthr);
+    Region pcomp_butted = rel_int(pcomp, ncomp, nthr);
+    Region np3_nplus    = rel_not_int(nplus, ncomp_butted, nthr);
+    Region pp3_pplus    = rel_not_int(pplus, pcomp_butted, nthr);
+    int32_t d429        = um(0.429);
+    Region nw_ndn_out   = nwell_n_dn.empty() ? E : sized(nwell_n_dn, d429, true, nthr);
+    Region nw_ndn_in    = nwell_n_dn.empty() ? E : sized(nwell_n_dn, -d429, true, nthr);
+    Region lpw_dn_out   = lvpwell_dn.empty() ? E : sized(lvpwell_dn, d429, true, nthr);
+    Region lpw_dn_in    = lvpwell_dn.empty() ? E : sized(lvpwell_dn, -d429, true, nthr);
+
+    Region np3a_pcomp   = or_fast(and_fast(pcomp, nwell, nthr), and_fast(sub_fast(pcomp, lvpwell, nthr), dnwell, nthr), nthr);
+    Region np3bi_nplus  = and_fast(np3_nplus, lvpwell_dn, nthr);
+    Region np3bi_pcomp  = and_fast(pcomp, sub_fast(lvpwell_dn, lpw_dn_in, nthr), nthr);
+    Region np3bii_pcomp = and_fast(pcomp, lpw_dn_in, nthr);
+    Region np3c_nplus   = sub_fast(np3_nplus, dnwell, nthr);
+    Region pcomp_no_dn_nw = sub_fast(sub_fast(pcomp, dnwell, nthr), nwell, nthr);
+    Region np3ci_pcomp  = and_fast(pcomp_no_dn_nw, nw_ndn_out, nthr);
+    Region np3cii_pcomp = sub_fast(pcomp_no_dn_nw, nw_ndn_out, nthr);
+
+    Region pp3a_ncomp   = or_fast(and_fast(ncomp, lvpwell, nthr), sub_fast(sub_fast(ncomp, nwell_n_dn, nthr), dnwell, nthr), nthr);
+    Region pp3b_pplus   = and_fast(pp3_pplus, dnwell, nthr);
+    Region ncomp_in_dn  = and_fast(ncomp, dnwell, nthr);
+    Region pp3bi_ncomp  = sub_fast(ncomp_in_dn, lpw_dn_out, nthr);
+    Region pp3bii_ncomp = and_fast(ncomp_in_dn, lpw_dn_out, nthr);
+    Region pp3c_pplus   = and_fast(pp3_pplus, nwell_n_dn, nthr);
+    Region ncomp_in_nw_ndn = and_fast(ncomp, nwell_n_dn, nthr);
+    Region pp3ci_ncomp  = and_fast(ncomp_in_nw_ndn, nw_ndn_in, nthr);
+    Region pp3cii_ncomp = and_fast(ncomp_in_nw_ndn, sub_fast(nwell_n_dn, nw_ndn_in, nthr), nthr);
+
+    // NP.4a/4b/5b/5c/5d/6/11/12 & PP.4a/4b/5b/5c/5d/6/11/12
+    int32_t d320 = um(0.32), d220_np = um(0.22), d160_np = um(0.16), d20_np = um(0.02);
+    auto nplus_e = edge::region_to_edges(nplus);
+    auto pplus_e = edge::region_to_edges(pplus);
+    auto nplus_butted_e = edge::edges_and(nplus_e, pcomp_edges, nthr);
+    auto pplus_butted_e = edge::edges_and(pplus_e, ncomp_edges, nthr);
+    auto pgate_e = edge::region_to_edges(pgate);
+    auto ngate_e = edge::region_to_edges(ngate);
+    Region np4a_vio = pgate.empty() ? E : edge::edges_to_boxes(edge::edges_separation_check(nplus_butted_e, pgate_e, d320, true, nthr), 1, nthr);
+    Region pp4a_vio = ngate.empty() ? E : edge::edges_to_boxes(edge::edges_separation_check(pplus_butted_e, ngate_e, d320, true, nthr), 1, nthr);
+
+    auto poly_e = edge::region_to_edges(poly2_drawn);
+    Region np4b_vio = E, pp4b_vio = E;
+    if (!pgate.empty() && !nplus.empty()) {
+        auto pe_sub = edge::edges_sub(pgate_e, pcomp_edges, nthr);
+        auto pe_int = edge::edges_centers(edge::edges_interacting_edges(poly_e, pe_sub), 0.0, 0.99);
+        auto np4b_pe = edge::clip_edges_with_region(pe_int, sized(pgate, d320, true, nthr), 0, nthr);
+        if (!np4b_pe.empty()) np4b_vio = edge::edges_to_boxes(edge::edges_separation_check(nplus_e, np4b_pe, d220_np, true, nthr), 1, nthr);
+    }
+    if (!ngate.empty() && !pplus.empty()) {
+        auto ne_sub = edge::edges_sub(ngate_e, ncomp_edges, nthr);
+        auto ne_int = edge::edges_centers(edge::edges_interacting_edges(poly_e, ne_sub), 0.0, 0.99);
+        auto pp4b_pe = edge::clip_edges_with_region(ne_int, sized(ngate, d320, true, nthr), 0, nthr);
+        if (!pp4b_pe.empty()) pp4b_vio = edge::edges_to_boxes(edge::edges_separation_check(pplus_e, pp4b_pe, d220_np, true, nthr), 1, nthr);
+    }
+
+    Region np5b_vio = E, pp5b_vio = E;
+    if (!ncomp.empty() && !nplus.empty()) {
+        auto np_nb = edge::edges_sub(nplus_e, nplus_butted_e, nthr);
+        auto bg1 = edge::clip_edges_with_region(np_nb, lvpwell, 0, nthr);
+        auto bg2 = edge::clip_edges_with_region(edge::clip_edges_with_region(np_nb, nwell, 2, nthr), dnwell, 2, nthr);
+        bg1.insert(bg1.end(), bg2.begin(), bg2.end());
+        np5b_vio = edge::edges_to_boxes(edge::edges_enclosing_check(bg1, ncomp_edges, d160_np, true, false, nthr), 1, nthr);
+    }
+    if (!pcomp.empty() && !pplus.empty()) {
+        auto pp_nb = edge::edges_sub(pplus_e, pplus_butted_e, nthr);
+        auto bg1 = edge::clip_edges_with_region(pp_nb, nwell, 0, nthr);
+        auto bg2 = edge::clip_edges_with_region(edge::clip_edges_with_region(pp_nb, lvpwell, 2, nthr), dnwell, 0, nthr);
+        bg1.insert(bg1.end(), bg2.begin(), bg2.end());
+        pp5b_vio = edge::edges_to_boxes(edge::edges_enclosing_check(bg1, pcomp_edges, d160_np, true, false, nthr), 1, nthr);
+    }
+
+    Region np5ci_vio = E, np5cii_vio = E, np5di_vio = E, np5dii_vio = E;
+    if (!ncomp.empty() && !nplus.empty()) {
+        if (!dnwell.empty()) {
+            auto bg = edge::region_to_edges(rel_in(rel_not_in(nplus, lvpwell, nthr), dnwell, nthr));
+            auto fg = edge::edges_sub(edge::region_to_edges(rel_in(rel_not_in(ncomp, lvpwell, nthr), dnwell, nthr)), pplus_e, nthr);
+            if (!fg.empty()) {
+                np5ci_vio  = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, lpw_dn_out, 0, nthr), d160_np, true, false, nthr), 1, nthr);
+                np5cii_vio = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, lpw_dn_out, 2, nthr), d20_np, true, false, nthr), 1, nthr);
+            }
+        }
+        if (!nwell_n_dn.empty()) {
+            auto bg = edge::region_to_edges(rel_not_out(sub_fast(nplus, dnwell, nthr), nwell, nthr));
+            auto fg = edge::edges_sub(edge::region_to_edges(rel_out(rel_not_out(ncomp, nwell, nthr), dnwell, nthr)), pplus_e, nthr);
+            if (!fg.empty()) {
+                np5di_vio  = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, sub_fast(nwell_n_dn, nw_ndn_in, nthr), 0, nthr), d160_np, true, false, nthr), 1, nthr);
+                np5dii_vio = edge::edges_to_boxes(edge::edges_enclosing_check(edge::edges_sub(bg, pplus_e, nthr), edge::clip_edges_with_region(fg, nw_ndn_in, 0, nthr), d20_np, false, false, nthr), 1, nthr);
+            }
+        }
+    }
+    Region pp5ci_vio = E, pp5cii_vio = E, pp5di_vio = E, pp5dii_vio = E;
+    if (!pcomp.empty() && !pplus.empty()) {
+        if (!lvpwell_dn.empty()) {
+            auto bg = edge::region_to_edges(rel_in(rel_not_out(pplus, lvpwell, nthr), dnwell, nthr));
+            auto fg = edge::edges_sub(edge::region_to_edges(rel_in(rel_not_out(pcomp, lvpwell, nthr), dnwell, nthr)), nplus_e, nthr);
+            if (!fg.empty()) {
+                pp5ci_vio  = edge::edges_to_boxes(edge::edges_enclosing_check(edge::edges_sub(bg, nplus_e, nthr), edge::clip_edges_with_region(fg, lpw_dn_in, 1, nthr), d20_np, false, false, nthr), 1, nthr);
+                pp5cii_vio = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, sub_fast(lvpwell_dn, lpw_dn_in, nthr), 0, nthr), d160_np, true, false, nthr), 1, nthr);
+            }
+        }
+        auto bg = edge::region_to_edges(rel_out(rel_not_int(pplus, guard_ring_mk, nthr), dnwell, nthr));
+        auto fg = edge::edges_sub(edge::region_to_edges(rel_out(pcomp, dnwell, nthr)), nplus_e, nthr);
+        if (!fg.empty()) {
+            pp5di_vio  = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, nw_ndn_out, 2, nthr), d20_np, true, false, nthr), 1, nthr);
+            pp5dii_vio = edge::edges_to_boxes(edge::edges_enclosing_check(bg, edge::clip_edges_with_region(fg, nw_ndn_out, 0, nthr), d160_np, true, false, nthr), 1, nthr);
+        }
+    }
+
+    // NP.6 & PP.6 (ignore_zero_coincident=true matches .polygons() ignoring coinciding outer edges!)
+    Region np6_vio = ncomp_butted.empty() ? E : edge::edges_to_boxes(
+        edge::edges_enclosing_check(edge::region_to_edges(rel_int(comp, nplus, nthr)),
+                                    edge::region_to_edges(rel_int(pcomp, nplus, nthr)), d220_np, true, true, nthr), 1, nthr);
+    Region pp6_vio = pcomp_butted.empty() ? E : edge::edges_to_boxes(
+        edge::edges_enclosing_check(edge::region_to_edges(rel_int(comp, pplus, nthr)),
+                                    edge::region_to_edges(rel_int(ncomp, pplus, nthr)), d220_np, true, true, nthr), 1, nthr);
+
+    auto np11_e1 = edge::clip_edges_with_region(nplus_butted_e, sub_fast(nw_ndn_out, nwell_n_dn, nthr), 0, nthr);
+    auto np11_e2 = edge::clip_edges_with_region(nplus_butted_e, sub_fast(lvpwell_dn, lpw_dn_in, nthr), 0, nthr);
+    np11_e1.insert(np11_e1.end(), np11_e2.begin(), np11_e2.end());
+    Region np11_vio = edge::edges_to_boxes(np11_e1, 1, nthr);
+
+    auto pp11_e1 = edge::clip_edges_with_region(pplus_butted_e, sub_fast(nwell_n_dn, nw_ndn_in, nthr), 0, nthr);
+    auto pp11_e2 = edge::clip_edges_with_region(pplus_butted_e, sub_fast(lpw_dn_out, lvpwell_dn, nthr), 0, nthr);
+    pp11_e1.insert(pp11_e1.end(), pp11_e2.begin(), pp11_e2.end());
+    Region pp11_vio = edge::edges_to_boxes(pp11_e1, 1, nthr);
+
+    Region np12_vio = pgate.empty() ? E : rel_int(nplus, and_fast(sized(pgate, d320 - 1, true, nthr), poly2_drawn, nthr), nthr);
+    Region pp12_vio = ngate.empty() ? E : rel_int(pplus, and_fast(sized(ngate, d320 - 1, true, nthr), poly2_drawn, nthr), nthr);
+
+    Region poly_sab       = sab.empty() ? E : and_fast(poly2_drawn, sab, nthr);
+    Region poly_sab_nores = sab.empty() ? E : and_fast(rel_not_int(poly2_drawn, resistor, nthr), sab, nthr);
+    Region comp_sab       = sab.empty() ? E : and_fast(comp, sab, nthr);
+    Region poly_sab_in_np = poly_sab.empty() ? E : rel_int(poly_sab, nplus, nthr);
+    Region poly_sab_in_pp = poly_sab_nores.empty() ? E : rel_int(poly_sab_nores, pplus, nthr);
+    Region comp_sab_in_np = comp_sab.empty() ? E : rel_int(comp_sab, nplus, nthr);
+    Region comp_sab_in_pp = comp_sab.empty() ? E : rel_int(comp_sab, pplus, nthr);
+    Region np7_poly_sab   = poly_sab.empty() ? E : rel_out(poly_sab, nplus, nthr);
+    Region pp7_poly_sab   = poly_sab.empty() ? E : rel_out(poly_sab, pplus, nthr);
+
+    // SAB
+    Region sab_out_otp    = sab.empty() ? E : rel_out(sab, otp_mk, nthr);
+    Region sab_comp_out   = sab_out_otp.empty() ? E : rel_not_ov(comp, sab_out_otp, nthr);
+    Region sab_poly_field = sab_out_otp.empty() ? E : rel_not_ov(sub_fast(poly2_drawn, comp, nthr), sab, nthr);
+    Region sab_poly_gate  = sab_out_otp.empty() ? E : and_fast(poly2_drawn, comp, nthr);
+    Region comp_int_sab   = sab.empty() ? E : rel_int(comp, sab, nthr);
+    Region poly_int_sab   = sab.empty() ? E : rel_int(poly2_drawn, sab, nthr);
+    Region sab_out_esd    = sab_out_otp.empty() ? E : rel_out(sab_out_otp, esd_mk, nthr);
+    Region sab_poly_np    = poly_sab.empty() ? E : and_fast(poly_sab, nplus, nthr);
+    Region sab_poly_pp    = poly_sab.empty() ? E : and_fast(poly_sab, pplus, nthr);
+    Region np_or_pp       = (!sab.empty() || !esd.empty()) ? or_fast(nplus, pplus, nthr) : E;
+    Region sab_np_out     = poly_sab.empty() ? E : rel_not_ov(np_or_pp, poly_sab, nthr);
+    Region sb15b_imp      = sab_out_otp.empty() ? E : rel_int(np_or_pp, rel_int(poly2_drawn, sab_out_otp, nthr), nthr);
+    Region sb15b_poly     = sb15b_imp.empty() ? E : and_fast(rel_ov(poly2_drawn, sb15b_imp, nthr), sab_out_otp, nthr);
+    Region sb16_vio       = sab_out_otp.empty() ? E : rel_int(rel_out(sab_out_otp, or_fast(lvs_io, esd_mk, nthr), nthr), tgate, nthr);
+
+    // ESD
+    Region esd_ncomp_out = esd.empty() ? E : rel_out(ncomp, esd, nthr);
+    Region esd_ncomp_in  = esd.empty() ? E : rel_int(ncomp, esd, nthr);
+    Region esd_imp_out   = esd.empty() ? E : rel_out(np_or_pp, esd, nthr);
+    Region esd_gate      = esd.empty() ? E : rel_int(and_fast(tgate, dualgate, nthr), esd, nthr);
+    Region esd_pl_vio    = edge::gate_len_vio(esd_gate, comp, um(0.80), nthr);
+    Region esd9_vio      = esd.empty() ? E : sub_fast(esd, dualgate, nthr);
+    Region esd10_vio     = esd.empty() ? E : sub_fast(and_fast(comp, esd, nthr), lvs_io, nthr);
+
+    // NAT
+    Region nat_ncomp_in       = nat.empty() ? E : rel_int(rel_out(ncomp, nwell, nthr), nat, nthr);
+    Region nat_comp_out       = nat.empty() ? E : rel_out(comp, nat, nthr);
+    Region nat_gate_lv        = nat.empty() ? E : sub_fast(rel_not_int(and_fast(and_fast(poly2_drawn, nat, nthr), ngate, nthr), mv_mask, nthr), nwell, nthr);
+    Region nat_gate_mv        = nat.empty() ? E : sub_fast(rel_int(and_fast(and_fast(poly2_drawn, nat, nthr), ngate, nthr), mv_mask, nthr), nwell, nthr);
+    Region nat4_vio           = edge::gate_len_vio(nat_gate_lv, comp, um(1.80), nthr);
+    Region nat5_vio           = edge::gate_len_vio(nat_gate_mv, comp, um(1.80), nthr);
+    Region nat_multi          = nat.empty() ? E : rel_cov(nat, comp, nthr, 2, INT32_MAX);
+    Region nat_comp_con_multi = nat_multi.empty() ? E : rel_in(natcomp_con, nat_multi, nthr);
+    Region nat8_vio           = nat.empty() ? E : sub_fast(rel_not_out(nat, dualgate, nthr), dualgate, nthr);
+    Region nat_poly_out       = nat.empty() ? E : rel_out(poly2_drawn, nat, nthr);
+    Region nat9a_vio          = nat.empty() ? E : rel_int(sub_fast(and_fast(poly2_drawn, nat, nthr), ncomp, nthr), and_fast(ngate, nat, nthr), nthr, 2, INT32_MAX);
+    Region nat11_vio          = nat.empty() ? E : rel_not_int(and_fast(ncomp, nat, nthr), poly2_drawn, nthr);
+    Region nat12_vio          = nat.empty() ? E : or_fast(rel_not_int(and_fast(poly2_drawn, nat, nthr), comp, nthr),
+                                                          and_fast(and_fast(poly2_drawn, nat, nthr), res_mk, nthr), nthr);
+
+    // =========================================================================
+    // 6. BEOL, Contact, Via, MSlot, GuardRing, Dummy, MIM-B
+    // =========================================================================
+    Region contact_nosram  = sub_fast(contact, sramcore, nthr);
+    Region contact_nosr_lv = sub_fast(contact, sram_lv, nthr);
+    Region contact_comp    = rel_int(contact_nosram, comp, nthr);
+    Region contact_poly    = rel_int(contact_nosr_lv, poly2_drawn, nthr);
+    Region contact_nbutt   = rel_int(contact, ncomp_butted, nthr);
+    Region contact_pbutt   = rel_int(contact, pcomp_butted, nthr);
+    Region contact_co7     = sub_fast(and_fast(contact, comp, nthr), otp_mk, nthr);
+    Region poly_co7        = sub_fast(poly2_drawn, otp_mk, nthr);
+    Region co9_vio         = butt_np_edges.empty() ? E : rel_int(contact, edge::edges_to_boxes(butt_np_edges, 1, nthr), nthr);
+    Region co11_vio        = sub_fast(sub_fast(contact, poly2_drawn, nthr), comp, nthr);
+    Region m1_nosram_lv    = sub_fast(m1_drawn, sram_lv, nthr);
+
+    // Collect background MSLOT + DCF.1a results!
+    MslotDcfOut md_res = mslot_fut.get();
+    Region& top_dont_slot_raw = md_res.top_dont_slot_raw;
+    Region& m4_dont_slot_raw  = md_res.m4_dont_slot_raw;
+    Region& m1_slotted        = md_res.m1_slotted;
+    Region& m2_slotted        = md_res.m2_slotted;
+    Region& m3_slotted        = md_res.m3_slotted;
+    Region& m4_slotted        = md_res.m4_slotted;
+    Region& m5_slotted        = md_res.m5_slotted;
+    Region& dcf1a_unfilled    = md_res.dcf1a_unfilled;
+
+    // Guard Ring
+    Region gr_comp     = guard_ring_mk.empty() ? E : rel_int(comp, guard_ring_mk, nthr);
+    Region gr1_vio     = guard_ring_mk.empty() ? E : sub_fast(guard_ring_mk, gr_comp, nthr);
+    Region gr3_vio     = guard_ring_mk.empty() ? E : sub_fast(gr_comp, pplus, nthr);
+    Region gr11_vio    = guard_ring_mk.empty() ? E : rel_not_int(guard_ring_mk, pad, nthr);
+    Region gr_comp_out = guard_ring_mk.empty() ? E : rel_out(comp, guard_ring_mk, nthr);
+    Region gr_nw_out   = guard_ring_mk.empty() ? E : rel_out(nwell, guard_ring_mk, nthr);
+    Region gr_pl_out   = guard_ring_mk.empty() ? E : rel_out(poly2_all, guard_ring_mk, nthr);
+    Region gr_m1_out   = guard_ring_mk.empty() ? E : rel_out(m1_all, guard_ring_mk, nthr);
+    Region gr_m2_out   = guard_ring_mk.empty() ? E : rel_out(m2_all, guard_ring_mk, nthr);
+    Region gr_m3_out   = guard_ring_mk.empty() ? E : rel_out(m3_all, guard_ring_mk, nthr);
+    Region gr_m4_out   = guard_ring_mk.empty() ? E : rel_out(m4_all, guard_ring_mk, nthr);
+    Region gr_m5_out   = guard_ring_mk.empty() ? E : rel_out(m5_all, guard_ring_mk, nthr);
+    Region gr_m1_in    = guard_ring_mk.empty() ? E : and_fast(m1_all, guard_ring_mk, nthr);
+    Region gr_m2_in    = guard_ring_mk.empty() ? E : and_fast(m2_all, guard_ring_mk, nthr);
+    Region gr_m3_in    = guard_ring_mk.empty() ? E : and_fast(m3_all, guard_ring_mk, nthr);
+    Region gr_m4_in    = guard_ring_mk.empty() ? E : and_fast(m4_all, guard_ring_mk, nthr);
+    Region gr_m5_in    = guard_ring_mk.empty() ? E : and_fast(m5_all, guard_ring_mk, nthr);
+    Region gr_pcomp_in = guard_ring_mk.empty() ? E : and_fast(pcomp, guard_ring_mk, nthr);
+
+    // Dummy Comp / Poly2 / Metal
+    Region dpf1_vio   = poly2_dummy.empty() ? E : rel_not_cov(poly2_dummy, comp_dummy, nthr);
+    Region dm_keepout = or_fast(or_fast(or_fast(fusetop, polyfuse, nthr), or_fast(fusewindow_d, pmndmy, nthr), nthr),
+                                or_fast(mtpmark, otp_mk, nthr), nthr);
+    Region dcf_in_nw  = (comp_dummy.empty() || nwell.empty())    ? E : rel_int(comp_dummy, nwell, nthr);
+    Region dcf_in_dn  = (comp_dummy.empty() || dnwell.empty())   ? E : rel_int(comp_dummy, dnwell, nthr);
+    Region dcf_in_lpw = (comp_dummy.empty() || lvpwell.empty())  ? E : rel_int(comp_dummy, lvpwell, nthr);
+    Region dcf_in_dg  = (comp_dummy.empty() || dualgate.empty()) ? E : rel_int(comp_dummy, dualgate, nthr);
+    Region dpf_in_nw  = (poly2_dummy.empty() || nwell.empty())    ? E : rel_int(poly2_dummy, nwell, nthr);
+    Region dpf_in_dn  = (poly2_dummy.empty() || dnwell.empty())   ? E : rel_int(poly2_dummy, dnwell, nthr);
+    Region dpf_in_lpw = (poly2_dummy.empty() || lvpwell.empty())  ? E : rel_int(poly2_dummy, lvpwell, nthr);
+    Region dpf_in_dg  = (poly2_dummy.empty() || dualgate.empty()) ? E : rel_int(poly2_dummy, dualgate, nthr);
+
+    // MIM-B
+    Region mim_vplate = E, mim_bplate = E, mim_via4 = E, mim_via4_in = E, mim_via4_bp = E, mim7_vio = E, mim11_vio = E;
+    if (!fusetop.empty()) {
+        mim_bplate  = rel_int(m4_drawn, fusetop, nthr);
+        mim_vplate  = and_fast(sized(fusetop, um(1.06), true, nthr), mim_bplate, nthr);
+        mim_via4    = rel_ov(via4, mim_vplate, nthr);
+        mim_via4_in = rel_int(via4, fusetop, nthr);
+        mim_via4_bp = rel_out(rel_int(via4, mim_bplate, nthr), fusetop, nthr);
+        mim7_vio    = sub_fast(fusetop, cap_mk, nthr);
+        double max_mim_a = 10000.0 * 1e6; // 10000 um^2 in nm^2
+        Region m11;
+        for (const auto& bp : mim_bplate.polys) {
+            if (conn::poly_area_dbu2(bp) > max_mim_a) {
+                Region one; one.polys.push_back(bp); one.recompute_meta(); one.is_merged = true;
+                Region sf = and_fast(fusetop, one, 1);
+                double fa = 0.0;
+                for (const auto& fp : sf.polys) fa += conn::poly_area_dbu2(fp);
+                if (fa > max_mim_a) { m11.polys.push_back(bp); }
+            }
+        }
+        if (!m11.empty()) { m11.recompute_meta(); mim11_vio = merge_region(m11, nthr); }
+    }
+
+    // =========================================================================
+    // 7. Analog / Special / SRAM / OTP / YMTP / eFuse / LDMOS
+    // =========================================================================
+    Region hres1_poly = (sab.empty() || res_mk.empty()) ? E : rel_int(rel_int(rel_int(poly2_drawn, pplus, nthr), sab, nthr), res_mk, nthr);
+    Region hres_poly  = resistor.empty() ? E : rel_int(hres1_poly, resistor, nthr);
+    Region hres_res   = hres1_poly.empty() ? E : rel_int(resistor, hres1_poly, nthr);
+    Region hres_cont  = hres_poly.empty() ? E : and_fast(contact, hres_poly, nthr);
+    Region hres9_sab  = hres_poly.empty() ? E : rel_int(rel_int(rel_int(sab, pplus, nthr), res_mk, nthr), resistor, nthr);
+    Region poly_nosab = sab.empty() ? E : rel_not_int(poly2_drawn, sab, nthr);
+    Region hres10_vio = E, hres12a_vio = E;
+    if (!hres_poly.empty()) {
+        hres10_vio = and_fast(rel_not_ov(pplus, sab, nthr), hres_poly, nthr);
+        auto mk_e = edge::clip_edges_with_region(
+            edge::edges_sub(edge::region_to_edges(res_mk), edge::region_to_edges(and_fast(sub_fast(poly2_drawn, pplus, nthr), sab, nthr)), nthr),
+            poly2_drawn, 1, nthr);
+        if (!mk_e.empty()) hres12a_vio = rel_int(rel_int(res_mk, resistor, nthr), edge::edges_to_boxes(mk_e, 1, nthr), nthr);
+    }
+
+    Region lres_poly  = (sab.empty() || res_mk.empty()) ? E : rel_int(rel_int(rel_int(poly2_drawn, nplus, nthr), sab, nthr), res_mk, nthr);
+    Region lres_cont  = lres_poly.empty() ? E : and_fast(contact, lres_poly, nthr);
+    Region lres9a_vio = E;
+    if (!lres_poly.empty()) {
+        auto mk_e = edge::clip_edges_with_region(
+            edge::edges_sub(edge::region_to_edges(res_mk), edge::region_to_edges(and_fast(and_fast(poly2_drawn, nplus, nthr), sab, nthr)), nthr),
+            poly2_drawn, 1, nthr);
+        if (!mk_e.empty()) lres9a_vio = rel_int(rel_int(res_mk, lres_poly, nthr), edge::edges_to_boxes(mk_e, 1, nthr), nthr);
+    }
+
+    Region pres_poly  = (sab.empty() || res_mk.empty()) ? E : rel_not_int(rel_int(rel_int(rel_int(poly2_drawn, pplus, nthr), sab, nthr), res_mk, nthr), resistor, nthr);
+    Region pres_cont  = pres_poly.empty() ? E : and_fast(contact, pres_poly, nthr);
+    Region pres9a_vio = E;
+    if (!pres_poly.empty()) {
+        auto mk_e = edge::clip_edges_with_region(
+            edge::edges_sub(edge::region_to_edges(res_mk), edge::region_to_edges(and_fast(and_fast(poly2_drawn, pplus, nthr), sab, nthr)), nthr),
+            poly2_drawn, 1, nthr);
+        if (!mk_e.empty()) pres9a_vio = rel_int(rel_int(res_mk, pres_poly, nthr), edge::edges_to_boxes(mk_e, 1, nthr), nthr);
+    }
+
+    Region res_mk_big = E;
+    if (!res_mk.empty()) {
+        double a15k = 15000.0 * 1e6; // 15000 um^2 in nm^2
+        int32_t d80u = um(80.0);
+        Region big;
+        for (const auto& p : res_mk.polys) {
+            if (conn::poly_area_dbu2(p) > a15k && std::min(p.bbox.width(), p.bbox.height()) > d80u) {
+                big.polys.push_back(p);
+            }
+        }
+        if (!big.empty()) { big.recompute_meta(); res_mk_big = merge_region(big, nthr); }
+    }
+
+    // DRC_BJT & LVS_BJT
+    Region bjt1_vio = E, bjt2_vio = E, bjt_comp_out = E, lvs_bjt1_vio = E;
+    if (!drc_bjt.empty()) {
+        Region vnpn_e = and_fast(and_fast(and_fast(ncomp, lvs_bjt, nthr), dnwell, nthr), drc_bjt, nthr);
+        Region vnpn_b = and_fast(and_fast(and_fast(pcomp, lvpwell, nthr), dnwell, nthr), drc_bjt, nthr);
+        Region vnpn_c = and_fast(sub_fast(and_fast(ncomp, dnwell, nthr), lvs_bjt, nthr), drc_bjt, nthr);
+        Region drc_bjt_npn = rel_int(rel_int(rel_int(drc_bjt, vnpn_e, nthr), vnpn_b, nthr), vnpn_c, nthr);
+        bjt1_vio = sub_fast(rel_int(dnwell, drc_bjt_npn, nthr), drc_bjt_npn, nthr);
+        bjt2_vio = sub_fast(rel_int(rel_out(pcomp, all_nwell, nthr), drc_bjt, nthr), drc_bjt, nthr);
+        bjt_comp_out = rel_out(comp, drc_bjt, nthr);
+    }
+    if (!lvs_bjt.empty()) {
+        Region vnpn_e2 = rel_in(rel_int(ncomp, lvs_bjt, nthr), dnwell, nthr);
+        Region vpnp_e2 = rel_in(rel_int(pcomp, lvs_bjt, nthr), nwell, nthr);
+        lvs_bjt1_vio = sub_fast(or_fast(vnpn_e2, vpnp_e2, nthr), lvs_bjt, nthr);
+    }
+
+    // eFuse
+    Region ef_cathode = E, ef_anode = E, ef_plfuse = E, ef_cont_cat = E, ef_cont_ano = E, ef_excl_sep = E, ef_vio = E;
+    if (!efuse_mk.empty() || !plfuse.empty()) {
+        Region ef_mk_pp = and_fast(efuse_mk, pplus, nthr);
+        ef_plfuse       = and_fast(plfuse, efuse_mk, nthr);
+        Region poly_ef  = and_fast(poly2_drawn, efuse_mk, nthr);
+        ef_cathode      = sub_fast(poly_ef, or_fast(lvs_source, plfuse, nthr), nthr);
+        ef_anode        = and_fast(poly_ef, lvs_source, nthr);
+        ef_cont_cat     = and_fast(contact, ef_cathode, nthr);
+        ef_cont_ano     = and_fast(contact, ef_anode, nthr);
+        ef_excl_sep     = or_fast(or_fast(or_fast(comp, nplus, nthr), or_fast(esd, sab, nthr), nthr), resistor, nthr);
+        Region plf_ok2  = rel_int(plfuse, sub_fast(poly2_drawn, plfuse, nthr), nthr, 2, 2);
+        ef_vio = rel_not_in(rel_int(or_fast(poly2_drawn, plfuse, nthr), efuse_mk, nthr), ef_mk_pp, nthr);
+        ef_vio = or_fast(ef_vio, rel_in(or_fast(sub_fast(plfuse, plf_ok2, nthr), sub_fast(plfuse, poly2_drawn, nthr), nthr), efuse_mk, nthr), nthr);
+        ef_vio = or_fast(ef_vio, sub_fast(rel_int(sub_fast(poly_ef, plfuse, nthr), lvs_source, nthr), lvs_source, nthr), nthr);
+        ef_vio = or_fast(ef_vio, and_fast(sub_fast(lvs_source, poly2_drawn, nthr), efuse_mk, nthr), nthr);
+        ef_vio = or_fast(ef_vio, sub_fast(rel_not_out(lvs_source, efuse_mk, nthr), efuse_mk, nthr), nthr);
+        ef_vio = or_fast(ef_vio, rel_int(plfuse, contact, nthr), nthr);
+        ef_vio = or_fast(ef_vio, rel_not_cov(ef_cathode, contact, nthr, 4, 4), nthr);
+        ef_vio = or_fast(ef_vio, rel_not_cov(ef_anode, contact, nthr, 4, 4), nthr);
+        ef_vio = or_fast(ef_vio, sub_fast(plfuse, rel_out(plfuse, or_fast(or_fast(ef_excl_sep, m1_all, nthr), m2_all, nthr), nthr), nthr), nthr);
+    }
+
+    // LDNMOS & LDPMOS
+    Region ld_n = ldmos_xtor.empty() ? E : rel_int(ldmos_xtor, mvsd, nthr);
+    Region ld_p = ldmos_xtor.empty() ? E : rel_int(ldmos_xtor, mvpsd, nthr);
+    Region mdn_poly = E, mdn_ch = E, mdn_mvsd = E, mdn_pcomp_nb = E, mdn_pcomp_b = E, mdn_src = E;
+    Region mdn_ncomp = E, mdn_ncomp_out = E, mdn_comp_mvsd = E, mdn_vio = E;
+    if (!ld_n.empty() || !mvsd.empty()) {
+        mdn_poly      = and_fast(and_fast(poly2_drawn, dualgate, nthr), ld_n, nthr);
+        Region poly_mdn_c = and_fast(mdn_poly, ncomp, nthr);
+        mdn_ch        = sub_fast(poly_mdn_c, mvsd, nthr);
+        mdn_mvsd      = and_fast(and_fast(mvsd, dualgate, nthr), ld_n, nthr);
+        Region pcomp_mdn = and_fast(and_fast(pcomp, ld_n, nthr), dualgate, nthr);
+        mdn_pcomp_nb  = rel_not_int(pcomp_mdn, ncomp, nthr);
+        mdn_pcomp_b   = rel_int(pcomp_mdn, ncomp, nthr);
+        mdn_src       = sub_fast(rel_int(ncomp, and_fast(mdn_poly, mvsd, nthr), nthr), poly2_drawn, nthr);
+        mdn_ncomp     = and_fast(ncomp, ld_n, nthr);
+        mdn_ncomp_out = rel_not_int(ncomp, mvsd, nthr);
+        mdn_comp_mvsd = and_fast(and_fast(and_fast(comp, ld_n, nthr), dualgate, nthr), mvsd, nthr);
+        Region t1 = sub_fast(and_fast(or_fast(or_fast(ncomp, poly2_drawn, nthr), mvsd, nthr), ld_n, nthr), dualgate, nthr);
+        Region t2 = sub_fast(and_fast(or_fast(or_fast(sub_fast(sub_fast(rel_int(ncomp, mvsd, nthr), poly2_drawn, nthr), mvsd, nthr),
+                                                      sub_fast(rel_int(ngate, mvsd, nthr), mvsd, nthr), nthr),
+                                              and_fast(ncomp, mvsd, nthr), nthr), dualgate, nthr), ld_n, nthr);
+        Region t3 = or_fast(sub_fast(rel_not_out(dualgate, ld_n, nthr), ld_n, nthr), sub_fast(and_fast(dualgate, mvsd, nthr), ld_n, nthr), nthr);
+        Region t4 = rel_int(sub_fast(mdn_poly, nplus, nthr), and_fast(mdn_poly, nplus, nthr), nthr, 2, INT32_MAX);
+        Region t5 = rel_int(and_fast(poly2_drawn, ld_n, nthr), sub_fast(poly2_drawn, ld_n, nthr), nthr);
+        Region t6 = or_fast(or_fast(rel_not_int(mdn_ch, mdn_src, nthr, 1, 1), rel_not_int(mdn_ch, mvsd, nthr, 1, 1), nthr),
+                            rel_int(mdn_src, mvsd, nthr), nthr);
+        Region t7 = sub_fast(rel_int(contact, and_fast(and_fast(mdn_ncomp, dualgate, nthr), mvsd, nthr), nthr), and_fast(ncomp, mvsd, nthr), nthr);
+        Region t8 = rel_not_in(and_fast(or_fast(or_fast(mdn_ncomp, mdn_poly, nthr), mdn_mvsd, nthr), ld_n, nthr),
+                               and_fast(holes_only(pcomp, nthr), ld_n, nthr), nthr);
+        mdn_vio = or_fast(or_fast(or_fast(t1, t2, nthr), or_fast(t3, t4, nthr), nthr),
+                          or_fast(or_fast(t5, t6, nthr), or_fast(t7, t8, nthr), nthr), nthr);
+    }
+
+    Region mdp_poly = E, mdp_ch = E, mdp_mvpsd = E, mdp_ncomp_nb = E, mdp_ncomp_b = E, mdp_ncomp_dn = E;
+    Region mdp_pcomp_dn = E, mdp_pcomp_out = E, mdp_dn = E, mdp_nw_out = E, mdp_nc_out = E;
+    Region mdp_comp_mvpsd = E, mdp_pcomp_mvpsd = E, mdp_ncomp_gap = E, mdp_pcomp_gap = E, mdp_vio = E, mdp_ncomp_in_dn = E;
+    if (!ld_p.empty() || !mvpsd.empty()) {
+        mdp_dn          = and_fast(and_fast(dnwell, dualgate, nthr), ld_p, nthr);
+        mdp_poly        = rel_in(poly2_drawn, mdp_dn, nthr);
+        Region poly_mdp_c = rel_in(rel_in(and_fast(poly2_drawn, pcomp, nthr), ld_p, nthr), dualgate, nthr);
+        mdp_ch          = sub_fast(poly_mdp_c, mvpsd, nthr);
+        mdp_mvpsd       = and_fast(and_fast(mvpsd, dualgate, nthr), ld_p, nthr);
+        mdp_ncomp_nb    = and_fast(and_fast(rel_not_int(ncomp, pcomp, nthr), ld_p, nthr), dualgate, nthr);
+        mdp_ncomp_b     = and_fast(and_fast(rel_int(ncomp, pcomp, nthr), ld_p, nthr), dualgate, nthr);
+        mdp_ncomp_dn    = sub_fast(sub_fast(and_fast(and_fast(ncomp, ld_p, nthr), dualgate, nthr), poly2_drawn, nthr), mvpsd, nthr);
+        mdp_pcomp_dn    = sub_fast(sub_fast(and_fast(pcomp, mdp_dn, nthr), poly2_drawn, nthr), mvpsd, nthr);
+        mdp_pcomp_out   = rel_not_int(rel_in(rel_in(pcomp, ld_p, nthr), dualgate, nthr), mvpsd, nthr);
+        mdp_nw_out      = rel_out(nwell, ld_p, nthr);
+        mdp_nc_out      = rel_out(ncomp, ld_p, nthr);
+        mdp_comp_mvpsd  = and_fast(and_fast(and_fast(comp, mvpsd, nthr), dualgate, nthr), ld_p, nthr);
+        mdp_pcomp_mvpsd = and_fast(and_fast(rel_int(pcomp, mvpsd, nthr), ld_p, nthr), dualgate, nthr);
+        mdp_ncomp_in_dn = rel_in(rel_in(ncomp, dualgate, nthr), ld_p, nthr);
+        mdp_ncomp_gap   = sub_fast(rel_int(rel_int(ncomp, ld_p, nthr), dualgate, nthr), m1_all, nthr);
+        mdp_pcomp_gap   = sub_fast(rel_int(rel_int(rel_not_int(pcomp, mvpsd, nthr), ld_p, nthr), dualgate, nthr), m1_all, nthr);
+        Region mdp_src  = sub_fast(rel_int(pcomp, and_fast(poly_mdp_c, mvpsd, nthr), nthr), poly2_drawn, nthr);
+        Region p_in_mv  = rel_in(pcomp, mvpsd, nthr);
+        Region mdp_dn_h;
+        for (const auto& p : mdp_dn.polys) if (!p.holes.empty()) { mdp_dn_h.polys.push_back(p); }
+        mdp_dn_h.recompute_meta();
+        mdp_dn_h.is_merged = true;
+        Region t1 = sub_fast(and_fast(or_fast(or_fast(sub_fast(sub_fast(pcomp, poly2_drawn, nthr), mvpsd, nthr),
+                                                      sub_fast(pgate, mvpsd, nthr), nthr),
+                                              and_fast(pcomp, mvpsd, nthr), nthr), ld_p, nthr), dualgate, nthr);
+        Region t2 = or_fast(rel_not_in(mvpsd, ld_p, nthr), sub_fast(ld_p, dualgate, nthr), nthr);
+        Region pdl = and_fast(and_fast(poly2_drawn, dualgate, nthr), ld_p, nthr);
+        Region t3 = rel_int(sub_fast(pdl, pplus, nthr), and_fast(pdl, pplus, nthr), nthr, 2, INT32_MAX);
+        Region t4 = or_fast(or_fast(rel_not_int(mdp_ch, mdp_src, nthr, 1, 1), rel_not_int(mdp_ch, mvpsd, nthr, 1, 1), nthr),
+                            rel_int(mdp_src, mvpsd, nthr), nthr);
+        Region t5 = rel_not_in(rel_int(contact, and_fast(and_fast(p_in_mv, dualgate, nthr), ld_p, nthr), nthr), p_in_mv, nthr);
+        Region t6 = rel_not_cov(mdp_dn_h, ncomp, nthr);
+        mdp_vio = or_fast(or_fast(or_fast(t1, t2, nthr), or_fast(t3, t4, nthr), nthr), or_fast(t5, t6, nthr), nthr);
+    }
+
+    // SRAM 3.3V & 5.0V
+    Region sram_nw_lv = sram_lv.empty() ? E : and_fast(nwell_n_dn, sram_lv, nthr);
+    Region sram_pc_lv = sram_lv.empty() ? E : and_fast(rel_out(pcomp, dnwell, nthr), sram_lv, nthr);
+    Region sram_nc_lv = sram_lv.empty() ? E : and_fast(rel_out(rel_out(ncomp, nwell, nthr), dnwell, nthr), sram_lv, nthr);
+    Region sram_co_lv = sram_lv.empty() ? E : and_fast(contact, sram_lv, nthr);
+    Region sram_co_pl_lv = sram_co_lv.empty() ? E : rel_int(sram_co_lv, poly2_drawn, nthr);
+    Region sram_co_cp_lv = sram_co_lv.empty() ? E : rel_int(sram_co_lv, comp, nthr);
+    Region sram_pl_lv = sram_lv.empty() ? E : and_fast(poly2_drawn, sram_lv, nthr);
+    Region sram_cp_lv = sram_lv.empty() ? E : and_fast(comp, sram_lv, nthr);
+    Region sram_m1_lv = sram_lv.empty() ? E : and_fast(m1_drawn, sram_lv, nthr);
+
+    Region sram_nw_mv = sram_mv.empty() ? E : and_fast(nwell_n_dn, sram_mv, nthr);
+    Region sram_pc_mv = sram_mv.empty() ? E : and_fast(rel_out(pcomp, dnwell, nthr), sram_mv, nthr);
+    Region sram_nc_mv = sram_mv.empty() ? E : and_fast(rel_out(rel_out(ncomp, nwell, nthr), dnwell, nthr), sram_mv, nthr);
+    Region sram_co_mv = sram_mv.empty() ? E : and_fast(contact, sram_mv, nthr);
+    Region sram_co_cp_mv = sram_co_mv.empty() ? E : rel_int(sram_co_mv, comp, nthr);
+    Region sram_pl_mv = sram_mv.empty() ? E : and_fast(poly2_drawn, sram_mv, nthr);
+    Region sram_pl_mv_int = sram_mv.empty() ? E : rel_int(poly2_drawn, sram_mv, nthr);
+    Region sram_cp_mv = sram_mv.empty() ? E : and_fast(comp, sram_mv, nthr);
+    Region sram_lpw_mv = sram_mv.empty() ? E : and_fast(lvpwell_dn, sram_mv, nthr);
+    Region sram_pc_dn_mv = sram_mv.empty() ? E : and_fast(rel_in(pcomp, dnwell, nthr), sram_mv, nthr);
+    Region sram_nc_dn_mv = sram_mv.empty() ? E : and_fast(rel_in(ncomp, dnwell, nthr), sram_mv, nthr);
+    Region sram_pl5a_mv = sram_pl_mv.empty() ? E : rel_not_ov(sram_pl_mv, sram_cp_mv, nthr);
+    Region sram_pl5b_mv = sram_pl_mv.empty() ? E : rel_ov(sram_pl_mv, sram_cp_mv, nthr);
+
+    // OTP_MK
+    Region comp_otp      = otp_mk.empty() ? E : and_fast(comp, otp_mk, nthr);
+    Region comp_otp_int  = otp_mk.empty() ? E : rel_int(comp, otp_mk, nthr);
+    Region poly_otp      = otp_mk.empty() ? E : and_fast(poly2_drawn, otp_mk, nthr);
+    Region poly_otp_int  = otp_mk.empty() ? E : rel_int(poly2_drawn, otp_mk, nthr);
+    Region sab_otp       = otp_mk.empty() ? E : and_fast(sab, otp_mk, nthr);
+    Region tgate_otp     = otp_mk.empty() ? E : and_fast(tgate, otp_mk, nthr);
+    Region o_pl2_vio     = edge::gate_len_vio(tgate_otp, comp, um(0.22), nthr);
+    Region poly_otp_pl3a = otp_mk.empty() ? E : and_fast(or_fast(tgate, sub_fast(poly2_drawn, comp, nthr), nthr), otp_mk, nthr);
+    Region sab_otp_lv    = sab_otp.empty() ? E : rel_not_int(sab_otp, mv_mask, nthr);
+    Region sab_otp_mv    = sab_otp.empty() ? E : and_fast(sab_otp, mv_mask, nthr);
+    Region sab_otp_out_c = sab_otp.empty() ? E : and_fast(rel_out(sab, comp, nthr), otp_mk, nthr);
+    Region comp_out_sab  = sab_otp.empty() ? E : rel_out(comp, sab, nthr);
+    Region sab_otp_out_g = sab_otp_lv.empty() ? E : rel_out(sab_otp_lv, tgate, nthr);
+    Region tgate_out_sab = sab_otp_lv.empty() ? E : rel_out(tgate, sab, nthr);
+    Region cont_otp_comp = comp_otp.empty() ? E : rel_not_out(contact, comp_otp, nthr);
+    Region o_pl_ort_vio  = E;
+    if (!comp_otp.empty()) {
+        auto ce = edge::edges_and(edge::region_to_edges(sub_fast(comp_otp, poly_otp, nthr)), tgate_edges, nthr);
+        // KLayout with_angle(0.0, 0.1, True, True): inverse=true, absolute=true (0 deg legal, 90 deg & 45 deg flagged!)
+        auto non_ort = edge::edges_with_angle(ce, 0.0, 0.1, true, true, true);
+        if (!non_ort.empty()) o_pl_ort_vio = rel_not_int(edge::edges_to_boxes(non_ort, 1, nthr), mv_mask, nthr);
+    }
+
+    // YMTP_MK
+    Region ymtp_lv = ymtp_mk.empty() ? E : rel_not_int(ymtp_mk, mv_mask, nthr);
+    Region ymtp_mv = ymtp_mk.empty() ? E : rel_int(ymtp_mk, mv_mask, nthr);
+    Region ymtp_nw_lv = ymtp_lv.empty() ? E : and_fast(nwell_n_dn, ymtp_lv, nthr);
+    Region ymtp_nw_mv = ymtp_mv.empty() ? E : and_fast(nwell_n_dn, ymtp_mv, nthr);
+    Region ymtp_cp_lv = ymtp_lv.empty() ? E : and_fast(comp, ymtp_lv, nthr);
+    Region ymtp_cp_mv = ymtp_mv.empty() ? E : and_fast(comp, ymtp_mv, nthr);
+    Region ymtp_cp_mv_int = ymtp_mv.empty() ? E : rel_int(comp, ymtp_mv, nthr);
+    Region ymtp_cp_mv_nootp = ymtp_mv.empty() ? E : and_fast(sub_fast(comp, otp_mk, nthr), ymtp_mv, nthr);
+    Region ymtp_pl_lv = ymtp_lv.empty() ? E : and_fast(poly2_drawn, ymtp_lv, nthr);
+    Region ymtp_pl_mv = ymtp_mv.empty() ? E : and_fast(poly2_drawn, ymtp_mv, nthr);
+    Region ymtp_pl_mv_int = ymtp_mv.empty() ? E : rel_int(poly2_drawn, ymtp_mv, nthr);
+    Region ymtp_pl1_lv = ymtp_pl_lv.empty() ? E : rel_out(ymtp_pl_lv, plfuse, nthr);
+    Region ymtp_g_lv = ymtp_lv.empty() ? E : sub_fast(and_fast(tgate, ymtp_lv, nthr), otp_mk, nthr);
+    Region ymtp_g_mv = ymtp_mv.empty() ? E : sub_fast(and_fast(tgate, ymtp_mv, nthr), otp_mk, nthr);
+    Region y_pl2_lv_vio = edge::gate_len_vio(ymtp_g_lv, comp, um(0.13), nthr);
+    Region y_pl2_mv_vio = edge::gate_len_vio(ymtp_g_mv, comp, um(0.47), nthr);
+    Region ymtp_nc_lv = ymtp_lv.empty() ? E : rel_out(and_fast(ncomp, ymtp_lv, nthr), all_nwell, nthr);
+    Region ymtp_nc_mv = ymtp_mv.empty() ? E : rel_out(and_fast(ncomp, ymtp_mv, nthr), all_nwell, nthr);
+    Region ymtp_pl5a_lv = ymtp_pl_lv.empty() ? E : rel_not_ov(ymtp_pl_lv, ymtp_cp_lv, nthr);
+    Region ymtp_pl5b_lv = ymtp_pl_lv.empty() ? E : rel_ov(ymtp_pl_lv, ymtp_cp_lv, nthr);
+    Region ymtp_pl5a_mv = ymtp_pl_mv.empty() ? E : rel_not_ov(ymtp_pl_mv, ymtp_cp_mv, nthr);
+    Region ymtp_pl5b_mv = ymtp_pl_mv.empty() ? E : rel_ov(ymtp_pl_mv, ymtp_cp_mv, nthr);
+
+    // Density DCF.1a computed concurrently in background Stream A!
+
+    // Well-ID vectors & U-shaped non-box well geodesic reachability for DF.13 & DF.14!
+    std::vector<uint32_t> all_nw_ids(all_nwell.polys.size());
+    for (size_t i = 0; i < all_nw_ids.size(); ++i) all_nw_ids[i] = (uint32_t)(i + 1);
+    std::vector<uint32_t> lpw_dn_ids(dnwell_p.polys.size());
+    for (size_t i = 0; i < lpw_dn_ids.size(); ++i) lpw_dn_ids[i] = (uint32_t)(i + 1);
+
+    int32_t tap_20um = um(20.0);
+    Region unr_pact_lv = edge::nonbox_geodesic_unreached(pactive_lv, ntap, all_nwell, tap_20um, nthr);
+    Region unr_pact_mv = edge::nonbox_geodesic_unreached(pactive_mv, ntap, all_nwell, tap_20um, nthr);
+    Region unr_nact_lv = edge::nonbox_geodesic_unreached(nactive_lpw_lv, ptap_lpw, dnwell_p, tap_20um, nthr);
+    Region unr_nact_mv = edge::nonbox_geodesic_unreached(nactive_lpw_mv, ptap_lpw, dnwell_p, tap_20um, nthr);
+
+    st.derive_ms = ms_from(t2) - st.conn_ms - st.antenna_ms;
+    if (!opt.quiet) {
+        printf("[IronGPU-Extract] Derived all 486-rule regions in %.1f ms; exporting binaries...\n", st.derive_ms);
+        fflush(stdout);
+    }
+
+    // =========================================================================
+    // 8. Export ALL Edge Layers, Net Sidecars & Via Layers (Parallel + Hardlink Dedup!)
+    // =========================================================================
+    auto t3 = std::chrono::steady_clock::now();
+    enum class NetKind { NONE, CONN_NW, CONN_DN, CONN_LVP, CONN_MVSD, CONN_MVPSD, CONN_NAT, WELL_NW, WELL_LVP, WELL_ZERO };
+    struct EdgeSpec {
+        const char* name;
+        const Region* reg;
+        NetKind nkind = NetKind::NONE;
+        const Region* unr = nullptr;
+    };
+
+    std::vector<EdgeSpec> specs = {
+        // Density
+        {"COMP_density", &comp_all}, {"Poly2_density", &poly2_all},
+        {"Metal1_density", &m1_all}, {"Metal2_density", &m2_all}, {"Metal3_density", &m3_all},
+        {"Metal4_density", &m4_all}, {"Metal5_density", &m5_all},
+        {"DCF1a_unfilled", &dcf1a_unfilled},
+        // Base & FEOL
+        {"Nwell", &nwell, NetKind::CONN_NW}, {"Nwell_LV", &nwell_lv, NetKind::CONN_NW}, {"Nwell_MV", &nwell_mv, NetKind::CONN_NW},
+        {"Nwell_n_DN_LV", &nwell_n_dn_lv, NetKind::CONN_NW}, {"Nwell_n_DN_MV", &nwell_n_dn_mv, NetKind::CONN_NW},
+        {"Nwell_n_DN_LV_noYMTP", &nwell_n_dn_lv_noymtp, NetKind::CONN_NW}, {"Nwell_n_DN_MV_noYMTP", &nwell_n_dn_mv_noymtp, NetKind::CONN_NW},
+        {"Nwell_res_LV", &nwell_res_lv}, {"Nwell_res_MV", &nwell_res_mv},
+        {"Nwell_in_DN_LV", &nwell_in_dn_lv}, {"Nwell_in_DN_MV", &nwell_in_dn_mv}, {"NW6_vio", &nw6_vio},
+        {"DNwell", &dnwell, NetKind::CONN_DN}, {"DNwell_3p3v", &dnwell_3p3v}, {"DNwell_56v", &dnwell_56v},
+        {"DNwell_in_DG", &dn_in_dg}, {"DN3_vio", &dn3_vio},
+        {"LVPwell", &lvpwell}, {"LVPwell_DN", &lvpwell_dn},
+        {"LVPwell_DN_LV", &lvp_dn_lv, NetKind::CONN_LVP}, {"LVPwell_DN_MV", &lvp_dn_mv, NetKind::CONN_LVP},
+        {"LVPwell_DN3p3v", &lvpwell_dn3p3v}, {"LVPwell_DN56v", &lvpwell_dn56v},
+        {"LVPwell_out_DN", &lvp_out_dn}, {"LPW5_vio", &lpw5_vio},
+        {"Dualgate", &dualgate}, {"COMP_in_DG", &comp_in_dg}, {"COMP_out_DG", &comp_out_dg},
+        {"Poly2_in_DG", &poly_in_dg}, {"DV7_vio", &dv7_vio}, {"DV9_vio", &dv9_vio},
+        {"COMP", &comp}, {"COMP_LV", &comp_lv}, {"COMP_MV", &comp_mv}, {"COMP_MV_noMVSD", &comp_mv_nomv},
+        {"COMP_MOSCAP", &comp_moscap}, {"COMP_noMOSCAP", &comp_nomoscap},
+        {"COMP_LV_noOTP", &comp_lv_nootp}, {"COMP_MV_noOTP", &comp_mv_nootp}, {"COMP_noOTP", &comp_nootp},
+        {"DF2a_LV_vio", &df2a_lv_vio}, {"DF2a_MV_vio", &df2a_mv_vio}, {"DF3b_vio", &df3b_vio},
+        {"COMP_BJT_LV", &comp_bjt_lv}, {"DF3c_MV_vio", &df3c_mv_vio},
+        {"Ntap_DN_LV", &ntap_dn_lv}, {"Ntap_DN_MV", &ntap_dn_mv},
+        {"PCOMP_DN_LV", &pcomp_dn_lv}, {"PCOMP_DN_MV", &pcomp_dn_mv}, {"PCOMP_DN_MV_noSR", &pcomp_dn_mv_nosr},
+        {"Ptap_DN_LV", &ptap_dn_lv}, {"Ptap_DN_MV", &ptap_dn_mv},
+        {"NCOMP_LPW_LV", &ncomp_lpw_lv}, {"NCOMP_LPW_MV", &ncomp_lpw_mv},
+        {"NW_noSR_LV", &nw_nosr_lv}, {"NW_noSR_MV", &nw_nosr_mv},
+        {"PCOMP_in_NW_LV", &pcomp_in_nw_lv}, {"PCOMP_in_NW_MV", &pcomp_in_nw_mv},
+        {"DF4d_NW_LV", &df4d_nw_lv}, {"DF4d_NW_MV", &df4d_nw_mv},
+        {"NCOMP_in_NW_LV", &ncomp_in_nw_lv}, {"NCOMP_in_NW_MV", &ncomp_in_nw_mv},
+        {"COMP_DF6_LV", &comp_df6_lv}, {"Poly_DF6_LV", &poly_df6_lv},
+        {"COMP_DF6_MV", &comp_df6_mv}, {"Poly_DF6_MV", &poly_df6_mv},
+        {"DF11_vio", &df11_vio}, {"DF12_vio", &df12_vio},
+        {"Pactive_LV", &pactive_lv, NetKind::WELL_NW, &unr_pact_lv},
+        {"Pactive_MV", &pactive_mv, NetKind::WELL_NW, &unr_pact_mv},
+        {"Ntap", &ntap, NetKind::WELL_NW},
+        {"Nactive_Psub_LV", &nactive_psub_lv, NetKind::WELL_ZERO},
+        {"Nactive_Psub_MV", &nactive_psub_mv, NetKind::WELL_ZERO},
+        {"Ptap_Psub", &ptap_psub, NetKind::WELL_ZERO},
+        {"Nactive_LPW_LV", &nactive_lpw_lv, NetKind::WELL_LVP, &unr_nact_lv},
+        {"Nactive_LPW_MV", &nactive_lpw_mv, NetKind::WELL_LVP, &unr_nact_mv},
+        {"Ptap_LPW", &ptap_lpw, NetKind::WELL_LVP},
+        {"NCOMP", &ncomp}, {"PCOMP", &pcomp},
+        {"NCOMP_out_NW_LV", &ncomp_out_nw_lv}, {"NCOMP_out_NW_MV", &ncomp_out_nw_mv},
+        {"PCOMP_out_NW", &pcomp_out_nw}, {"PCOMP_out_NW_LV", &pcomp_out_nw_lv}, {"PCOMP_out_NW_MV", &pcomp_out_nw_mv},
+        // Poly2
+        {"Poly2", &poly2_drawn}, {"Poly2_LV", &poly2_lv}, {"Poly2_MV", &poly2_mv},
+        {"Poly2_PL1_LV", &poly2_pl1_lv}, {"Poly2_PL1_MV", &poly2_pl1_mv},
+        {"Poly2_PL1a_LV", &poly2_pl1a_lv}, {"Poly2_PL1a_MV", &poly2_pl1a_mv},
+        {"Gate", &tgate}, {"PL2_LV_vio", &pl2_lv_vio},
+        {"PL2_5VN_vio", &pl2_5vn_vio}, {"PL2_5VP_vio", &pl2_5vp_vio},
+        {"PL2_6VN_vio", &pl2_6vn_vio}, {"PL2_6VP_vio", &pl2_6vp_vio},
+        {"Poly_PL3a", &poly_pl3a}, {"PL4_LV_vio", &pl4_lv_vio}, {"PL4_MV_vio", &pl4_mv_vio},
+        {"Poly_PL_LV", &poly_pl_lv}, {"Poly_PL5a_MV", &poly_pl5a_mv}, {"COMP_PL", &comp_pl},
+        {"PL6_vio", &pl6_vio}, {"PL7_LV_vio", &pl7_lv_vio}, {"PL7_MV_vio", &pl7_mv_vio},
+        {"PL9_vio", &pl9_vio}, {"PL11_vio", &pl11_vio}, {"PL12_vio", &pl12_vio},
+        // Nplus / Pplus
+        {"Nplus", &nplus}, {"Pplus", &pplus},
+        {"NP3_Nplus", &np3_nplus}, {"NP3a_PCOMP", &np3a_pcomp},
+        {"NP3bi_Nplus", &np3bi_nplus}, {"NP3bi_PCOMP", &np3bi_pcomp}, {"NP3bii_PCOMP", &np3bii_pcomp},
+        {"NP3c_Nplus", &np3c_nplus}, {"NP3ci_PCOMP", &np3ci_pcomp}, {"NP3cii_PCOMP", &np3cii_pcomp},
+        {"NP4a_vio", &np4a_vio}, {"PP4a_vio", &pp4a_vio}, {"NP4b_vio", &np4b_vio}, {"PP4b_vio", &pp4b_vio},
+        {"Ngate", &ngate}, {"Pgate", &pgate},
+        {"NP5b_vio", &np5b_vio}, {"PP5b_vio", &pp5b_vio},
+        {"NP5ci_vio", &np5ci_vio}, {"NP5cii_vio", &np5cii_vio}, {"NP5di_vio", &np5di_vio}, {"NP5dii_vio", &np5dii_vio},
+        {"PP5ci_vio", &pp5ci_vio}, {"PP5cii_vio", &pp5cii_vio}, {"PP5di_vio", &pp5di_vio}, {"PP5dii_vio", &pp5dii_vio},
+        {"NP6_vio", &np6_vio}, {"PP6_vio", &pp6_vio},
+        {"NP7_PolySAB", &np7_poly_sab}, {"PP7_PolySAB", &pp7_poly_sab},
+        {"PolySAB_in_NP", &poly_sab_in_np}, {"PolySAB_in_PP", &poly_sab_in_pp},
+        {"COMPSAB_in_NP", &comp_sab_in_np}, {"COMPSAB_in_PP", &comp_sab_in_pp},
+        {"NP11_vio", &np11_vio}, {"PP11_vio", &pp11_vio}, {"NP12_vio", &np12_vio}, {"PP12_vio", &pp12_vio},
+        {"PP3_Pplus", &pp3_pplus}, {"PP3a_NCOMP", &pp3a_ncomp},
+        {"PP3b_Pplus", &pp3b_pplus}, {"PP3bi_NCOMP", &pp3bi_ncomp}, {"PP3bii_NCOMP", &pp3bii_ncomp},
+        {"PP3c_Pplus", &pp3c_pplus}, {"PP3ci_NCOMP", &pp3ci_ncomp}, {"PP3cii_NCOMP", &pp3cii_ncomp},
+        // SAB / ESD / NAT
+        {"SAB", &sab}, {"SAB_out_OTP", &sab_out_otp}, {"SAB_COMP_out", &sab_comp_out},
+        {"SAB_PolyField", &sab_poly_field}, {"SAB_PolyGate", &sab_poly_gate},
+        {"COMP_int_SAB", &comp_int_sab}, {"Poly_int_SAB", &poly_int_sab}, {"SAB_out_ESD", &sab_out_esd},
+        {"SAB_Poly_NP", &sab_poly_np}, {"SAB_Poly_PP", &sab_poly_pp}, {"SAB_Poly", &poly_sab},
+        {"SAB_NP_out", &sab_np_out}, {"SB15b_Poly", &sb15b_poly}, {"SB15b_Imp", &sb15b_imp}, {"SB16_vio", &sb16_vio},
+        {"ESD", &esd}, {"ESD_NCOMP_out", &esd_ncomp_out}, {"ESD_NCOMP_in", &esd_ncomp_in},
+        {"ESD_Imp_out", &esd_imp_out}, {"ESD_pl_vio", &esd_pl_vio}, {"ESD9_vio", &esd9_vio}, {"ESD10_vio", &esd10_vio},
+        {"NAT", &nat}, {"NAT_NCOMP_in", &nat_ncomp_in}, {"NAT_COMP_out", &nat_comp_out},
+        {"NAT4_vio", &nat4_vio}, {"NAT5_vio", &nat5_vio}, {"NAT_COMP_con", &nat_comp_con_multi, NetKind::CONN_NAT},
+        {"NAT8_vio", &nat8_vio}, {"NAT_Poly_out", &nat_poly_out}, {"NAT9a_vio", &nat9a_vio},
+        {"NAT11_vio", &nat11_vio}, {"NAT12_vio", &nat12_vio},
+        // Contact / Metal / Via / MSlot / GuardRing
+        {"Contact", &contact}, {"Contact_COMP", &contact_comp}, {"Contact_Poly", &contact_poly},
+        {"Contact_Nbutt", &contact_nbutt}, {"Contact_Pbutt", &contact_pbutt},
+        {"Contact_CO7", &contact_co7}, {"Poly_CO7", &poly_co7}, {"CO9_vio", &co9_vio}, {"CO11_vio", &co11_vio},
+        {"Metal1", &m1_drawn}, {"Metal1_noSR_LV", &m1_nosram_lv},
+        {"Metal2", &m2_drawn}, {"Metal3", &m3_drawn}, {"Metal4", &m4_drawn}, {"Metal5", &m5_drawn},
+        {"Via1", &via1}, {"Via2", &via2}, {"Via3", &via3}, {"Via4", &via4},
+        {"M1_slot", &m1_slot}, {"M2_slot", &m2_slot}, {"M3_slot", &m3_slot}, {"M4_slot", &m4_slot}, {"M5_slot", &m5_slot},
+        {"M1_slotted", &m1_slotted}, {"M2_slotted", &m2_slotted}, {"M3_slotted", &m3_slotted},
+        {"M4_slotted", &m4_slotted}, {"M5_slotted", &m5_slotted},
+        {"M4_dont_slot", &m4_dont_slot_raw}, {"M5_dont_slot", &top_dont_slot_raw},
+        {"GuardRing_MK", &guard_ring_mk}, {"GR1_vio", &gr1_vio}, {"GR3_vio", &gr3_vio}, {"GR11_vio", &gr11_vio},
+        {"GR_COMP_out", &gr_comp_out}, {"GR_NW_out", &gr_nw_out}, {"GR_PL_out", &gr_pl_out},
+        {"GR_M1_out", &gr_m1_out}, {"GR_M2_out", &gr_m2_out}, {"GR_M3_out", &gr_m3_out},
+        {"GR_M4_out", &gr_m4_out}, {"GR_M5_out", &gr_m5_out},
+        {"GR_M1_in", &gr_m1_in}, {"GR_M2_in", &gr_m2_in}, {"GR_M3_in", &gr_m3_in},
+        {"GR_M4_in", &gr_m4_in}, {"GR_M5_in", &gr_m5_in}, {"GR_PCOMP_in", &gr_pcomp_in},
+        // Dummy & Exclude
+        {"COMP_dummy", &comp_dummy}, {"Poly2_dummy", &poly2_dummy}, {"DPF1_vio", &dpf1_vio},
+        {"DCF_in_NW", &dcf_in_nw}, {"DCF_in_DN", &dcf_in_dn}, {"DCF_in_LPW", &dcf_in_lpw}, {"DCF_in_DG", &dcf_in_dg},
+        {"DPF_in_NW", &dpf_in_nw}, {"DPF_in_DN", &dpf_in_dn}, {"DPF_in_LPW", &dpf_in_lpw}, {"DPF_in_DG", &dpf_in_dg},
+        {"M1_dummy", &m1_dummy}, {"M2_dummy", &m2_dummy}, {"M3_dummy", &m3_dummy}, {"M4_dummy", &m4_dummy}, {"M5_dummy", &m5_dummy},
+        {"DM_keepout", &dm_keepout}, {"NDMY", &ndmy}, {"PMNDMY", &pmndmy},
+        {"RES_MK", &res_mk}, {"IND_MK", &ind_mk}, {"PAD", &pad}, {"MTPMARK", &mtpmark},
+        // MIM-B
+        {"Fusetop", &fusetop}, {"MIM_vplate", &mim_vplate}, {"MIM_bplate", &mim_bplate},
+        {"MIM_via4", &mim_via4}, {"MIM_via4_in", &mim_via4_in}, {"MIM_via4_bp", &mim_via4_bp},
+        {"MIM7_vio", &mim7_vio}, {"MIM11_vio", &mim11_vio},
+        // Resistors, BJT, MCell
+        {"HRES_res", &hres_res}, {"HRES_poly", &hres_poly}, {"HRES_cont", &hres_cont}, {"HRES_sab", &hres9_sab},
+        {"HRES10_vio", &hres10_vio}, {"HRES12a_vio", &hres12a_vio}, {"Poly_noSAB", &poly_nosab},
+        {"LRES_poly", &lres_poly}, {"LRES_cont", &lres_cont}, {"LRES9a_vio", &lres9a_vio},
+        {"PRES_poly", &pres_poly}, {"PRES_cont", &pres_cont}, {"PRES9a_vio", &pres9a_vio},
+        {"RES_MK_big", &res_mk_big}, {"Resistor", &resistor},
+        {"DRC_BJT", &drc_bjt}, {"BJT1_vio", &bjt1_vio}, {"BJT2_vio", &bjt2_vio},
+        {"BJT_COMP_out", &bjt_comp_out}, {"LVS_BJT1_vio", &lvs_bjt1_vio},
+        {"MCELL_MK", &mcell_feol_mk},
+        // eFuse
+        {"EFUSE_MK", &efuse_mk}, {"EF_plfuse", &ef_plfuse}, {"EF_cathode", &ef_cathode}, {"EF_anode", &ef_anode},
+        {"EF_cont_cat", &ef_cont_cat}, {"EF_cont_ano", &ef_cont_ano}, {"EF_excl_sep", &ef_excl_sep}, {"EF_vio", &ef_vio},
+        // LDMOS
+        {"MVSD", &mvsd, NetKind::CONN_MVSD}, {"MVPSD", &mvpsd, NetKind::CONN_MVPSD},
+        {"LD_N", &ld_n}, {"LD_P", &ld_p},
+        {"MDN_poly", &mdn_poly}, {"MDN_ch", &mdn_ch}, {"MDN_mvsd", &mdn_mvsd},
+        {"MDN_pcomp_nb", &mdn_pcomp_nb}, {"MDN_pcomp_b", &mdn_pcomp_b}, {"MDN_src", &mdn_src},
+        {"MDN_ncomp", &mdn_ncomp}, {"MDN_ncomp_out", &mdn_ncomp_out}, {"MDN_comp_mvsd", &mdn_comp_mvsd}, {"MDN_vio", &mdn_vio},
+        {"MDP_poly", &mdp_poly}, {"MDP_ch", &mdp_ch}, {"MDP_mvpsd", &mdp_mvpsd}, {"MDP_dn", &mdp_dn},
+        {"MDP_ncomp_nb", &mdp_ncomp_nb}, {"MDP_ncomp_b", &mdp_ncomp_b},
+        {"MDP_ncomp_dn", &mdp_ncomp_dn}, {"MDP_pcomp_dn", &mdp_pcomp_dn}, {"MDP_pcomp_out", &mdp_pcomp_out},
+        {"MDP_nw_out", &mdp_nw_out}, {"MDP_nc_out", &mdp_nc_out},
+        {"MDP_comp_mvpsd", &mdp_comp_mvpsd}, {"MDP_pcomp_mvpsd", &mdp_pcomp_mvpsd},
+        {"MDP_ncomp_in_dn", &mdp_ncomp_in_dn}, {"MDP_ncomp_gap", &mdp_ncomp_gap}, {"MDP_pcomp_gap", &mdp_pcomp_gap},
+        {"MDP_vio", &mdp_vio},
+        // SRAM 3.3V & 5.0V
+        {"SRAM_NW_LV", &sram_nw_lv}, {"SRAM_PC_LV", &sram_pc_lv}, {"SRAM_NC_LV", &sram_nc_lv},
+        {"SRAM_CO_LV", &sram_co_lv}, {"SRAM_CO_PL_LV", &sram_co_pl_lv}, {"SRAM_CO_CP_LV", &sram_co_cp_lv},
+        {"SRAM_PL_LV", &sram_pl_lv}, {"SRAM_CP_LV", &sram_cp_lv}, {"SRAM_M1_LV", &sram_m1_lv},
+        {"SRAM_NW_MV", &sram_nw_mv}, {"SRAM_PC_MV", &sram_pc_mv}, {"SRAM_NC_MV", &sram_nc_mv},
+        {"SRAM_CO_MV", &sram_co_mv}, {"SRAM_CO_CP_MV", &sram_co_cp_mv},
+        {"SRAM_PL_MV", &sram_pl_mv}, {"SRAM_PL_MV_int", &sram_pl_mv_int}, {"SRAM_CP_MV", &sram_cp_mv},
+        {"SRAM_LPW_MV", &sram_lpw_mv}, {"SRAM_PC_DN_MV", &sram_pc_dn_mv}, {"SRAM_NC_DN_MV", &sram_nc_dn_mv},
+        {"SRAM_PL5a_MV", &sram_pl5a_mv}, {"SRAM_PL5b_MV", &sram_pl5b_mv},
+        // OTP_MK
+        {"OTP_COMP", &comp_otp}, {"OTP_COMP_int", &comp_otp_int},
+        {"OTP_Poly", &poly_otp}, {"OTP_Poly_int", &poly_otp_int},
+        {"OTP_SAB", &sab_otp}, {"OTP_Tgate", &tgate_otp}, {"O_PL2_vio", &o_pl2_vio},
+        {"OTP_Poly3a", &poly_otp_pl3a}, {"OTP_SAB_LV", &sab_otp_lv}, {"OTP_SAB_MV", &sab_otp_mv},
+        {"OTP_SAB_outC", &sab_otp_out_c}, {"COMP_out_SAB", &comp_out_sab},
+        {"OTP_SAB_outG", &sab_otp_out_g}, {"Tgate_out_SAB", &tgate_out_sab},
+        {"OTP_Cont_C", &cont_otp_comp}, {"O_PL_ORT_vio", &o_pl_ort_vio},
+        // YMTP_MK
+        {"YMTP_NW_LV", &ymtp_nw_lv, NetKind::CONN_NW}, {"YMTP_NW_MV", &ymtp_nw_mv, NetKind::CONN_NW},
+        {"YMTP_CP_LV", &ymtp_cp_lv}, {"YMTP_CP_MV", &ymtp_cp_mv}, {"YMTP_CP_MV_int", &ymtp_cp_mv_int},
+        {"YMTP_CP_MV_noOTP", &ymtp_cp_mv_nootp},
+        {"YMTP_PL_LV", &ymtp_pl_lv}, {"YMTP_PL_MV", &ymtp_pl_mv}, {"YMTP_PL_MV_int", &ymtp_pl_mv_int},
+        {"YMTP_PL1_LV", &ymtp_pl1_lv},
+        {"Y_PL2_LV_vio", &y_pl2_lv_vio}, {"Y_PL2_MV_vio", &y_pl2_mv_vio},
+        {"YMTP_NC_LV", &ymtp_nc_lv}, {"YMTP_NC_MV", &ymtp_nc_mv},
+        {"YMTP_PL5a_LV", &ymtp_pl5a_lv}, {"YMTP_PL5b_LV", &ymtp_pl5b_lv},
+        {"YMTP_PL5a_MV", &ymtp_pl5a_mv}, {"YMTP_PL5b_MV", &ymtp_pl5b_mv},
+    };
+
+    // Parallel export of all 392 edge layers (coordinates are ALREADY in exact nm from read_and_flatten_gds!)
+    std::atomic<uint32_t> populated{0};
+    std::atomic<size_t> next_sp{0};
+    std::atomic<bool> io_ok{true};
+    auto write_worker = [&]() {
+        while (true) {
+            size_t idx = next_sp.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= specs.size()) break;
+            const auto& sp = specs[idx];
+            std::string ep = opt.out_dir + "/" + sp.name + "_edges.bin";
+            std::string np = (sp.nkind != NetKind::NONE) ? (opt.out_dir + "/" + sp.name + "_nets.bin") : "";
+            const Region& R = *sp.reg;
+            if (!R.empty()) populated.fetch_add(1, std::memory_order_relaxed);
+
+            std::vector<uint32_t> nets;
+            const std::vector<uint32_t>* nets_ptr = nullptr;
+            if (sp.nkind != NetKind::NONE && !R.empty()) {
+                if (sp.nkind == NetKind::CONN_NW) {
+                    nets = (&R == &nwell) ? conn_res.nwell_nets : conn::project_net_ids(R, nwell, conn_res.nwell_nets, 1);
+                } else if (sp.nkind == NetKind::CONN_DN) {
+                    nets = conn::project_net_ids(R, dnwell_n, conn_res.dnwell_n_nets, 1);
+                } else if (sp.nkind == NetKind::CONN_LVP) {
+                    nets = (&R == &lvpwell_dn) ? conn_res.lvp_dn_nets : conn::project_net_ids(R, lvpwell_dn, conn_res.lvp_dn_nets, 1);
+                } else if (sp.nkind == NetKind::CONN_MVSD) {
+                    nets = conn_res.mvsd_nets;
+                } else if (sp.nkind == NetKind::CONN_MVPSD) {
+                    nets = conn_res.mvpsd_nets;
+                } else if (sp.nkind == NetKind::CONN_NAT) {
+                    nets = conn::project_net_ids(R, natcomp_con, conn_res.nat_con_nets, 1);
+                } else if (sp.nkind == NetKind::WELL_NW) {
+                    nets = conn::project_net_ids(R, all_nwell, all_nw_ids, 1, sp.unr);
+                } else if (sp.nkind == NetKind::WELL_LVP) {
+                    nets = conn::project_net_ids(R, dnwell_p, lpw_dn_ids, 1, sp.unr);
+                } else if (sp.nkind == NetKind::WELL_ZERO) {
+                    nets.assign(R.polys.size(), 0u);
+                }
+                nets_ptr = &nets;
+            }
+            if (!poly::write_region_edges_bin(R, ep, die_nm, nets_ptr, np.empty() ? nullptr : &np)) {
+                io_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    };
+    {
+        int wthr = std::min<int>(nthr, 12);
+        std::vector<std::thread> ths;
+        for (int t = 0; t < wthr; ++t) ths.emplace_back(write_worker);
+        for (auto& th : ths) th.join();
+    }
+
+    // Export all 8 via layers (parallel!)
+    struct ViaSpec { const char* name; const Region* reg; };
+    std::vector<ViaSpec> vspecs = {
+        {"Contact", &contact}, {"Contact_noSR", &contact_nosram}, {"Contact_noSR_LV", &contact_nosr_lv},
+        {"SRAM_CO_LV", &sram_co_lv},
+        {"Via1", &via1}, {"Via2", &via2}, {"Via3", &via3}, {"Via4", &via4},
+    };
+    {
+        std::atomic<size_t> nv{0};
+        auto vw = [&]() {
+            while (true) {
+                size_t i = nv.fetch_add(1, std::memory_order_relaxed);
+                if (i >= vspecs.size()) break;
+                std::string vp = opt.out_dir + "/" + vspecs[i].name + "_vias.bin";
+                if (!poly::write_region_vias_bin(*vspecs[i].reg, vp, die_nm)) {
+                    io_ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < std::min<int>(nthr, (int)vspecs.size()); ++t) ths.emplace_back(vw);
+        for (auto& th : ths) th.join();
+    }
+
+    st.write_ms = ms_from(t3);
+    st.total_ms = ms_from(t_total0);
+    st.edge_layers_total = (uint32_t)specs.size();
+    st.edge_layers_populated = populated.load();
+    st.via_layers_total = (uint32_t)vspecs.size();
+    if (!io_ok.load()) {
+        st.ok = false;
+        st.error = "I/O failure while writing extracted layer binaries into " + opt.out_dir;
+        return st;
+    }
+    st.ok = true;
+
+    if (!opt.quiet) {
+        printf("[IronGPU-Extract] Done: %u edge layers (%u populated), %u via layers | "
+               "flatten=%.2fs merge=%.2fs conn=%.2fs derive=%.2fs ant=%.2fs write=%.2fs | TOTAL=%.2fs!\n",
+               st.edge_layers_total, st.edge_layers_populated, st.via_layers_total,
+               st.flatten_ms / 1e3, st.raw_merge_ms / 1e3, st.conn_ms / 1e3,
+               st.derive_ms / 1e3, st.antenna_ms / 1e3, st.write_ms / 1e3, st.total_ms / 1e3);
+        fflush(stdout);
+    }
+    return st;
+}
+
+} // namespace gf180
+} // namespace irongpu
