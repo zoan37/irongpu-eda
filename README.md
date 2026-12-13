@@ -33,13 +33,15 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 | **`irongpu_antenna_v2`** | Diode-clamped GF180MCU ANT.16 (`68,119` routed nets, `362` diodes) | **`0.97 ms`** | Verified (`25/25` suite) | **`2.77 ms`** |
 | **`irongpu_lvs`** | 16-round Weisfeiler-Lehman LVS pre-check (`1.33M` MOSFETs / `2.83M` edges) | **`12.40 ms`** (`0` diff) | Verified (`25/25` suite) | **`20.43 ms`** (`0` diff) |
 | **`irongpu_fuzz`** | Post-route gate-level fuzzing (`4×` AMD R9700 multi-GPU peak) | **`7.07T` gate-evals/s** | Supported (`CUDA`) | — |
-| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + P0/P1 fault injection) | **`25 / 25 PASS`** | **`25 / 25 PASS`** | **`22 / 22 PASS`** |
+| **`irongpu_drc_engine`** | **Foundry-agnostic multi-primitive GPU DRC** (`98`-rule GF180MCU deck + SKY130 sample: `WIDTH`, `SPACE`, `WIDE_SPACE >10 µm`, `MIN_AREA`, `SEPARATION`, `ENCLOSING`, `FORBIDDEN_OVERLAP`, `≥4×4 VIA_ARRAY`) | **`492.95 ms`** (`0` vios, `33` live Rev 2.7 rules) | Verified (`30/30` suite) | — (HIP/CUDA) |
+| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + P0/P1 fault injection) | **`30 / 30 PASS`** | **`30 / 30 PASS`** | **`22 / 22 PASS`** |
 
 ---
 
 ## Tool Inventory (28 GPU Engines + Extractors + Orchestrator)
 
-### Physical Verification & Signoff Pre-Flight (`signoff/` + `metal/`)
+### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`)
+- **`irongpu_drc_engine`** — **Foundry-agnostic declarative GPU DRC engine** reading external `.deck` rule files (`decks/gf180mcuD_5lm_11k.deck` with 98 official GF180MCU rules; `decks/sky130A_sample.deck` for SkyWater SKY130). Executes 8 reusable GPU primitives (`WIDTH`, `SPACE`, `WIDE_SPACE >10 µm`, `MIN_AREA`, `SEPARATION`, `ENCLOSING`, `FORBIDDEN_OVERLAP`, `≥4×4 VIA_ARRAY`) with per-layer VRAM spatial-hash caching.
 - **`irongpu_gds_audit`** — Zero-dependency native C++17 + GPU raw binary GDSII stream auditor (verifies `ENDLIB` integrity, picometer-exact `5 nm` manufacturing grid including SREF/AREF placements, origin-shifted zero-area polygons, acute angles, and exact rectangular Contact/Via1–4 cut shapes).
 - **`irongpu_drc_v2`** — 10-layer FEOL+BEOL (`Nwell`, `COMP`, `Poly2`, `Pplus`, `Nplus`, `Metal1–5`) true merged polygon-edge DRC with full Euclidean segment-to-segment spacing (catching corner-to-corner and 45° diagonal violations) and same-polygon width/notch checks.
 - **`irongpu_viadrc`** — 5-layer Contact & Via1–4 exact cut size (`CO.1`, `V1–4.1`) and order-independent boundary-safe Euclidean spacing (`CO.2a`, `V1–4.2a`).

@@ -1,0 +1,25 @@
+# ============================================================================
+# IronGPU-DRC-Engine — Example Foundry-Agnostic Deck for SkyWater SKY130A
+# Demonstrates that the EXACT same GPU binary (irongpu_drc_engine) checks
+# non-GF180MCU PDKs simply by swapping this declarative rule file!
+# ============================================================================
+nwell.1     WIDTH       Nwell          -            840      0        # SKY130 Min Nwell width 0.84 um
+nwell.2     SPACE       Nwell          -            1270     0        # SKY130 Min Nwell spacing 1.27 um
+difftap.1   WIDTH       COMP           -            150      0        # SKY130 Min diff/tap width 0.15 um
+difftap.3   SPACE       COMP           -            270      0        # SKY130 Min diff/tap spacing 0.27 um
+poly.1a     WIDTH       Poly2          -            150      0        # SKY130 Min poly width 0.15 um
+poly.2      SPACE       Poly2          -            210      0        # SKY130 Min poly spacing 0.21 um
+licon.1     VIA_ARRAY   Contact        -            170      170:170  # SKY130 licon 170nm square, 170nm space
+m1.1        WIDTH       Metal1         -            140      0        # SKY130 Min met1 width 0.14 um
+m1.2        SPACE       Metal1         -            140      0        # SKY130 Min met1 spacing 0.14 um
+m1.6        MIN_AREA    Metal1         -            83000    0        # SKY130 Min met1 area 0.083 um^2
+via.1a      VIA_ARRAY   Via1           -            150      170:170  # SKY130 via 150nm square, 170nm space
+m2.1        WIDTH       Metal2         -            140      0        # SKY130 Min met2 width 0.14 um
+m2.2        SPACE       Metal2         -            140      0        # SKY130 Min met2 spacing 0.14 um
+m2.6        MIN_AREA    Metal2         -            67600    0        # SKY130 Min met2 area 0.0676 um^2
+m3.1        WIDTH       Metal3         -            300      0        # SKY130 Min met3 width 0.30 um
+m3.2        SPACE       Metal3         -            300      0        # SKY130 Min met3 spacing 0.30 um
+m4.1        WIDTH       Metal4         -            300      0        # SKY130 Min met4 width 0.30 um
+m4.2        SPACE       Metal4         -            300      0        # SKY130 Min met4 spacing 0.30 um
+m5.1        WIDTH       Metal5         -            1600     0        # SKY130 Min met5 width 1.60 um
+m5.2        SPACE       Metal5         -            1600     0        # SKY130 Min met5 spacing 1.60 um

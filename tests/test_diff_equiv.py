@@ -385,6 +385,65 @@ def main():
             rc, _ = run_tool(backend, args.build_dir, args.gpu, "density", [empty_dir])
             check("DENS-3: Empty dir fails closed", rc == 1, f"(rc={rc})")
 
+            # ---- [26-30] Foundry-Agnostic irongpu_drc_engine: Wide Metal, Min Area, 4x4 Via Array, CO.4/7/10, 5V MV ----
+            eng_bin = os.path.join(args.build_dir, "irongpu_drc_engine")
+            if os.path.isfile(eng_bin):
+                def run_eng(deck_lines, ldir):
+                    dp = os.path.join(ldir, "t.deck")
+                    open(dp, "w").write("\n".join(deck_lines) + "\n")
+                    p = subprocess.run([eng_bin, dp, ldir, str(args.gpu)], capture_output=True, text=True, timeout=60)
+                    return p.returncode, p.stdout + p.stderr
+
+                # ENG-1: Wide Metal M1.2b (>10um wide, 250nm gap < 300nm MUST FAIL; narrow 500nm @ 250nm MUST PASS!)
+                w_fail = os.path.join(tmp, "eng_wide_fail"); os.makedirs(w_fail)
+                write_edges_bin(os.path.join(w_fail, "Metal1_edges.bin"),
+                                rect_ccw_edges(0, 0, 11000, 11000, 0) + rect_ccw_edges(11250, 0, 22250, 11000, 1),
+                                2, 0, 0, 25000, 15000)
+                rc_wf, _ = run_eng(["M1.2b WIDE_SPACE Metal1 - 10000 300"], w_fail)
+                w_pass = os.path.join(tmp, "eng_wide_pass"); os.makedirs(w_pass)
+                write_edges_bin(os.path.join(w_pass, "Metal1_edges.bin"),
+                                rect_ccw_edges(0, 0, 500, 500, 0) + rect_ccw_edges(750, 0, 1250, 500, 1),
+                                2, 0, 0, 4000, 4000)
+                rc_wp, _ = run_eng(["M1.2b WIDE_SPACE Metal1 - 10000 300"], w_pass)
+                check("ENG-1: M1.2b Wide Metal (>10um)", rc_wf == 2 and rc_wp == 0, f"(wide={rc_wf}, narrow={rc_wp})")
+
+                # ENG-2: M1.3 Min Area (250x250nm = 62500 nm^2 < 144400 nm^2 MUST FAIL!)
+                ma_d = os.path.join(tmp, "eng_minarea"); os.makedirs(ma_d)
+                write_edges_bin(os.path.join(ma_d, "Metal1_edges.bin"),
+                                rect_ccw_edges(0, 0, 250, 250, 0), 1, 0, 0, 2000, 2000)
+                rc_ma, _ = run_eng(["M1.3 MIN_AREA Metal1 - 144400 0"], ma_d)
+                check("ENG-2: M1.3 Min Area (0.0625<0.144)", rc_ma == 2, f"(rc={rc_ma})")
+
+                # ENG-3: V1.2b 4x4 Via1 Array @ 300nm (<360nm MUST FAIL; 3x3 @ 300nm MUST PASS!)
+                va_4 = os.path.join(tmp, "eng_va4"); os.makedirs(va_4)
+                v4x4 = [(ix * 560, iy * 560, ix * 560 + 260, iy * 560 + 260) for ix in range(4) for iy in range(4)]
+                write_vias_bin(os.path.join(va_4, "Via1_vias.bin"), v4x4, 0, 0, 5000, 5000)
+                rc_v4, _ = run_eng(["V1.1_2 VIA_ARRAY Via1 - 260 260:360"], va_4)
+                va_3 = os.path.join(tmp, "eng_va3"); os.makedirs(va_3)
+                v3x3 = [(ix * 560, iy * 560, ix * 560 + 260, iy * 560 + 260) for ix in range(3) for iy in range(3)]
+                write_vias_bin(os.path.join(va_3, "Via1_vias.bin"), v3x3, 0, 0, 5000, 5000)
+                rc_v3, _ = run_eng(["V1.1_2 VIA_ARRAY Via1 - 260 260:360"], va_3)
+                check("ENG-3: V1.2b 4x4 Via Array (300<360)", rc_v4 == 2 and rc_v3 == 0, f"(4x4={rc_v4}, 3x3={rc_v3})")
+
+                # ENG-4: CO.4 Enclose (50<70nm), CO.7 Separation (100<150nm), CO.10 Forbidden Contact-on-Gate
+                fe_d = os.path.join(tmp, "eng_feol"); os.makedirs(fe_d)
+                write_edges_bin(os.path.join(fe_d, "COMP_edges.bin"), rect_ccw_edges(0, 0, 1000, 1000, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(fe_d, "Contact_COMP_edges.bin"), rect_ccw_edges(50, 200, 270, 420, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(fe_d, "Poly2_edges.bin"), rect_ccw_edges(370, 0, 650, 1000, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(fe_d, "Gate_edges.bin"), rect_ccw_edges(370, 0, 650, 1000, 0), 1, 0, 0, 4000, 4000)
+                write_edges_bin(os.path.join(fe_d, "Contact_edges.bin"), rect_ccw_edges(400, 400, 620, 620, 0), 1, 0, 0, 4000, 4000)
+                rc_c4, _  = run_eng(["CO.4 ENCLOSING COMP Contact_COMP 70 70"], fe_d)
+                rc_c7, _  = run_eng(["CO.7 SEPARATION Contact_COMP Poly2 150 1"], fe_d)
+                rc_c10, _ = run_eng(["CO.10 FORBIDDEN_OVERLAP Contact Gate 0 0"], fe_d)
+                check("ENG-4: CO.4/CO.7/CO.10 FEOL rules", rc_c4 == 2 and rc_c7 == 2 and rc_c10 == 2,
+                      f"(CO.4={rc_c4}, CO.7={rc_c7}, CO.10={rc_c10})")
+
+                # ENG-5: DF.1a_MV 5V COMP width (250nm < 300nm MUST FAIL!)
+                mv_d = os.path.join(tmp, "eng_5v"); os.makedirs(mv_d)
+                write_edges_bin(os.path.join(mv_d, "COMP_MV_edges.bin"), rect_ccw_edges(0, 0, 250, 1000, 0), 1, 0, 0, 4000, 4000)
+                rc_mv, _ = run_eng(["DF.1a_MV WIDTH COMP_MV - 300 0"], mv_d)
+                check("ENG-5: DF.1a_MV 5V COMP (250<300nm)", rc_mv == 2, f"(rc={rc_mv})")
+
     print("=" * 78)
     print(f"  RESULT: {passed}/{passed + failed} ADVERSARIAL TESTS PASSED ({backend.upper()})!")
     print("=" * 78)
