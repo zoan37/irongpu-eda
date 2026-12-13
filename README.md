@@ -20,6 +20,7 @@ Same exact source code (`make BACKEND=hip` vs `make BACKEND=cuda`) running on fi
 | **`irongpu_drc_v2`** | **10-Layer FEOL+BEOL Polygon DRC (`Nwell..Metal5`, `23.68M` edges, `145.9M` checks)** | **`17.29 ms`** | CUDA native | — | **`~100,000×+`** vs CPU | **`0 == 0` KLayout Parity across ALL 10 layers!** |
 | **`irongpu_viadrc`** | **Exact `Contact` + `Via1–Via4` DRC (`24.54M` cuts, `141.1M` pair checks)** | **`7.42 ms`** | CUDA native | — | **`~120,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
 | **`irongpu_density`** | **Exact Green's-Theorem 7-Layer CMP Density (`COMP`, `Poly2`, `Metal1–5`)** | **`113.95 ms`** | CUDA native | — | **`~2,460×`** vs KLayout | **ALL `7/7 PASS` (`0.00%` overlap error!)** |
+| **`irongpu_gds_audit`** | **Zero-Dependency Native C++17+GPU Raw `140 MB` GDSII Auditor** (`0` Python/KLayout!) | **`1.55 ms` GPU** (`130 ms` disk→verdict!) | CUDA native | — | **`~5,000×`** vs KLayout | **Zero-Area=`0`, Off-Grid=`0`, Acute=`0`, Via-Size=`0`!** |
 | **`irongpu_xtalk`** | Metal1–5 Capacitive Crosstalk & RO Lock (`307.18M` wire pairs) | **`9.87 ms`** | `22.59 ms` | — | **`~10,000×+`** | **Bit-Exact (`2.88 fF` RO)** |
 | **`irongpu_fib`** | 3D Ga⁺ Focused Ion Beam Microprobe Ray-Tracer (`1.36B` cones) | **`55.74 ms`** | `231.97 ms` | — | **`~5,000×+`** | **Bit-Exact (`89.6%` occ)** |
 | **`irongpu_ir`** | 40,960-Node 2D Red-Black SOR Dynamic Power-Grid IR PDE | **`32.4 ms`** | `~35 ms` | — | **`~5,000×`** | **Bit-Exact (`1.687 mV`)** |
