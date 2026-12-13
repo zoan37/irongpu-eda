@@ -1,0 +1,9 @@
+build/
+*.bin
+*.json
+*.csv
+*.png
+*.o
+__pycache__/
+*.pyc
+bench_*/
