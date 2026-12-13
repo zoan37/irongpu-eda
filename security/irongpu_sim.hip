@@ -18,14 +18,6 @@
 #include <vector>
 #include <unordered_map>
 
-#define HIP_CHECK(call) do {                                                \
-    hipError_t _e = (call);                                                 \
-    if (_e != hipSuccess) {                                                 \
-        fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,        \
-                hipGetErrorString(_e));                                     \
-        exit(1);                                                            \
-    }                                                                       \
-} while (0)
 
 enum Opcode : uint32_t {
     OP_CONST0 = 0, OP_CONST1 = 1, OP_BUF = 2, OP_INV = 3,

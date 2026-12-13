@@ -16,19 +16,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <vector>
 #include <fstream>
 #include <chrono>
 #include <algorithm>
-
-#define HIP_CHECK(call) do { \
-    hipError_t err = (call); \
-    if (err != hipSuccess) { \
-        fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)err, hipGetErrorString(err), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-} while (0)
 
 struct Seg {
     float x0, y0, x1, y1;
@@ -97,16 +90,23 @@ __global__ void k_xtalk_scan(
 
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <xtalk_segs.bin> [gpu_id]\n", argv[0]); return 1; }
-    int gpu_id = (argc > 2) ? atoi(argv[2]) : 1;
-    HIP_CHECK(hipSetDevice(gpu_id));
+    int gpu_id = gpu_select_device((argc > 2) ? atoi(argv[2]) : 0);
+    (void)gpu_id;
 
     std::ifstream f(argv[1], std::ios::binary);
-    char mg[8]; f.read(mg, 8);
-    uint32_t num_segs=0, num_nets=0; float die_w=0, die_h=0;
-    f.read((char*)&num_segs, 4); f.read((char*)&num_nets, 4);
-    f.read((char*)&die_w, 4); f.read((char*)&die_h, 4);
+    if (!f.is_open()) { fprintf(stderr, "ERROR: Cannot open %s\n", argv[1]); return 1; }
+    char mg[8];
+    uint32_t num_segs = 0, num_nets = 0; float die_w = 0, die_h = 0;
+    if (!f.read(mg, 8) || !f.read((char*)&num_segs, 4) || !f.read((char*)&num_nets, 4) ||
+        !f.read((char*)&die_w, 4) || !f.read((char*)&die_h, 4) || num_segs == 0 || die_w <= 0.0f || die_h <= 0.0f) {
+        fprintf(stderr, "ERROR: Invalid or empty xtalk file %s\n", argv[1]);
+        return 1;
+    }
     std::vector<Seg> h_segs(num_segs);
-    f.read((char*)h_segs.data(), num_segs * sizeof(Seg));
+    if (!f.read((char*)h_segs.data(), (size_t)num_segs * sizeof(Seg))) {
+        fprintf(stderr, "ERROR: Truncated xtalk file %s\n", argv[1]);
+        return 1;
+    }
 
     // Build 5-layer x 128 x 80 spatial bin index (~30 um tiles)
     const int GX = 128, GY = 80, N_BINS = 5 * GX * GY;
@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::high_resolution_clock::now();
     hipLaunchKernelGGL(k_xtalk_scan, dim3((num_segs+255)/256), dim3(256), 0, 0,
                        d_segs, num_segs, d_off, d_idx, GX, GY, die_w, die_h, d_cc, d_ro, d_chk);
+    HIP_CHECK_LAUNCH();
     HIP_CHECK(hipDeviceSynchronize());
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
@@ -150,32 +151,44 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMemcpy(h_chk.data(), d_chk, num_segs * 4, hipMemcpyDeviceToHost));
 
     double tot_chk = 0.0;
-    float max_all = 0.0f, max_ls = 0.0f, max_ro_any = 0.0f, max_ro_ro = 0.0f;
+    float max_all = 0.0f, max_all_len = 0.0f;
+    float max_ls = 0.0f, max_ls_len = 0.0f;
+    float max_ro_any = 0.0f, max_ro_ro = 0.0f;
     for (uint32_t i = 0; i < num_segs; ++i) {
         tot_chk += h_chk[i];
-        if (h_cc[i] > max_all) max_all = h_cc[i];
-        if (h_segs[i].cls == 1 && h_cc[i] > max_ls) max_ls = h_cc[i];
+        float slen = fabsf(h_segs[i].x1 - h_segs[i].x0) + fabsf(h_segs[i].y1 - h_segs[i].y0);
+        if (h_cc[i] > max_all) { max_all = h_cc[i]; max_all_len = slen; }
+        if (h_segs[i].cls == 1 && h_cc[i] > max_ls) { max_ls = h_cc[i]; max_ls_len = slen; }
         if (h_segs[i].cls == 2 && h_cc[i] > max_ro_any) max_ro_any = h_cc[i];
         if (h_ro[i] > max_ro_ro) max_ro_ro = h_ro[i];
     }
-    // Active-driver CMOS crosstalk peak noise model (GF180MCU 3.3V: R_drv ~ 1.2 kOhm, t_rise ~ 300 ps, C_gnd ~ 25 fF):
-    //   dV_peak = VDD * (Cc / (Cc + C_gnd)) * (1 - exp(-t_r / (R_drv*(Cc+C_gnd)))) / (t_r / (R_drv*(Cc+C_gnd)))
-    auto bump_mv = [](float cc_fF) {
-        float c_tot = cc_fF + 25.0f;
+    // Active-driver CMOS crosstalk peak noise model (GF180MCU 3.3V: R_drv ~ 1.2 kOhm, t_rise ~ 300 ps,
+    // wire self-capacitance to substrate/ground C_gnd ~ 25 fF + 0.12 fF/um * seg_len):
+    auto bump_mv = [](float cc_fF, float seg_len_um) {
+        float c_gnd = 25.0f + 0.12f * seg_len_um;
+        float c_tot = cc_fF + c_gnd;
         float tau_ps = 1.2f * c_tot; // kOhm * fF = ps
         float x = 300.0f / fmaxf(tau_ps, 1.0f);
         float atten = (1.0f - expf(-x)) / x;
         return 3300.0f * (cc_fF / c_tot) * atten;
     };
 
+    float global_mv = bump_mv(max_all, max_all_len);
+    float ls_mv     = bump_mv(max_ls, max_ls_len);
+    bool pass = (global_mv <= 1100.0f && ls_mv <= 330.0f && max_ro_ro <= 50.0f);
+
     printf("\n==============================================================================\n");
     printf("  IronGPU-XTalk (Tool #17): GPU METAL1-5 CAPACITIVE CROSSTALK & RO LOCK AUDIT\n");
     printf("==============================================================================\n");
     printf("  Routed Segments:        %u Metal1-5 wires across %u nets\n", num_segs, num_nets);
     printf("  Spatial Pair Checks:    %.2f MILLION wire-pair comparisons in %.2f ms!\n", tot_chk / 1e6, ms);
-    printf("  Global Max Coupling:    %.2f fF (peak bump ~%.0f mV vs 1100 mV CMOS margin)\n", max_all, bump_mv(max_all));
-    printf("  Lockstep 66-FF Max Cc:  %.2f fF (peak bump ~%.0f mV -> ZERO glitch risk!)\n", max_ls, bump_mv(max_ls));
-    printf("  RO-to-Any Max Coupling: %.2f fF | RO-to-RO/Clk Coupling: %.2f fF (ZERO injection-lock!)\n", max_ro_any, max_ro_ro);
+    printf("  Global Max Coupling:    %.2f fF (peak bump ~%.0f mV vs 1100 mV limit)\n", max_all, global_mv);
+    printf("  Lockstep 66-FF Max Cc:  %.2f fF (peak bump ~%.0f mV vs 330 mV limit)\n", max_ls, ls_mv);
+    printf("  RO-to-Any Max Coupling: %.2f fF | RO-to-RO/Clk Coupling: %.2f fF (limit 50.0 fF)\n", max_ro_any, max_ro_ro);
+    printf("  VERDICT:                %s\n", pass ? "PASS (WITHIN CROSSTALK NOISE LIMITS)" : "FAIL (CROSSTALK LIMIT EXCEEDED!)");
     printf("==============================================================================\n");
-    return 0;
+
+    HIP_CHECK(hipFree(d_segs)); HIP_CHECK(hipFree(d_off)); HIP_CHECK(hipFree(d_idx));
+    HIP_CHECK(hipFree(d_cc)); HIP_CHECK(hipFree(d_ro)); HIP_CHECK(hipFree(d_chk));
+    return pass ? 0 : 2;
 }

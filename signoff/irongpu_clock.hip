@@ -19,13 +19,6 @@
 #include <chrono>
 #include <algorithm>
 
-#define HIP_CHECK(call) do { \
-    hipError_t err = (call); \
-    if (err != hipSuccess) { \
-        fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)err, hipGetErrorString(err), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-} while (0)
 
 __device__ __forceinline__ float rand_norm(uint64_t& s) {
     auto u = [&]() {

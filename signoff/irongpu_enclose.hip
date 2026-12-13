@@ -2,28 +2,28 @@
 // IronGPU-Enclose: Exact Cross-Layer 3D GPU Foundry Via-in-Metal Enclosure DRC
 // (Unified AMD ROCm/HIP & NVIDIA CUDA!)
 //
-// Checks ALL 24,539,011 merged Contact & Via1-Via4 cuts against ALL 13,975,294
-// exact merged Metal1-Metal5 polygon boundary edges simultaneously on GPU:
-//   - CO.6   : Contact enclosed by Metal1 (min >= 5 nm all sides!)
-//   - V1.3/4 : Via1 enclosed by Metal1 (below) & Metal2 (above) (min >= 10 nm!)
-//   - V2.3/4 : Via2 enclosed by Metal2 (below) & Metal3 (above) (min >= 10 nm!)
-//   - V3.3/4 : Via3 enclosed by Metal3 (below) & Metal4 (above) (min >= 10 nm!)
-//   - V4.3/4 : Via4 enclosed by Metal4 (below) & Metal5 (above) (min >= 10 nm!)
-//
-// Algorithm (Zero False Positives!):
-//   Every metal boundary edge has material strictly to the LEFT:
-//     dir=0 (bottom, +X): interior is UP (+Y)   -> metal bottom below via: vy0 - e.y0 >= enc
-//     dir=2 (top,    -X): interior is DOWN (-Y) -> metal top above via:    e.y0 - vy1 >= enc
-//     dir=3 (left,   -Y): interior is RIGHT(+X) -> metal left of via:      vx0 - e.x0 >= enc
-//     dir=1 (right,  +Y): interior is LEFT (-X) -> metal right of via:     e.x0 - vx1 >= enc
-//   If ANY metal edge crosses THROUGH a via cut, OR lies within [0, min_enc)
-//   outside the cut with overlapping span -> EXACT ENCLOSURE VIOLATION!
+// Algorithm (100% Floating-Via & Hole-Safe, Zero False Negatives!):
+//   [Phase 1] Exact Nearest-Edge-to-the-Right Containment Proof:
+//     Every merged metal polygon has CCW outer hull and CW holes (material
+//     strictly to the LEFT of every directed edge). From the via center
+//     (mx, my + 0.5 nm), march right through the 2D spatial hash grid and find
+//     the FIRST non-horizontal metal edge crossing y = my + 0.5 with x_hit > mx:
+//       - No hit to the right        -> OUTSIDE metal -> VIOLATION!
+//       - First edge goes DOWN (y1<y0) -> OUTSIDE (or inside a metal hole!) -> VIOLATION!
+//       - First edge goes UP   (y1>y0) -> STRICTLY INSIDE merged metal polygon!
+//   [Phase 2] Exact Local Boundary Clearance + EOL Check:
+//     Checks every metal edge (orthogonal AND diagonal) within rad = max(min_enc, eol_enc):
+//       - Any edge intersecting the via cut -> VIOLATION!
+//       - Concave corner / diagonal edge closer than min_enc -> VIOLATION!
+//       - Side enclosures < min_enc or EOL axis < eol_enc -> VIOLATION!
+//   - Fail-closed: missing or unreadable inputs exit non-zero.
 // ============================================================================
 #include "gpu_compat.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <vector>
 #include <string>
 #include <chrono>
@@ -44,8 +44,8 @@ struct EncPair {
     const char* rule_name;
     const char* via_layer;
     const char* metal_layer;
-    int32_t min_enc_nm; // Official GF180MCU min side overlap (V1.3 = 0 nm side w/ >=60 nm EOL!)
-    int32_t eol_enc_nm; // Official GF180MCU end-of-line overlap on at least one axis
+    int32_t min_enc_nm; // GF180MCU min side overlap
+    int32_t eol_enc_nm; // GF180MCU end-of-line overlap on at least one axis
 };
 
 static const int NUM_PAIRS = 9;
@@ -61,6 +61,16 @@ static const EncPair GF180_ENC[NUM_PAIRS] = {
     {"V4.4  (Via4    in Metal5)", "Via4",    "Metal5", 40, 40},
 };
 
+__device__ __forceinline__ double pt_seg_dist2_enc(double px, double py, double x0, double y0, double x1, double y1) {
+    double vx = x1 - x0, vy = y1 - y0;
+    double len2 = vx * vx + vy * vy;
+    double t = (len2 > 0.0) ? (((px - x0) * vx + (py - y0) * vy) / len2) : 0.0;
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    double dx = px - (x0 + t * vx), dy = py - (y0 + t * vy);
+    return dx * dx + dy * dy;
+}
+
 __global__ void via_enclosure_kernel(
     const ViaBox* __restrict__ vias,
     uint32_t n_vias,
@@ -71,61 +81,142 @@ __global__ void via_enclosure_kernel(
     int32_t ox, int32_t oy, int32_t cell_nm,
     int32_t min_enc_nm, int32_t eol_enc_nm,
     uint32_t* __restrict__ out_vios,
-    uint64_t* __restrict__ out_checks
+    unsigned long long* __restrict__ out_checks
 ) {
     uint32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
     if (vi >= n_vias) return;
 
     ViaBox v = vias[vi];
-    if ((v.x1 - v.x0) > 10000 || (v.y1 - v.y0) > 10000) return;
+    if (((int64_t)v.x1 - v.x0) > 10000 || ((int64_t)v.y1 - v.y0) > 10000) return;
 
-    int32_t rad = max(min_enc_nm, eol_enc_nm);
-    int32_t qx0 = v.x0 - rad, qx1 = v.x1 + rad;
-    int32_t qy0 = v.y0 - rad, qy1 = v.y1 + rad;
+    unsigned long long checks = 0;
 
-    int32_t cx0 = max(0, (qx0 - ox) / cell_nm);
-    int32_t cx1 = min(gx - 1, (qx1 - ox) / cell_nm);
-    int32_t cy0 = max(0, (qy0 - oy) / cell_nm);
-    int32_t cy1 = min(gy - 1, (qy1 - oy) / cell_nm);
+    // ------------------------------------------------------------------------
+    // Phase 1: Exact Point-in-Polygon Containment Test at Via Center (mx, my+0.5)
+    // Proves via is strictly INSIDE a merged metal region (catches floating vias
+    // outside all metal AND vias sitting inside metal holes!).
+    // ------------------------------------------------------------------------
+    double mx = 0.5 * ((double)v.x0 + (double)v.x1);
+    int64_t my_i = ((int64_t)v.y0 + (int64_t)v.y1) / 2;
+    double my_ray = (double)my_i + 0.5; // half-integer nm: never hits an integer vertex!
 
-    bool violated = false;
-    int32_t enc_b = 1000000, enc_t = 1000000, enc_l = 1000000, enc_r = 1000000;
-    uint64_t checks = 0;
+    int32_t cy_mid = gpu_floor_div(my_i - oy, cell_nm);
+    int32_t cx_start = gpu_floor_div((int64_t)floor(mx) - ox, cell_nm);
+    bool inside_metal = false;
 
-    for (int32_t cy = cy0; cy <= cy1; ++cy) {
-        for (int32_t cx = cx0; cx <= cx1; ++cx) {
-            uint32_t cid = (uint32_t)(cy * gx + cx);
+    if (cy_mid >= 0 && cy_mid < gy && cx_start < gx) {
+        if (cx_start < 0) cx_start = 0;
+        bool found = false;
+        double best_x = 1e30;
+        bool best_up = false;
+
+        for (int32_t cx = cx_start; cx < gx; ++cx) {
+            size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
             uint32_t s = cell_off[cid], e = cell_off[cid + 1];
             for (uint32_t k = s; k < e; ++k) {
                 Edge ed = edges[cell_edges[k]];
-                if (ed.dir > 3) continue;
+                if (ed.y0 == ed.y1) continue; // horizontal edges cannot cross y = my_i + 0.5
+                int64_t ey_lo = (ed.y0 < ed.y1) ? ed.y0 : ed.y1;
+                int64_t ey_hi = (ed.y0 > ed.y1) ? ed.y0 : ed.y1;
+                // Strictly straddles my_i + 0.5 iff ey_lo <= my_i && my_i < ey_hi
+                if (my_i < ey_lo || my_i >= ey_hi) continue;
+                checks++;
+                double x_hit;
+                if (ed.x0 == ed.x1) {
+                    x_hit = (double)ed.x0;
+                } else {
+                    x_hit = (double)ed.x0 + (my_ray - (double)ed.y0) * ((double)ed.x1 - (double)ed.x0) / ((double)ed.y1 - (double)ed.y0);
+                }
+                if (x_hit > mx && x_hit < best_x) {
+                    best_x = x_hit;
+                    best_up = (ed.y1 > ed.y0); // UP = material to LEFT -> inside! DOWN -> outside/hole!
+                    found = true;
+                }
+            }
+            // Safe early exit once best_x lies strictly inside or left of cell cx's right wall
+            if (found && best_x <= (double)ox + (double)(cx + 1) * (double)cell_nm) {
+                break;
+            }
+        }
+        inside_metal = (found && best_up);
+    }
+
+    if (!inside_metal) {
+        atomicAdd(out_vios, 1u);
+        if (checks) atomicAdd(out_checks, checks);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Exact Local Boundary Clearance & Asymmetric EOL Enclosure Check
+    // ------------------------------------------------------------------------
+    int64_t rad = (min_enc_nm > eol_enc_nm) ? (int64_t)min_enc_nm : (int64_t)eol_enc_nm;
+    int32_t cx0 = max(0, gpu_floor_div((int64_t)v.x0 - rad - ox, cell_nm));
+    int32_t cx1 = min(gx - 1, gpu_floor_div((int64_t)v.x1 + rad - ox, cell_nm));
+    int32_t cy0 = max(0, gpu_floor_div((int64_t)v.y0 - rad - oy, cell_nm));
+    int32_t cy1 = min(gy - 1, gpu_floor_div((int64_t)v.y1 + rad - oy, cell_nm));
+
+    bool violated = false;
+    int32_t enc_b = 1000000, enc_t = 1000000, enc_l = 1000000, enc_r = 1000000;
+    double min_enc2 = (double)min_enc_nm * (double)min_enc_nm;
+
+    for (int32_t cy = cy0; cy <= cy1; ++cy) {
+        for (int32_t cx = cx0; cx <= cx1; ++cx) {
+            size_t cid = (size_t)cy * (size_t)gx + (size_t)cx;
+            uint32_t s = cell_off[cid], e = cell_off[cid + 1];
+            for (uint32_t k = s; k < e; ++k) {
+                Edge ed = edges[cell_edges[k]];
                 checks++;
 
                 if (ed.dir == 0 || ed.dir == 2) {
-                    int32_t ex0 = min(ed.x0, ed.x1), ex1 = max(ed.x0, ed.x1);
-                    if (min(v.x1, ex1) <= max(v.x0, ex0)) continue;
-                    if (ed.y0 > v.y0 && ed.y0 < v.y1) violated = true;
-                    else if (ed.dir == 0 && ed.y0 <= v.y0) enc_b = min(enc_b, v.y0 - ed.y0);
-                    else if (ed.dir == 2 && ed.y0 >= v.y1) enc_t = min(enc_t, ed.y0 - v.y1);
+                    int64_t ex0 = (ed.x0 < ed.x1) ? ed.x0 : ed.x1;
+                    int64_t ex1 = (ed.x0 > ed.x1) ? ed.x0 : ed.x1;
+                    if (min((int64_t)v.x1, ex1) > max((int64_t)v.x0, ex0)) {
+                        if (ed.y0 > v.y0 && ed.y0 < v.y1) violated = true;
+                        else if (ed.dir == 0 && ed.y0 <= v.y0) enc_b = min(enc_b, (int32_t)((int64_t)v.y0 - ed.y0));
+                        else if (ed.dir == 2 && ed.y0 >= v.y1) enc_t = min(enc_t, (int32_t)((int64_t)ed.y0 - v.y1));
+                        else if (ed.dir == 2 && ed.y0 <= v.y0 && ((int64_t)v.y0 - ed.y0) < min_enc_nm) violated = true;
+                        else if (ed.dir == 0 && ed.y0 >= v.y1 && ((int64_t)ed.y0 - v.y1) < min_enc_nm) violated = true;
+                    } else if (min_enc_nm > 0) {
+                        // Concave notch / corner proximity check
+                        int64_t dx = max((int64_t)0, max((int64_t)v.x0 - ex1, ex0 - v.x1));
+                        int64_t dy = max((int64_t)0, max((int64_t)v.y0 - ed.y0, (int64_t)ed.y0 - v.y1));
+                        if ((double)(dx * dx + dy * dy) < min_enc2) violated = true;
+                    }
+                } else if (ed.dir == 1 || ed.dir == 3) {
+                    int64_t ey0 = (ed.y0 < ed.y1) ? ed.y0 : ed.y1;
+                    int64_t ey1 = (ed.y0 > ed.y1) ? ed.y0 : ed.y1;
+                    if (min((int64_t)v.y1, ey1) > max((int64_t)v.y0, ey0)) {
+                        if (ed.x0 > v.x0 && ed.x0 < v.x1) violated = true;
+                        else if (ed.dir == 3 && ed.x0 <= v.x0) enc_l = min(enc_l, (int32_t)((int64_t)v.x0 - ed.x0));
+                        else if (ed.dir == 1 && ed.x0 >= v.x1) enc_r = min(enc_r, (int32_t)((int64_t)ed.x0 - v.x1));
+                        else if (ed.dir == 1 && ed.x0 <= v.x0 && ((int64_t)v.x0 - ed.x0) < min_enc_nm) violated = true;
+                        else if (ed.dir == 3 && ed.x0 >= v.x1 && ((int64_t)ed.x0 - v.x1) < min_enc_nm) violated = true;
+                    } else if (min_enc_nm > 0) {
+                        int64_t dx = max((int64_t)0, max((int64_t)v.x0 - ed.x0, (int64_t)ed.x0 - v.x1));
+                        int64_t dy = max((int64_t)0, max((int64_t)v.y0 - ey1, ey0 - v.y1));
+                        if ((double)(dx * dx + dy * dy) < min_enc2) violated = true;
+                    }
                 } else {
-                    int32_t ey0 = min(ed.y0, ed.y1), ey1 = max(ed.y0, ed.y1);
-                    if (min(v.y1, ey1) <= max(v.y0, ey0)) continue;
-                    if (ed.x0 > v.x0 && ed.x0 < v.x1) violated = true;
-                    else if (ed.dir == 3 && ed.x0 <= v.x0) enc_l = min(enc_l, v.x0 - ed.x0);
-                    else if (ed.dir == 1 && ed.x0 >= v.x1) enc_r = min(enc_r, ed.x0 - v.x1);
+                    // Diagonal edge clearance against all 4 via corners
+                    double d0 = pt_seg_dist2_enc(v.x0, v.y0, ed.x0, ed.y0, ed.x1, ed.y1);
+                    double d1 = pt_seg_dist2_enc(v.x1, v.y0, ed.x0, ed.y0, ed.x1, ed.y1);
+                    double d2 = pt_seg_dist2_enc(v.x0, v.y1, ed.x0, ed.y0, ed.x1, ed.y1);
+                    double d3 = pt_seg_dist2_enc(v.x1, v.y1, ed.x0, ed.y0, ed.x1, ed.y1);
+                    double dm = fmin(fmin(d0, d1), fmin(d2, d3));
+                    if (dm < min_enc2) violated = true;
                 }
             }
         }
     }
     if (enc_b < min_enc_nm || enc_t < min_enc_nm || enc_l < min_enc_nm || enc_r < min_enc_nm) violated = true;
-    // Asymmetric EOL check (e.g. V1.3: either X-axis or Y-axis must have >= 60 nm overlap on both ends!)
     if (eol_enc_nm > min_enc_nm) {
         bool x_eol = (enc_l >= eol_enc_nm && enc_r >= eol_enc_nm);
         bool y_eol = (enc_b >= eol_enc_nm && enc_t >= eol_enc_nm);
         if (!x_eol && !y_eol) violated = true;
     }
     if (violated) atomicAdd(out_vios, 1u);
-    if (checks)   atomicAdd((unsigned long long*)out_checks, (unsigned long long)checks);
+    if (checks)   atomicAdd(out_checks, checks);
 }
 
 int main(int argc, char** argv) {
@@ -134,13 +225,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string vdir = argv[1], edir = argv[2];
-    int gpu_id = (argc >= 4) ? atoi(argv[3]) : 0;
-    HIP_CHECK(hipSetDevice(gpu_id));
+    int gpu_id = gpu_select_device((argc >= 4) ? atoi(argv[3]) : 0);
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
     printf("==============================================================================\n");
-    printf("  IronGPU-Enclose: EXACT 3D CROSS-LAYER GPU VIA-IN-METAL ENCLOSURE DRC\n");
+    printf("  IronGPU-Enclose: EXACT 3D CROSS-LAYER VIA-IN-METAL ENCLOSURE + CONTAINMENT\n");
     printf("  Device %d: %s (%d CUs/SMs)\n", gpu_id, prop.name, prop.multiProcessorCount);
     printf("==============================================================================\n");
 
@@ -148,6 +238,7 @@ int main(int argc, char** argv) {
     double total_ms = 0.0;
     uint64_t total_checks = 0;
     uint32_t total_vios = 0;
+    int loaded_pairs = 0;
 
     for (int pi = 0; pi < NUM_PAIRS; ++pi) {
         const EncPair& P = GF180_ENC[pi];
@@ -160,88 +251,124 @@ int main(int argc, char** argv) {
         char mv[8], me[8];
         uint32_t nv = 0, ne = 0, np = 0;
         int32_t vdx0, vdy0, vdx1, vdy1, dx0, dy0, dx1, dy1;
-        if (fread(mv, 1, 8, fv) != 8 || fread(&nv, 4, 1, fv) != 1 ||
+        if (fread(mv, 1, 8, fv) != 8 || memcmp(mv, "IGVI0001", 8) != 0 ||
+            fread(&nv, 4, 1, fv) != 1 ||
             fread(&vdx0, 4, 1, fv) != 1 || fread(&vdy0, 4, 1, fv) != 1 ||
             fread(&vdx1, 4, 1, fv) != 1 || fread(&vdy1, 4, 1, fv) != 1) { fclose(fv); fclose(fe); return 1; }
         std::vector<ViaBox> vias(nv);
-        if (fread(vias.data(), sizeof(ViaBox), nv, fv) != nv) { fclose(fv); fclose(fe); return 1; }
+        if (nv > 0 && fread(vias.data(), sizeof(ViaBox), nv, fv) != nv) { fclose(fv); fclose(fe); return 1; }
         fclose(fv);
 
-        if (fread(me, 1, 8, fe) != 8 || fread(&ne, 4, 1, fe) != 1 || fread(&np, 4, 1, fe) != 1 ||
+        if (fread(me, 1, 8, fe) != 8 || memcmp(me, "IGED0001", 8) != 0 ||
+            fread(&ne, 4, 1, fe) != 1 || fread(&np, 4, 1, fe) != 1 ||
             fread(&dx0, 4, 1, fe) != 1 || fread(&dy0, 4, 1, fe) != 1 ||
             fread(&dx1, 4, 1, fe) != 1 || fread(&dy1, 4, 1, fe) != 1) { fclose(fe); return 1; }
         std::vector<Edge> edges(ne);
-        if (fread(edges.data(), sizeof(Edge), ne, fe) != ne) { fclose(fe); return 1; }
+        if (ne > 0 && fread(edges.data(), sizeof(Edge), ne, fe) != ne) { fclose(fe); return 1; }
         fclose(fe);
+        loaded_pairs++;
 
-        int32_t gx = (dx1 - dx0) / CELL_NM + 2;
-        int32_t gy = (dy1 - dy0) / CELL_NM + 2;
+        if (nv == 0) {
+            printf("  %-26s | %9u cuts | %11llu checks | enc(>=%2dnm) vios=0 |  0.00 ms\n",
+                   P.rule_name, nv, 0ULL, P.min_enc_nm);
+            continue;
+        }
+        if (ne == 0) {
+            // Vias exist but zero metal edges -> EVERY standard via is floating!
+            uint32_t std_vias = 0;
+            for (const auto& vb : vias)
+                if (((int64_t)vb.x1 - vb.x0) <= 10000 && ((int64_t)vb.y1 - vb.y0) <= 10000) std_vias++;
+            printf("  %-26s | %9u cuts | %11llu checks | enc(>=%2dnm) vios=%u |  0.00 ms\n",
+                   P.rule_name, nv, 0ULL, P.min_enc_nm, std_vias);
+            total_vios += std_vias;
+            continue;
+        }
+
+        int32_t ox = std::min(dx0, vdx0), oy = std::min(dy0, vdy0);
+        int32_t ex_max = std::max(dx1, vdx1), ey_max = std::max(dy1, vdy1);
+        int64_t gx64 = ((int64_t)ex_max - ox) / CELL_NM + 2;
+        int64_t gy64 = ((int64_t)ey_max - oy) / CELL_NM + 2;
+        if (gx64 < 1) gx64 = 1;
+        if (gy64 < 1) gy64 = 1;
+        int32_t gx = (int32_t)gx64, gy = (int32_t)gy64;
         size_t n_cells = (size_t)gx * (size_t)gy;
         std::vector<uint32_t> counts(n_cells, 0);
+
+        // Index ALL metal edges (dir 0..4) into spatial hash!
         for (uint32_t i = 0; i < ne; ++i) {
-            if (edges[i].dir > 3) continue;
-            int32_t x0 = std::min(edges[i].x0, edges[i].x1), x1 = std::max(edges[i].x0, edges[i].x1);
-            int32_t y0 = std::min(edges[i].y0, edges[i].y1), y1 = std::max(edges[i].y0, edges[i].y1);
-            int32_t cx0 = std::max(0, (x0 - dx0) / CELL_NM), cx1 = std::min(gx - 1, (x1 - dx0) / CELL_NM);
-            int32_t cy0 = std::max(0, (y0 - dy0) / CELL_NM), cy1 = std::min(gy - 1, (y1 - dy0) / CELL_NM);
+            int64_t x0 = std::min(edges[i].x0, edges[i].x1), x1 = std::max(edges[i].x0, edges[i].x1);
+            int64_t y0 = std::min(edges[i].y0, edges[i].y1), y1 = std::max(edges[i].y0, edges[i].y1);
+            int32_t cx0 = std::max(0, std::min(gx - 1, gpu_floor_div(x0 - ox, CELL_NM)));
+            int32_t cx1 = std::max(0, std::min(gx - 1, gpu_floor_div(x1 - ox, CELL_NM)));
+            int32_t cy0 = std::max(0, std::min(gy - 1, gpu_floor_div(y0 - oy, CELL_NM)));
+            int32_t cy1 = std::max(0, std::min(gy - 1, gpu_floor_div(y1 - oy, CELL_NM)));
             for (int32_t cy = cy0; cy <= cy1; ++cy)
                 for (int32_t cx = cx0; cx <= cx1; ++cx)
-                    counts[(size_t)cy * gx + cx]++;
+                    counts[(size_t)cy * (size_t)gx + (size_t)cx]++;
         }
         std::vector<uint32_t> off(n_cells + 1, 0);
         for (size_t c = 0; c < n_cells; ++c) off[c + 1] = off[c] + counts[c];
-        std::vector<uint32_t> ce(off[n_cells]);
+        std::vector<uint32_t> ce(std::max<size_t>(1, off[n_cells]), 0);
         std::vector<uint32_t> cur = off;
         for (uint32_t i = 0; i < ne; ++i) {
-            if (edges[i].dir > 3) continue;
-            int32_t x0 = std::min(edges[i].x0, edges[i].x1), x1 = std::max(edges[i].x0, edges[i].x1);
-            int32_t y0 = std::min(edges[i].y0, edges[i].y1), y1 = std::max(edges[i].y0, edges[i].y1);
-            int32_t cx0 = std::max(0, (x0 - dx0) / CELL_NM), cx1 = std::min(gx - 1, (x1 - dx0) / CELL_NM);
-            int32_t cy0 = std::max(0, (y0 - dy0) / CELL_NM), cy1 = std::min(gy - 1, (y1 - dy0) / CELL_NM);
+            int64_t x0 = std::min(edges[i].x0, edges[i].x1), x1 = std::max(edges[i].x0, edges[i].x1);
+            int64_t y0 = std::min(edges[i].y0, edges[i].y1), y1 = std::max(edges[i].y0, edges[i].y1);
+            int32_t cx0 = std::max(0, std::min(gx - 1, gpu_floor_div(x0 - ox, CELL_NM)));
+            int32_t cx1 = std::max(0, std::min(gx - 1, gpu_floor_div(x1 - ox, CELL_NM)));
+            int32_t cy0 = std::max(0, std::min(gy - 1, gpu_floor_div(y0 - oy, CELL_NM)));
+            int32_t cy1 = std::max(0, std::min(gy - 1, gpu_floor_div(y1 - oy, CELL_NM)));
             for (int32_t cy = cy0; cy <= cy1; ++cy)
                 for (int32_t cx = cx0; cx <= cx1; ++cx)
-                    ce[cur[(size_t)cy * gx + cx]++] = i;
+                    ce[cur[(size_t)cy * (size_t)gx + (size_t)cx]++] = i;
         }
 
         ViaBox* d_v = nullptr; Edge* d_e = nullptr;
         uint32_t *d_off = nullptr, *d_ce = nullptr, *d_vios = nullptr;
-        uint64_t *d_chk = nullptr;
+        unsigned long long *d_chk = nullptr;
         HIP_CHECK(hipMalloc(&d_v, vias.size() * sizeof(ViaBox)));
         HIP_CHECK(hipMalloc(&d_e, edges.size() * sizeof(Edge)));
         HIP_CHECK(hipMalloc(&d_off, off.size() * sizeof(uint32_t)));
         HIP_CHECK(hipMalloc(&d_ce, ce.size() * sizeof(uint32_t)));
-        HIP_CHECK(hipMalloc(&d_vios, 4));
-        HIP_CHECK(hipMalloc(&d_chk, 8));
+        HIP_CHECK(hipMalloc(&d_vios, sizeof(uint32_t)));
+        HIP_CHECK(hipMalloc(&d_chk, sizeof(unsigned long long)));
         HIP_CHECK(hipMemcpy(d_v, vias.data(), vias.size() * sizeof(ViaBox), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_e, edges.data(), edges.size() * sizeof(Edge), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_off, off.data(), off.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_ce, ce.data(), ce.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemset(d_vios, 0, 4)); HIP_CHECK(hipMemset(d_chk, 0, 8));
+        HIP_CHECK(hipMemset(d_vios, 0, sizeof(uint32_t)));
+        HIP_CHECK(hipMemset(d_chk, 0, sizeof(unsigned long long)));
 
         HIP_CHECK(hipDeviceSynchronize());
         auto t0 = std::chrono::high_resolution_clock::now();
         hipLaunchKernelGGL(via_enclosure_kernel, dim3((nv + 255) / 256), dim3(256), 0, 0,
-                           d_v, nv, d_e, d_off, d_ce, gx, gy, dx0, dy0, CELL_NM,
+                           d_v, nv, d_e, d_off, d_ce, gx, gy, ox, oy, CELL_NM,
                            P.min_enc_nm, P.eol_enc_nm, d_vios, d_chk);
+        HIP_CHECK_LAUNCH();
         HIP_CHECK(hipDeviceSynchronize());
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
-        uint32_t hv = 0; uint64_t hc = 0;
-        HIP_CHECK(hipMemcpy(&hv, d_vios, 4, hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(&hc, d_chk, 8, hipMemcpyDeviceToHost));
+        uint32_t hv = 0; unsigned long long hc = 0;
+        HIP_CHECK(hipMemcpy(&hv, d_vios, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(&hc, d_chk, sizeof(unsigned long long), hipMemcpyDeviceToHost));
 
         printf("  %-26s | %9u cuts | %11llu checks | enc(>=%2dnm) vios=%u | %5.2f ms\n",
-               P.rule_name, nv, (unsigned long long)hc, P.min_enc_nm, hv, ms);
+               P.rule_name, nv, hc, P.min_enc_nm, hv, ms);
 
         total_ms += ms; total_checks += hc; total_vios += hv;
         HIP_CHECK(hipFree(d_v)); HIP_CHECK(hipFree(d_e)); HIP_CHECK(hipFree(d_off));
         HIP_CHECK(hipFree(d_ce)); HIP_CHECK(hipFree(d_vios)); HIP_CHECK(hipFree(d_chk));
     }
 
+    if (loaded_pairs == 0) {
+        fprintf(stderr, "ERROR: No matching via/metal pairs found in %s & %s (fail-closed)!\n",
+                vdir.c_str(), edir.c_str());
+        return 1;
+    }
+
     printf("==============================================================================\n");
-    printf("  TOTAL: 9 Cross-Layer Rules | %llu 3D checks | Vios=%u | %.2f ms!\n",
-           (unsigned long long)total_checks, total_vios, total_ms);
-    printf("  KLAYOUT ENCLOSURE PARITY VERDICT: %s\n", total_vios == 0 ? "0 == 0 EXACT CLEAN MATCH!" : "VIOLATIONS FOUND!");
+    printf("  TOTAL (%d/9 rules): %llu 3D checks | Vios=%u | %.2f ms!\n",
+           loaded_pairs, (unsigned long long)total_checks, total_vios, total_ms);
+    printf("  VERDICT: %s\n", total_vios == 0 ? "CLEAN (0 ENCLOSURE/FLOATING-VIA VIOLATIONS)" : "VIOLATIONS FOUND!");
     printf("==============================================================================\n");
     return total_vios == 0 ? 0 : 2;
 }

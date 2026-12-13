@@ -31,13 +31,6 @@
 #include <chrono>
 #include <algorithm>
 
-#define HIP_CHECK(call) do { \
-    hipError_t err = (call); \
-    if (err != hipSuccess) { \
-        fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)err, hipGetErrorString(err), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-} while (0)
 
 enum GateOp : uint32_t {
     OP_CONST0=0, OP_CONST1=1, OP_BUF=2, OP_INV=3,

@@ -20,7 +20,15 @@ import struct
 import sys
 
 LAYER_MAP = {"Metal1": 0, "Metal2": 1, "Metal3": 2, "Metal4": 3, "Metal5": 4}
-OUT_PINS = {"Z", "ZN", "Q", "QN", "CO", "S", "Y", "PAD", "PAD2CORE"}
+# NOTE: 'S' is SUM output ONLY on adder cells (__addf_, __addh_), NOT on mux cells where 'S' is select gate input!
+OUT_PINS = {"Z", "ZN", "Q", "QN", "CO", "Y", "PAD", "PAD2CORE"}
+
+def is_output_pin(cell, pn):
+    if pn in OUT_PINS:
+        return True
+    if pn == "S" and ("__addf_" in cell or "__addh_" in cell):
+        return True
+    return False
 
 
 def parse_spice_um(v):
@@ -100,7 +108,7 @@ def main():
                 if is_diode:
                     net_flags[net] = net_flags.get(net, 0) | 1
                     net_diff[net] = net_diff.get(net, 0.0) + 1.50 # GF180MCU antenna cell diode diffusion ~1.5 um^2
-                elif pn in OUT_PINS:
+                elif is_output_pin(cell, pn):
                     net_flags[net] = net_flags.get(net, 0) | 2
                     net_diff[net] = net_diff.get(net, 0.0) + 0.85 # standard cell output drain diffusion
                 else:
@@ -108,12 +116,14 @@ def main():
                     net_gate[net] = net_gate.get(net, 0.0) + ga
 
     # 2. Scan chip_top.def for exact per-net Metal1..Metal5 segment lengths
+    # Persists (px, py) and layer across multi-line DEF routes and supports 3-value extension points ( x y ext )!
     dbu = 1000.0
     in_nets = False
     cur_net = None
     cur_l = -1
+    px = py = None
     net_len = {}
-    pt_re = re.compile(r"\(\s*(-?\d+|\*)\s+(-?\d+|\*)\s*\)")
+    tok_re = re.compile(r"\bNEW\b|\bROUTED\b|\bMetal[1-5]\b|\(\s*(-?\d+|\*)\s+(-?\d+|\*)(?:\s+-?\d+)?\s*\)|;")
 
     with open(os.path.join(final_dir, "def/chip_top.def")) as f:
         for line in f:
@@ -131,26 +141,26 @@ def main():
                     if cur_net not in net_len:
                         net_len[cur_net] = [0.0, 0.0, 0.0, 0.0, 0.0]
                     cur_l = -1
-                    continue
-                if cur_net is None: continue
-                if "Metal" in s:
-                    for lname, lid in LAYER_MAP.items():
-                        if lname in s:
-                            cur_l = lid; break
-                if cur_l < 0: continue
-                pts = pt_re.findall(s)
-                if len(pts) >= 2:
                     px = py = None
-                    tot = 0.0
-                    for tx, ty in pts:
+                if cur_net is None: continue
+                for m in tok_re.finditer(s):
+                    t = m.group(0)
+                    if t in ("NEW", "ROUTED", ";"):
+                        px = py = None
+                        if t == ";":
+                            cur_l = -1
+                    elif t in LAYER_MAP:
+                        cur_l = LAYER_MAP[t]
+                        px = py = None
+                    elif m.group(1) is not None and cur_l >= 0:
+                        tx, ty = m.group(1), m.group(2)
                         if tx == "*" and px is None: continue
                         if ty == "*" and py is None: continue
                         nx = px if tx == "*" else int(tx) / dbu
                         ny = py if ty == "*" else int(ty) / dbu
                         if px is not None:
-                            tot += abs(nx - px) + abs(ny - py)
+                            net_len[cur_net][cur_l] += abs(nx - px) + abs(ny - py)
                         px, py = nx, ny
-                    net_len[cur_net][cur_l] += tot
 
     all_nets = sorted(net_len.keys())
     with open(out_bin, "wb") as f:

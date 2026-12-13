@@ -19,14 +19,6 @@
 #include <string>
 #include <vector>
 
-#define HIP_CHECK(call) do {                                                \
-    hipError_t _e = (call);                                                 \
-    if (_e != hipSuccess) {                                                 \
-        fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,        \
-                hipGetErrorString(_e));                                     \
-        exit(1);                                                            \
-    }                                                                       \
-} while (0)
 
 // Fast device Philox/SplitMix64 + Box-Muller Gaussian RNG (zero divergence)
 __device__ __forceinline__ uint64_t splitmix64(uint64_t& x) {
@@ -116,10 +108,10 @@ __global__ void k_mc_puf_1m(
     out_puf_nom[die] = nom_bits;
     out_flips[die]   = flip_cnt;
 
-    // Warp-aggregated atomic update for per-pair bit bias (supports both Wave32 RDNA4 & Wave64 CDNA!)
+    // Warp-aggregated atomic update for per-pair bit bias (Volta+ & Wave32/Wave64 safe!)
     for (int p = 0; p < 16; ++p) {
         uint64_t ballot = gpu_ballot((local_ones >> p) & 1u);
-        if ((threadIdx.x & (warpSize - 1)) == 0) {
+        if (gpu_is_active_leader()) {
             atomicAdd(&out_bit_ones[p], __popcll(ballot));
         }
     }

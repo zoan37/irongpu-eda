@@ -25,13 +25,6 @@
 #include <vector>
 #include <chrono>
 
-#define HIP_CHECK(call) do { \
-    hipError_t err = (call); \
-    if (err != hipSuccess) { \
-        fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)err, hipGetErrorString(err), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-} while (0)
 
 // Each GPU thread simulates 1,000 chip-years (10,000 threads = 10,000,000 chip-years!)
 __global__ void k_rad_mc(

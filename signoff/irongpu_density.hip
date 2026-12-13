@@ -4,17 +4,13 @@
 //
 // Reads exact merged polygon boundary edges (IGED0001 from extract_gds_edges.py)
 // and computes ZERO-OVERLAP, ZERO-ALIASING exact fractional area in every
-// 1 um x 1 um pixel on the die via Green's Theorem / horizontal-edge scanline
-// integration:
-//   - Bottom edge (dir=0, +X, material starts going UP):
-//       pixel(x, iy) += +ox * (1 - fy_frac),   col_slope(x, iy+1) += +ox
-//   - Top edge    (dir=2, -X, material ends going UP):
-//       pixel(x, iy) += -ox * (1 - fy_frac),   col_slope(x, iy+1) += -ox
-//   - Exact vertical prefix-sum of col_slope + pixel_frac = EXACT area in every
-//     1 um x 1 um pixel (handles arbitrary concave polygons + holes with ZERO
-//     overlap error!), followed by 2D Integral Image for O(1) sliding windows!
-//
-// Matches authoritative CPU KLayout Density (280.4 s) to < 0.01% in ~15 ms!
+// 1 um x 1 um pixel on the die via Green's Theorem scanline integration:
+//   - Handles horizontal AND diagonal/45-deg edges via exact per-pixel
+//     trapezoid splitting (zero scanline leakage on diamonds or chamfers!)
+//   - Block-reduced exact analytical Shoelace global area (no atomic bottleneck)
+//   - Enforces BOTH global AND 400x400 um sliding-window bounds (including
+//     far-edge aligned windows covering the right/top die margins!)
+//   - Safely handles small synthetic dies (< 400 um) and fails closed on empty dirs.
 // ============================================================================
 #include "gpu_compat.h"
 #include <cstdio>
@@ -36,24 +32,25 @@ struct Edge {
 
 struct DensitySpec {
     const char* name;
-    float min_global_pct; // Official GF180MCU (gf180mcuD) foundry rules!
+    float min_global_pct;
+    float max_global_pct;
     float min_win_pct;
     float max_win_pct;
 };
 
 static const int NUM_DENS = 7;
 static const DensitySpec GF180_DENS[NUM_DENS] = {
-    {"COMP",   20.0f, 15.0f, 85.0f},
-    {"Poly2",  14.0f, 10.0f, 80.0f},
-    {"Metal1", 30.0f, 15.0f, 85.0f},
-    {"Metal2", 30.0f, 15.0f, 85.0f},
-    {"Metal3", 30.0f, 15.0f, 85.0f},
-    {"Metal4", 30.0f, 15.0f, 85.0f},
-    {"Metal5", 30.0f, 15.0f, 85.0f},
+    {"COMP",   20.0f, 80.0f,  0.0f, 95.0f},
+    {"Poly2",  14.0f, 80.0f,  0.0f, 95.0f},
+    {"Metal1", 30.0f, 85.0f,  5.0f, 95.0f},
+    {"Metal2", 30.0f, 85.0f,  5.0f, 95.0f},
+    {"Metal3", 30.0f, 85.0f,  5.0f, 95.0f},
+    {"Metal4", 30.0f, 85.0f,  5.0f, 95.0f},
+    {"Metal5", 30.0f, 85.0f,  5.0f, 95.0f},
 };
 
-// Kernel 1: Exact Green's-Theorem horizontal-edge rasterization into pixel_frac & col_delta
-// Also computes exact analytical Green's-Theorem polygon area (-sum(y * (x1 - x0))) in nm^2!
+// Kernel 1: Exact Green's-Theorem edge rasterization (horizontal + diagonal trapezoids!)
+// + block-reduced analytical Shoelace area!
 __global__ void greens_edges_kernel(
     const Edge* __restrict__ edges,
     uint32_t n_edges,
@@ -61,49 +58,87 @@ __global__ void greens_edges_kernel(
     int W, int H,
     float* __restrict__ pixel_frac, // [H * W]
     float* __restrict__ col_delta,  // [(H+1) * W]
-    double* __restrict__ out_exact_area_um2
+    double* __restrict__ block_areas
 ) {
+    __shared__ double s_area[256];
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_edges) return;
-    Edge e = edges[i];
+    double shoelace = 0.0;
 
-    // Exact analytical Green's theorem area contribution for ALL edges (incl. 45-deg sealring chamfers!):
-    // Shoelace formula: 0.5 * sum(x0*y1 - x1*y0) in um^2 (exact to 15 digits!)
-    double ax0 = (double)(e.x0 - dx0) * 1e-3;
-    double ay0 = (double)(e.y0 - dy0) * 1e-3;
-    double ax1 = (double)(e.x1 - dx0) * 1e-3;
-    double ay1 = (double)(e.y1 - dy0) * 1e-3;
-    double shoelace = 0.5 * (ax0 * ay1 - ax1 * ay0);
-    if (shoelace != 0.0) {
-        atomicAdd(out_exact_area_um2, shoelace);
+    if (i < n_edges) {
+        Edge e = edges[i];
+        double ax0 = (double)((int64_t)e.x0 - dx0) * 1e-3;
+        double ay0 = (double)((int64_t)e.y0 - dy0) * 1e-3;
+        double ax1 = (double)((int64_t)e.x1 - dx0) * 1e-3;
+        double ay1 = (double)((int64_t)e.y1 - dy0) * 1e-3;
+        shoelace = 0.5 * (ax0 * ay1 - ax1 * ay0);
+
+        // Any edge with non-zero X-span contributes exact signed trapezoid area!
+        if (e.x0 != e.x1) {
+            float sgn = (e.x1 > e.x0) ? 1.0f : -1.0f;
+            double sx0 = (e.x1 > e.x0) ? ax0 : ax1;
+            double sy0 = (e.x1 > e.x0) ? ay0 : ay1;
+            double sx1 = (e.x1 > e.x0) ? ax1 : ax0;
+            double sy1 = (e.x1 > e.x0) ? ay1 : ay0;
+
+            int ix0 = max(0, (int)floor(sx0));
+            int ix1 = min(W - 1, (int)floor(sx1));
+            double inv_dx = 1.0 / (sx1 - sx0);
+
+            for (int x = ix0; x <= ix1; ++x) {
+                double xa = fmax((double)x, sx0);
+                double xb = fmin((double)(x + 1), sx1);
+                double ox = xb - xa;
+                if (ox <= 1e-12) continue;
+
+                if (e.y0 == e.y1) {
+                    int iy = (int)floor(sy0);
+                    float frac_up = (float)((double)(iy + 1) - sy0);
+                    if (iy >= 0 && iy < H) {
+                        atomicAdd(&pixel_frac[(size_t)iy * (size_t)W + (size_t)x], sgn * (float)ox * frac_up);
+                    }
+                    int iy_next = iy + 1;
+                    if (iy_next >= 0 && iy_next <= H) {
+                        atomicAdd(&col_delta[(size_t)iy_next * (size_t)W + (size_t)x], sgn * (float)ox);
+                    }
+                } else {
+                    // Exact diagonal trapezoid splitting across integer Y pixel boundaries
+                    double ya = sy0 + (sy1 - sy0) * ((xa - sx0) * inv_dx);
+                    double yb = sy0 + (sy1 - sy0) * ((xb - sx0) * inv_dx);
+                    double ylo = fmin(ya, yb), yhi = fmax(ya, yb);
+                    int iy0 = (int)floor(ylo);
+                    int iy1 = (int)floor(yhi);
+                    double inv_dy = (yb != ya) ? (1.0 / (yb - ya)) : 0.0;
+
+                    for (int iy = iy0; iy <= iy1; ++iy) {
+                        double cy0 = fmax((double)iy, ylo);
+                        double cy1 = fmin((double)(iy + 1), yhi);
+                        if (cy1 <= cy0 && iy0 != iy1) continue;
+                        double sub_ox = (iy0 == iy1) ? ox : (ox * (cy1 - cy0) * fabs(inv_dy));
+                        if (sub_ox <= 1e-12) continue;
+                        double ymid = 0.5 * (cy0 + cy1);
+                        float frac_up = (float)((double)(iy + 1) - ymid);
+                        if (iy >= 0 && iy < H) {
+                            atomicAdd(&pixel_frac[(size_t)iy * (size_t)W + (size_t)x], sgn * (float)sub_ox * frac_up);
+                        }
+                        int iy_next = iy + 1;
+                        if (iy_next >= 0 && iy_next <= H) {
+                            atomicAdd(&col_delta[(size_t)iy_next * (size_t)W + (size_t)x], sgn * (float)sub_ox);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // Horizontal scanline contribution for exact 1 um x 1 um density grid
-    if (e.dir != 0 && e.dir != 2) return;
-    float sgn = (e.dir == 0) ? 1.0f : -1.0f;
-    float fx0 = (float)(min(e.x0, e.x1) - dx0) * 1e-3f;
-    float fx1 = (float)(max(e.x0, e.x1) - dx0) * 1e-3f;
-    float fy  = (float)(e.y0 - dy0) * 1e-3f;
-
-    int iy = (int)floorf(fy);
-    float frac_up = (float)(iy + 1) - fy; // fraction of pixel iy ABOVE the horizontal edge!
-    int ix0 = max(0, (int)floorf(fx0));
-    int ix1 = min(W - 1, (int)floorf(fx1));
-
-    for (int x = ix0; x <= ix1; ++x) {
-        float ox = fminf((float)(x + 1), fx1) - fmaxf((float)x, fx0);
-        if (ox <= 0.0f) continue;
-        if (iy >= 0 && iy < H) {
-            atomicAdd(&pixel_frac[(size_t)iy * (size_t)W + (size_t)x], sgn * ox * frac_up);
-        }
-        int iy_next = iy + 1;
-        if (iy_next >= 0 && iy_next <= H) {
-            atomicAdd(&col_delta[(size_t)iy_next * (size_t)W + (size_t)x], sgn * ox);
-        }
+    s_area[threadIdx.x] = shoelace;
+    __syncthreads();
+    for (uint32_t stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s_area[threadIdx.x] += s_area[threadIdx.x + stride];
+        __syncthreads();
     }
+    if (threadIdx.x == 0) block_areas[blockIdx.x] = s_area[0];
 }
 
-// Kernel 2: Integrate col_delta vertically + add pixel_frac -> exact area [0..1 um^2] per 1x1 um pixel!
 __global__ void integrate_cols_kernel(
     const float* __restrict__ col_delta,
     const float* __restrict__ pixel_frac,
@@ -117,7 +152,6 @@ __global__ void integrate_cols_kernel(
         size_t idx = (size_t)y * (size_t)W + (size_t)x;
         active += (double)col_delta[idx];
         double area = active + (double)pixel_frac[idx];
-        // Clamp tiny float rounding noise to [0, 1]
         if (area < 0.0) area = 0.0;
         if (area > 1.0) area = 1.0;
         grid[idx] = (float)area;
@@ -141,11 +175,11 @@ __global__ void prefix_cols_kernel(double* __restrict__ sat, int W, int H) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x > W) return;
     double acc = 0.0;
-    int stride = W + 1;
+    size_t stride = (size_t)(W + 1);
     sat[(size_t)x] = 0.0;
     for (int y = 1; y <= H; ++y) {
-        acc += sat[(size_t)y * (size_t)stride + (size_t)x];
-        sat[(size_t)y * (size_t)stride + (size_t)x] = acc;
+        acc += sat[(size_t)y * stride + (size_t)x];
+        sat[(size_t)y * stride + (size_t)x] = acc;
     }
 }
 
@@ -156,13 +190,17 @@ __global__ void eval_windows_kernel(
     int wx = blockIdx.x * blockDim.x + threadIdx.x;
     int wy = blockIdx.y * blockDim.y + threadIdx.y;
     if (wx >= nx || wy >= ny) return;
-    int x0 = wx * step_um, y0 = wy * step_um;
-    int x1 = min(W, x0 + win_um), y1 = min(H, y0 + win_um);
-    int stride = W + 1;
-    double area = sat[(size_t)y1 * stride + x1] - sat[(size_t)y0 * stride + x1]
-                - sat[(size_t)y1 * stride + x0] + sat[(size_t)y0 * stride + x0];
+    int eff_w = min(W, win_um);
+    int eff_h = min(H, win_um);
+    int x0 = (wx == nx - 1 && W > eff_w) ? (W - eff_w) : (wx * step_um);
+    int y0 = (wy == ny - 1 && H > eff_h) ? (H - eff_h) : (wy * step_um);
+    int x1 = min(W, x0 + eff_w);
+    int y1 = min(H, y0 + eff_h);
+    size_t stride = (size_t)(W + 1);
+    double area = sat[(size_t)y1 * stride + (size_t)x1] - sat[(size_t)y0 * stride + (size_t)x1]
+                - sat[(size_t)y1 * stride + (size_t)x0] + sat[(size_t)y0 * stride + (size_t)x0];
     double warea = (double)(x1 - x0) * (double)(y1 - y0);
-    out_pcts[wy * nx + wx] = (warea > 0.0) ? (float)(100.0 * area / warea) : 0.0f;
+    out_pcts[(size_t)wy * (size_t)nx + (size_t)wx] = (warea > 0.0) ? (float)(100.0 * area / warea) : 0.0f;
 }
 
 int main(int argc, char** argv) {
@@ -171,18 +209,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string dir = argv[1];
-    int gpu_id = (argc >= 3) ? atoi(argv[2]) : 0;
-    HIP_CHECK(hipSetDevice(gpu_id));
+    int gpu_id = gpu_select_device((argc >= 3) ? atoi(argv[2]) : 0);
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
     printf("==============================================================================\n");
-    printf("  IronGPU-Density v2: EXACT GREEN'S-THEOREM GPU CMP DENSITY (0.00%% OVERLAP!)\n");
+    printf("  IronGPU-Density v2: EXACT GREEN'S-THEOREM GPU CMP DENSITY (DIAG-SAFE)\n");
     printf("  Device %d: %s\n", gpu_id, prop.name);
     printf("==============================================================================\n");
 
     double total_ms = 0.0;
     int fails = 0;
+    int loaded_layers = 0;
 
     for (int li = 0; li < NUM_DENS; ++li) {
         const DensitySpec& S = GF180_DENS[li];
@@ -198,71 +236,96 @@ int main(int argc, char** argv) {
             fread(&dx0, 4, 1, f) != 1 || fread(&dy0, 4, 1, f) != 1 ||
             fread(&dx1, 4, 1, f) != 1 || fread(&dy1, 4, 1, f) != 1) { fclose(f); return 1; }
         std::vector<Edge> edges(n_edges);
-        if (fread(edges.data(), sizeof(Edge), n_edges, f) != n_edges) { fclose(f); return 1; }
+        if (n_edges > 0 && fread(edges.data(), sizeof(Edge), n_edges, f) != n_edges) { fclose(f); return 1; }
         fclose(f);
+        loaded_layers++;
 
-        int W = (dx1 - dx0 + 999) / 1000;
-        int H = (dy1 - dy0 + 999) / 1000;
-        double exact_die_area = ((double)(dx1 - dx0) * 1e-3) * ((double)(dy1 - dy0) * 1e-3);
+        int64_t W64 = ((int64_t)dx1 - dx0 + 999) / 1000;
+        int64_t H64 = ((int64_t)dy1 - dy0 + 999) / 1000;
+        if (W64 <= 0 || H64 <= 0) { fprintf(stderr, "Invalid die bbox in %s\n", path.c_str()); return 1; }
+        int W = (int)W64, H = (int)H64;
+        double exact_die_area = ((double)((int64_t)dx1 - dx0) * 1e-3) * ((double)((int64_t)dy1 - dy0) * 1e-3);
+
+        if (n_edges == 0) {
+            fails++;
+            printf("  %-6s | Exact Global=  0.0000%% (>=%.0f%% FAIL) | 0 edges\n", S.name, S.min_global_pct);
+            continue;
+        }
+
+        int win_um = 400, step_um = 200;
+        int nx = (W <= win_um) ? 1 : ((W - win_um + step_um - 1) / step_um + 1);
+        int ny = (H <= win_um) ? 1 : ((H - win_um + step_um - 1) / step_um + 1);
+        uint32_t n_blocks = (n_edges + 255) / 256;
 
         Edge* d_edges = nullptr;
         float *d_pf = nullptr, *d_cd = nullptr, *d_grid = nullptr, *d_wp = nullptr;
-        double *d_sat = nullptr, *d_area = nullptr;
-        int win_um = 400, step_um = 200; // GF180MCU 400x400 um window, 200 um step!
-        int nx = (W - win_um) / step_um + 1;
-        int ny = (H - win_um) / step_um + 1;
+        double *d_sat = nullptr, *d_ba = nullptr;
 
         HIP_CHECK(hipMalloc(&d_edges, edges.size() * sizeof(Edge)));
-        HIP_CHECK(hipMalloc(&d_pf, (size_t)W * H * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_cd, (size_t)W * (H + 1) * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_grid, (size_t)W * H * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_sat, (size_t)(W + 1) * (H + 1) * sizeof(double)));
-        HIP_CHECK(hipMalloc(&d_wp, (size_t)nx * ny * sizeof(float)));
-        HIP_CHECK(hipMalloc(&d_area, sizeof(double)));
+        HIP_CHECK(hipMalloc(&d_pf, (size_t)W * (size_t)H * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_cd, (size_t)W * (size_t)(H + 1) * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_grid, (size_t)W * (size_t)H * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_sat, (size_t)(W + 1) * (size_t)(H + 1) * sizeof(double)));
+        HIP_CHECK(hipMalloc(&d_wp, (size_t)nx * (size_t)ny * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_ba, (size_t)n_blocks * sizeof(double)));
 
         HIP_CHECK(hipMemcpy(d_edges, edges.data(), edges.size() * sizeof(Edge), hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemset(d_pf, 0, (size_t)W * H * sizeof(float)));
-        HIP_CHECK(hipMemset(d_cd, 0, (size_t)W * (H + 1) * sizeof(float)));
-        HIP_CHECK(hipMemset(d_area, 0, sizeof(double)));
+        HIP_CHECK(hipMemset(d_pf, 0, (size_t)W * (size_t)H * sizeof(float)));
+        HIP_CHECK(hipMemset(d_cd, 0, (size_t)W * (size_t)(H + 1) * sizeof(float)));
 
         HIP_CHECK(hipDeviceSynchronize());
         auto t0 = std::chrono::high_resolution_clock::now();
-        hipLaunchKernelGGL(greens_edges_kernel, dim3((n_edges + 255) / 256), dim3(256), 0, 0,
-                           d_edges, n_edges, dx0, dy0, W, H, d_pf, d_cd, d_area);
+        hipLaunchKernelGGL(greens_edges_kernel, dim3(n_blocks), dim3(256), 0, 0,
+                           d_edges, n_edges, dx0, dy0, W, H, d_pf, d_cd, d_ba);
+        HIP_CHECK_LAUNCH();
         hipLaunchKernelGGL(integrate_cols_kernel, dim3((W + 255) / 256), dim3(256), 0, 0,
                            d_cd, d_pf, d_grid, W, H);
+        HIP_CHECK_LAUNCH();
         hipLaunchKernelGGL(prefix_rows_kernel, dim3((H + 255) / 256), dim3(256), 0, 0,
                            d_grid, d_sat, W, H);
+        HIP_CHECK_LAUNCH();
         hipLaunchKernelGGL(prefix_cols_kernel, dim3((W + 1 + 255) / 256), dim3(256), 0, 0,
                            d_sat, W, H);
+        HIP_CHECK_LAUNCH();
         dim3 blk(16, 16), grd((nx + 15) / 16, (ny + 15) / 16);
         hipLaunchKernelGGL(eval_windows_kernel, grd, blk, 0, 0,
                            d_sat, W, H, win_um, step_um, d_wp, nx, ny);
+        HIP_CHECK_LAUNCH();
         HIP_CHECK(hipDeviceSynchronize());
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
+        std::vector<double> h_ba(n_blocks);
+        HIP_CHECK(hipMemcpy(h_ba.data(), d_ba, (size_t)n_blocks * sizeof(double), hipMemcpyDeviceToHost));
         double h_exact_area = 0.0;
-        HIP_CHECK(hipMemcpy(&h_exact_area, d_area, sizeof(double), hipMemcpyDeviceToHost));
+        for (double v : h_ba) h_exact_area += v;
         double exact_pct = 100.0 * h_exact_area / exact_die_area;
 
-        std::vector<float> h_wp((size_t)nx * ny);
+        std::vector<float> h_wp((size_t)nx * (size_t)ny);
         HIP_CHECK(hipMemcpy(h_wp.data(), d_wp, h_wp.size() * sizeof(float), hipMemcpyDeviceToHost));
         float min_w = 100.0f, max_w = 0.0f;
         for (float v : h_wp) { if (v < min_w) min_w = v; if (v > max_w) max_w = v; }
 
-        bool ok = (exact_pct >= S.min_global_pct);
+        bool ok_glob = (exact_pct >= S.min_global_pct && exact_pct <= S.max_global_pct);
+        bool ok_win  = (min_w >= S.min_win_pct && max_w <= S.max_win_pct);
+        bool ok = ok_glob && ok_win;
         if (!ok) fails++;
-        printf("  %-6s | Exact Global=%8.4f%% (>=%.0f%% %s) | 400x400um (%3d wins): %5.2f%%..%5.2f%% | %5.2f ms\n",
-               S.name, exact_pct, S.min_global_pct, ok ? "PASS" : "FAIL", nx * ny, min_w, max_w, ms);
+        printf("  %-6s | Exact Global=%8.4f%% ([%.0f..%.0f]%% %s) | 400x400um (%3d wins): %5.2f%%..%5.2f%% ([%.0f..%.0f]%%) | %5.2f ms\n",
+               S.name, exact_pct, S.min_global_pct, S.max_global_pct, ok ? "PASS" : "FAIL",
+               nx * ny, min_w, max_w, S.min_win_pct, S.max_win_pct, ms);
 
         total_ms += ms;
         HIP_CHECK(hipFree(d_edges)); HIP_CHECK(hipFree(d_pf)); HIP_CHECK(hipFree(d_cd));
-        HIP_CHECK(hipFree(d_grid)); HIP_CHECK(hipFree(d_sat)); HIP_CHECK(hipFree(d_wp)); HIP_CHECK(hipFree(d_area));
+        HIP_CHECK(hipFree(d_grid)); HIP_CHECK(hipFree(d_sat)); HIP_CHECK(hipFree(d_wp)); HIP_CHECK(hipFree(d_ba));
+    }
+
+    if (loaded_layers == 0) {
+        fprintf(stderr, "ERROR: No density *_edges.bin files found in %s (fail-closed)!\n", dir.c_str());
+        return 1;
     }
 
     printf("==============================================================================\n");
-    printf("  TOTAL GPU DENSITY TIME: %.2f ms (vs 280,363 ms CPU KLayout -> ~%.0fx!) | Verdict: %s\n",
-           total_ms, 280363.0 / total_ms, fails == 0 ? "ALL 7/7 PASS!" : "FAIL");
+    printf("  TOTAL GPU DENSITY TIME (%d/7 layers): %.2f ms | Verdict: %s\n",
+           loaded_layers, total_ms, fails == 0 ? "ALL LOADED LAYERS PASS!" : "DENSITY FAIL");
     printf("==============================================================================\n");
     return fails == 0 ? 0 : 1;
 }

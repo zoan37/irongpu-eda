@@ -30,14 +30,6 @@
 #include <chrono>
 #include <algorithm>
 
-#define HIP_CHECK(call) do { \
-    hipError_t err = (call); \
-    if (err != hipSuccess) { \
-        fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)err, hipGetErrorString(err), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-} while (0)
-
 // Red-Black SOR step for 2D anisotropic resistive power mesh:
 //   gx*(V[y,x-1]+V[y,x+1]) + gy*(V[y-1,x]+V[y+1,x]) - (2*gx+2*gy)*V[y,x] = I_load[y,x]
 // Dirichlet boundary V = VDD_NOM along the dual 25 um perimeter power ring (border nodes)!
@@ -85,10 +77,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string em_path = argv[1];
-    int gpu_id = (argc > 2) ? atoi(argv[2]) : 1;
-    HIP_CHECK(hipSetDevice(gpu_id));
+    int gpu_id = gpu_select_device((argc > 2) ? atoi(argv[2]) : 0);
+    (void)gpu_id;
 
     std::ifstream jf(em_path);
+    if (!jf.is_open()) { fprintf(stderr, "ERROR: Cannot open %s\n", em_path.c_str()); return 1; }
     std::ostringstream ss; ss << jf.rdbuf();
     std::string js = ss.str();
     auto mean_em = parse_json_array(js, "mean_em");
@@ -129,7 +122,7 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMalloc(&d_I, N * 4));
     HIP_CHECK(hipMalloc(&d_pad, N));
 
-    auto solve_case = [&](const char* name, const std::vector<float>& h_I, const std::vector<uint8_t>& pad_mask, int iters) {
+    auto solve_case = [&](const char* name, const std::vector<float>& h_I, const std::vector<uint8_t>& pad_mask, int iters) -> float {
         std::vector<float> h_V(N, VDD_NOM);
         HIP_CHECK(hipMemcpy(d_V, h_V.data(), N * 4, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_I, h_I.data(), N * 4, hipMemcpyHostToDevice));
@@ -141,7 +134,9 @@ int main(int argc, char** argv) {
         auto t0 = std::chrono::high_resolution_clock::now();
         for (int it = 0; it < iters; ++it) {
             hipLaunchKernelGGL(k_rb_sor, grd, blk, 0, 0, d_V, d_I, d_pad, NX, NY, gx, gy, omega, 0);
+            HIP_CHECK_LAUNCH();
             hipLaunchKernelGGL(k_rb_sor, grd, blk, 0, 0, d_V, d_I, d_pad, NX, NY, gx, gy, omega, 1);
+            HIP_CHECK_LAUNCH();
         }
         HIP_CHECK(hipDeviceSynchronize());
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -159,19 +154,26 @@ int main(int argc, char** argv) {
         float avg_mv   = (float)(vsum / N) * 1000.0f;
         printf("  %-34s | Worst Droop: %6.3f mV (%.3f%% VDD) at (%3d,%3d) | Avg: %6.3f mV | %.2f ms\n",
                name, worst_mv, 100.0f * (VDD_NOM - vmin) / VDD_NOM, min_x, min_y, avg_mv, ms);
+        return worst_mv;
     };
 
     printf("\n==============================================================================\n");
     printf("  IronGPU-IR (Tool #13): GPU 2D POWER-GRID DYNAMIC IR-DROP PDE SOLVER\n");
     printf("==============================================================================\n");
-    printf("  Mesh: 256 x 160 = 40,960 nodes | 3,000 Red-Black SOR PDE iters on AMD R9700\n");
-    solve_case("1. Static Avg Load (11.8 mA)",       h_I_avg,  h_pad, 3000);
-    solve_case("2. 5x Dynamic SHA-256 Surge (59 mA)", h_I_peak, h_pad, 3000);
-    // Stress test: disconnect ENTIRE top edge of VDD ring (simulating severe wirebond failure!)
+    printf("  Mesh: 256 x 160 = 40,960 nodes | 3,000 Red-Black SOR PDE iters\n");
+    float w1 = solve_case("1. Static Avg Load (11.8 mA)",       h_I_avg,  h_pad, 3000);
+    float w2 = solve_case("2. 5x Dynamic SHA-256 Surge (59 mA)", h_I_peak, h_pad, 3000);
     std::vector<uint8_t> h_pad_deg = h_pad;
     for (int x = 1; x < NX - 1; ++x) h_pad_deg[(NY - 1) * NX + x] = 0;
-    solve_case("3. 5x Surge + Open Top VDD Ring",    h_I_peak, h_pad_deg, 3000);
-    printf("  Signoff Limit: <= 165.0 mV (5.0%% of 3.3V) -> ALL 3 CASES >100x SAFETY MARGIN!\n");
+    float w3 = solve_case("3. 5x Surge + Open Top VDD Ring",    h_I_peak, h_pad_deg, 3000);
+
+    const float LIMIT_MV = 165.0f;
+    float worst_all = std::max(w1, std::max(w2, w3));
+    bool pass = (worst_all <= LIMIT_MV);
+    printf("  Signoff Limit: <= %.1f mV (5.0%% of 3.3V) | Worst=%.3f mV -> %s\n",
+           LIMIT_MV, worst_all, pass ? "PASS" : "FAIL (IR-DROP EXCEEDED!)");
     printf("==============================================================================\n");
-    return 0;
+
+    HIP_CHECK(hipFree(d_V)); HIP_CHECK(hipFree(d_I)); HIP_CHECK(hipFree(d_pad));
+    return pass ? 0 : 2;
 }

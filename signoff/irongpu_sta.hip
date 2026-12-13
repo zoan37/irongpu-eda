@@ -16,13 +16,6 @@
 #include <string>
 #include <vector>
 
-#define HIP_CHECK(call) do { \
-    hipError_t e = (call); \
-    if (e != hipSuccess) { \
-        fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__, hipGetErrorString(e)); \
-        exit(1); \
-    } \
-} while (0)
 
 static const char* CORNER_NAMES[6] = {
     "nom_tt_025C_3v30",

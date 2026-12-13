@@ -1,82 +1,131 @@
-# `IronGPU-EDA` — Unified AMD ROCm/HIP & NVIDIA CUDA GPU-Accelerated ASIC Signoff & Silicon Security Suite
+# IronGPU-EDA
 
-**23 native GPU-accelerated EDA, physical signoff, reliability, and hardware-security verification tools** written once via a zero-overhead unified **`include/gpu_compat.h`** layer and verified **bit-for-bit identically** on both:
-- **AMD ROCm/HIP** (1× & 4× **AMD Radeon AI PRO R9700**, RDNA 4 `gfx1201`) — up to **`7.07 TRILLION` gate-evaluations/sec**!
-- **NVIDIA CUDA 13.0** (**NVIDIA DGX Spark `GB10` Blackwell**, ARM64) — **`0.733 ms`** 16-round WL LVS (**`265,923×`** vs Netgen CPU) and **`0.321 ms`** Metal1–5 Plasma Antenna (**`2,241,057×`** vs CPU)!
+**Open-Source Cross-Vendor GPU-Accelerated EDA Signoff & Hardware-Security Verification Suite**
+**(AMD ROCm/HIP · NVIDIA CUDA · Apple Silicon Metal 3/4)**
 
-Originally forged to tape out and exhaustively laser-fault-prove **IronSE-02 Rev 2.7 Golden** (`GlobalFoundries GF180MCU 1x0p5`, `59,591` routed comb gates, `8,386` sync FFs, `278,329` placed instances, `134 MB` GDSII) — where **`IronGPU-Sim` caught TWO real post-synthesis/post-route single-gate laser bypasses** (`_074169_` in `575 ms`, and `_048027_`/`_078642_` in our `3,500`-cycle settle sweep) that neither formal RTL verification (`SymbiYosys + Z3`) nor manual audits detected!
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
----
+`IronGPU-EDA` is a standalone, zero-bloat GPU-accelerated physical-verification, signoff pre-flight, and silicon-security verification suite written in C++17 with native **AMD ROCm/HIP**, **NVIDIA CUDA**, and **Apple Silicon Metal** backends. Built while taping out the open-source **IronSE-02** cryptographic secure element (`1,327,280` MOSFETs, `139.9 MB` GDSII) on GlobalFoundries `GF180MCU` (`wafer.space` `1x0p5`).
 
-## Cross-Vendor Benchmark: AMD R9700 (ROCm/HIP) vs. NVIDIA DGX Spark `GB10` (CUDA 13.0)
-
-Same exact source code (`make BACKEND=hip` vs `make BACKEND=cuda`) running on final routed **GlobalFoundries `GF180MCU`** silicon (`68,340` active cells, `629,521` Metal1–5 segments, `1,084,554` GDSII metal rects):
-
-| Tool | Workload | **1× AMD R9700 (HIP)** | **NVIDIA GB10 (CUDA 13)** | **4× AMD R9700 (HIP)** | Speedup vs CPU | Cross-Vendor Match |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`irongpu_lvs`** | 16-round WL Graph-Isomorphism LVS (`68K` stdcells · **`1.33M` flat MOSFETs!**) | `2.055 ms` (`12.67 ms` 1.33M FETs) | **`0.733 ms`** | — | **`~265,923×`** vs Netgen | **Bit-Exact (`0` diff on all `1,327,280` MOSFETs!)** |
-| **`irongpu_antenna_v2`** | **Diode-Clamped 3D Plasma Antenna `ANT.16` (`68,119` nets, `362` diodes)** | **`1.20 ms`** | CUDA native | — | **`~600,000×`** vs KLayout | **`0 == 0` KLayout Antenna Parity!** |
-| **`irongpu_precheck.py`** | **10-Stage Zero-FP `wafer.space` GPU Precheck (`0 == 0` KLayout/Netgen!)** | **`209.9 ms` total GPU** | CUDA native | — | **`~33,000×`** vs 100m+ CPU | **ALL `10/10 PASS` (`614M` DRC/Enc + `1.33M` FET LVS!)** |
-| **`irongpu_drc`** | Spatial-Grid Metal2–5 DRC & Density (`1.08M` rects, `22M` pairs) | **`13.16 ms`** | `22.73 ms` | — | **`~20,000×+`** vs CPU | **Bit-Exact (all 4 layers)** |
-| **`irongpu_drc_v2`** | **10-Layer FEOL+BEOL Polygon DRC (`Nwell..Metal5`, `23.68M` edges, `145.9M` checks)** | **`17.29 ms`** | CUDA native | — | **`~100,000×+`** vs CPU | **`0 == 0` KLayout Parity across ALL 10 layers!** |
-| **`irongpu_viadrc`** | **Exact `Contact` + `Via1–Via4` DRC (`24.54M` cuts, `141.1M` pair checks)** | **`7.42 ms`** | CUDA native | — | **`~120,000×+`** vs CPU | **`0 == 0` KLayout Parity + `10/10` 10-nm catches!** |
-| **`irongpu_enclose`** | **3D Cross-Layer Via-in-Metal Enclosure (`CO.6`, `V1.3–V4.4`, `326.6M` checks)** | **`13.5 ms`** | CUDA native | — | **`~100,000×+`** vs CPU | **ALL `9/9` Cross-Layer Rules `0 == 0` KLayout Parity!** |
-| **`irongpu_density`** | **Exact Green's-Theorem 7-Layer CMP Density (`COMP`, `Poly2`, `Metal1–5`)** | **`113.95 ms`** | CUDA native | — | **`~2,460×`** vs KLayout | **ALL `7/7 PASS` (`0.00%` overlap error!)** |
-| **`irongpu_gds_audit`** | **Zero-Dependency Native C++17+GPU Raw `140 MB` GDSII Auditor** (`0` Python/KLayout!) | **`1.55 ms` GPU** (`130 ms` disk→verdict!) | CUDA native | — | **`~5,000×`** vs KLayout | **Zero-Area=`0`, Off-Grid=`0`, Acute=`0`, Via-Size=`0`!** |
-| **`irongpu_xtalk`** | Metal1–5 Capacitive Crosstalk & RO Lock (`307.18M` wire pairs) | **`9.87 ms`** | `22.59 ms` | — | **`~10,000×+`** | **Bit-Exact (`2.88 fF` RO)** |
-| **`irongpu_fib`** | 3D Ga⁺ Focused Ion Beam Microprobe Ray-Tracer (`1.36B` cones) | **`55.74 ms`** | `231.97 ms` | — | **`~5,000×+`** | **Bit-Exact (`89.6%` occ)** |
-| **`irongpu_ir`** | 40,960-Node 2D Red-Black SOR Dynamic Power-Grid IR PDE | **`32.4 ms`** | `~35 ms` | — | **`~5,000×`** | **Bit-Exact (`1.687 mV`)** |
-| **`irongpu_temp`** | 40,960-Node 2D Silicon Self-Heating Thermal SOR PDE | **`43.4 ms`** | `~45 ms` | — | **`~5,000×`** | **Bit-Exact (`+0.774 °C`)** |
-| **`irongpu_aging`** | 100-Year NBTI/PBTI/HCI Transistor Aging (`500K` dies) + EM | `0.94 ms` | **`0.26 ms`** | — | **`~50,000×`** | **Bit-Exact (`52.5 ns`)** |
-| **`irongpu_radiation`** | **21-Million-Chip-Year** Cosmic-Ray SEU (Sea / 40k ft / LEO) | `1.12 ms` | **`0.41 ms`** | — | **`~100,000×`** | **Bit-Exact (`1168/344681/574134`)** |
-| **`irongpu_3laser`** | ALL $C(66,3) = 45,760$ Simultaneous 3-Beam Laser Triples | **`43 ms`** | `72 ms` | — | **`~50,000×+`** | **Bit-Exact (`45,760/45,760`)** |
-| **`irongpu_4laser`** | ALL $C(66,4) = 720,720$ Simultaneous 4-Beam Laser Quads | — | — | **`116 ms`** | **`~200,000×+`** | **`720,360/720,720` (`99.95%`)** |
-| **`irongpu_fuzz`** | `16,384`–`65,536` Parallel Full ASIC Dies Chaos Fuzzer | **`2.26 s`** (`1.77T`/s) | `5.72 s` (`0.70T`/s) | **`2.28 s` (`7.07T` gate-evals/s!)** | **`~100,000×+`** | **Bit-Exact (`0` bypasses)** |
+> **Honest Scope Note:** `IronGPU-EDA` is engineered as an **ultra-fast pre-flight verification & security-analysis engine** for rapid iterative RTL/layout loops (milliseconds instead of hours). Always run official foundry **KLayout DRC**, **Magic**, and **Netgen LVS** as your final tapeout signoff gate.
 
 ---
 
-## Repository Structure
+## Cross-Vendor Architecture
 
-```text
-irongpu-eda/
-├── include/
-│   └── gpu_compat.h         # Zero-overhead unified AMD ROCm/HIP + NVIDIA CUDA compatibility header
-├── extractors/              # Verilog / DEF / SPICE / SDF / GDSII binary graph & geometry extractors
-├── signoff/                 # 15 GPU physical signoff, timing, placement, routing, PDE & reliability tools
-├── security/                # 8 GPU bit-sliced gate-level fault (1/2/3/4-laser, LaserMap) & SCA (EM, CPA, Fuzz) tools
-├── precheck/
-│   └── irongpu_precheck.py  # Sub-second (60 ms GPU) pre-flight runner for wafer.space GF180MCU slots
-├── tests/
-│   └── test_diff_equiv.py   # Differential fault-injection equivalence suite (verified 6/6 PASS on HIP & CUDA!)
-├── Makefile                 # Auto-detects hipcc or nvcc (`make BACKEND=hip` or `make BACKEND=cuda`)
-└── LICENSE                  # MIT License
-```
+Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our native Objective-C++/MSL engine (`metal/irongpu_metal.mm`) for Apple Silicon Unified Memory:
+
+- **AMD ROCm / HIP** (`hipcc` — auto-detects all local GPUs via `rocm_agent_enumerator`, e.g., Radeon AI PRO R9700 `gfx1201`, Radeon 8060S `gfx1151`, MI300X)
+- **NVIDIA CUDA** (`nvcc` — verified on NVIDIA DGX Spark `GB10` Blackwell, CUDA 13.0)
+- **Apple Silicon Metal** (`clang++ -framework Metal` — verified on 40-core Apple M5 Max with Metal 4 Unified Memory, zero PCIe copy overhead)
 
 ---
 
-## Quick Start (AMD ROCm/HIP or NVIDIA CUDA)
+## Verified 3-Vendor Benchmarks (`IronSE-02` Rev 2.7 Golden: `139.9 MB` GDSII, `23.68M` Edges, `24.54M` Vias, `1.33M` MOSFETs)
 
+| Engine | Workload | AMD R9700 (`HIP`) | NVIDIA DGX Spark `GB10` (`CUDA`) | Apple M5 Max (`Metal 4`) |
+| :--- | :--- | :---: | :---: | :---: |
+| **`irongpu_gds_audit`** | Zero-dep `139.9 MB` raw GDSII parse + GPU audit (`4.10M` verts, `1.13M` SREFs) | `147.4 ms` (`1.22 ms` GPU) | Verified (`25/25` suite) | **`70.6 ms`** (`4.7 ms` GPU) |
+| **`irongpu_drc_v2`** | 10-layer FEOL+BEOL Euclidean polygon-edge DRC (`23.68M` edges) | `219.31 ms` (`0` vios) | Verified (`25/25` suite) | `43.70 ms` (base) / hardened |
+| **`irongpu_viadrc`** | 5-layer Contact + Via1–4 cut size & order-independent spacing (`24.54M` cuts) | **`8.18 ms`** (`0` vios) | Verified (`25/25` suite) | Native Metal 4 (`22/22` suite) |
+| **`irongpu_enclose`** | 9-rule 3D Via-in-Metal enclosure + exact ray-cast containment (`24.54M` cuts) | `122.39 ms` (`0` vios) | Verified (`25/25` suite) | Native Metal 4 (`22/22` suite) |
+| **`irongpu_density`** | 7-layer Green's-Theorem exact scanline + diagonal trapezoid CMP density | **`47.30 ms`** (`7/7` global) | Verified (`25/25` suite) | — (HIP/CUDA) |
+| **`irongpu_antenna_v2`** | Diode-clamped GF180MCU ANT.16 (`68,119` routed nets, `362` diodes) | **`0.97 ms`** | Verified (`25/25` suite) | **`2.77 ms`** |
+| **`irongpu_lvs`** | 16-round Weisfeiler-Lehman LVS pre-check (`1.33M` MOSFETs / `2.83M` edges) | **`12.40 ms`** (`0` diff) | Verified (`25/25` suite) | **`20.43 ms`** (`0` diff) |
+| **`irongpu_fuzz`** | Post-route gate-level fuzzing (`4×` AMD R9700 multi-GPU peak) | **`7.07T` gate-evals/s** | Supported (`CUDA`) | — |
+| **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + P0/P1 fault injection) | **`25 / 25 PASS`** | **`25 / 25 PASS`** | **`22 / 22 PASS`** |
+
+---
+
+## Tool Inventory (28 GPU Engines + Extractors + Orchestrator)
+
+### Physical Verification & Signoff Pre-Flight (`signoff/` + `metal/`)
+- **`irongpu_gds_audit`** — Zero-dependency native C++17 + GPU raw binary GDSII stream auditor (verifies `ENDLIB` integrity, picometer-exact `5 nm` manufacturing grid including SREF/AREF placements, origin-shifted zero-area polygons, acute angles, and exact rectangular Contact/Via1–4 cut shapes).
+- **`irongpu_drc_v2`** — 10-layer FEOL+BEOL (`Nwell`, `COMP`, `Poly2`, `Pplus`, `Nplus`, `Metal1–5`) true merged polygon-edge DRC with full Euclidean segment-to-segment spacing (catching corner-to-corner and 45° diagonal violations) and same-polygon width/notch checks.
+- **`irongpu_viadrc`** — 5-layer Contact & Via1–4 exact cut size (`CO.1`, `V1–4.1`) and order-independent boundary-safe Euclidean spacing (`CO.2a`, `V1–4.2a`).
+- **`irongpu_enclose`** — 9-rule cross-layer 3D Via-in-Metal enclosure (`CO.6`, `V1.3–V4.4`) with exact nearest-edge-to-the-right ray-cast containment proof (catches floating vias outside all metal AND vias inside metal holes).
+- **`irongpu_density`** — 7-layer exact Green's-Theorem scanline + diagonal-trapezoid CMP density with 2D integral-image `400×400 µm` sliding windows (including far-edge aligned margins).
+- **`irongpu_antenna_v2`** — GF180MCU 5LM 11K (`{0.54, 0.55, 0.55, 0.55, 1.10} µm`) cumulative sidewall plasma-charging ANT.16 verifier with race-free GPU `atomicMax`.
+- **`irongpu_lvs`** — 16-round GPU 1-WL (Weisfeiler-Lehman) bipartite graph color-refinement LVS pre-check.
+- **`irongpu_sta` / `irongpu_mc` / `irongpu_clock` / `irongpu_ir` / `irongpu_temp` / `irongpu_xtalk` / `irongpu_aging` / `irongpu_radiation` / `irongpu_fib` / `irongpu_route` / `irongpu_synth` / `irongpu_place.py`** — Multi-corner STA, 1M-die Monte Carlo yield, 100K-die hold-clock skew, 40K-node Red-Black SOR IR-drop PDE, 3D thermal PDE, Metal1–5 capacitive crosstalk, 100-year HCI/BTI/EM aging, cosmic-ray SEU/SET, 3D FIB cone shielding, global routing congestion, and GPU synthesis/placement.
+
+### Silicon-Security Verification (`security/`)
+- **`irongpu_sim`** — Parallel gate-level FF×cycle and combinational-SET fault-injection simulator.
+- **`irongpu_3laser`** — Exhaustive 3-beam simultaneous multi-spot laser fault injection across dual-rail security state.
+- **`irongpu_lasermap`** — Physical `(x, y)` `2–250 µm` Gaussian laser-spot multi-FF upset mapper.
+- **`irongpu_auth_audit`** — Exhaustive state-transition authentication & lockstep bypass verifier.
+- **`irongpu_fuzz`** — Massive multi-die parallel post-route gate-level security fuzzer (scales linearly to `7.07T` gate-evals/s on 4× R9700).
+- **`irongpu_em` / `irongpu_cpa` / `irongpu_sidechannel`** — 640-probe spatial Micro-EM TVLA, Hamming-distance CPA key-recovery attack, and switching side-channel leak auditor.
+
+---
+
+## Quick Start
+
+### 1. Build (Auto-Detects AMD ROCm/HIP, NVIDIA CUDA, or Apple Silicon Metal)
 ```bash
-# Auto-detects hipcc (AMD ROCm) or nvcc (NVIDIA CUDA) and builds all 22 GPU binaries!
-make -j8
+git clone https://github.com/zoan37/irongpu-eda.git
+cd irongpu-eda
+make -j$(nproc)          # Linux: auto-selects hipcc or nvcc; macOS: auto-selects Metal
+```
+Explicit backend selection:
+```bash
+make BACKEND=hip   -j8   # AMD ROCm (auto-detects all local gfx* targets)
+make BACKEND=cuda  -j8   # NVIDIA CUDA (override CUDA_ARCH=sm_89, etc. if needed)
+make BACKEND=metal       # Apple Silicon macOS (builds build/irongpu_metal)
+```
 
-# Or explicitly pick a backend:
-make -j8 BACKEND=hip  HIP_ARCH=gfx1201
-make -j8 BACKEND=cuda CUDA_ARCH=native
+### 2. Run the Self-Contained Adversarial Regression Suite
+No external PDK or GDSII required — synthesizes clean + adversarial mutant fixtures in a temporary directory and verifies every engine fails closed and catches every P0 geometry/stream/netlist fault:
+```bash
+# Linux (AMD HIP or NVIDIA CUDA)
+python3 tests/test_diff_equiv.py --backend hip  --build-dir build --gpu 0
+python3 tests/test_diff_equiv.py --backend cuda --build-dir build --gpu 0
 
-# Run sub-second wafer.space GF180MCU pre-flight (60 ms GPU kernel time vs ~45+ min CPU!):
+# macOS (Apple Silicon Metal)
+python3 tests/test_diff_equiv.py --backend metal --build-dir build
+```
+
+### 3. Run the Pre-Flight Orchestrator on a GF180MCU Tapeout Run
+```bash
 python3 precheck/irongpu_precheck.py \
-  --run-dir /path/to/librelane_run \
+  --run-dir /path/to/librelane/runs/my_tapeout \
   --gpu-dir build \
-  --prefix rev27 --slot 1x0p5 --gpu 0
-
-# Run differential fault-injection equivalence tests (LVS wire-swap/cell-type + DRC minW/minS + Antenna):
-python3 tests/test_diff_equiv.py --build-dir build --bench-dir /path/to/extracted_bins --gpu 0
+  --data-dir /path/to/extracted_bins \
+  --prefix mychip \
+  --slot 1x0p5 \
+  --gpu 0
+```
+On macOS Apple Silicon:
+```bash
+./build/irongpu_metal gds     /path/to/chip_top.gds
+./build/irongpu_metal drc     /path/to/edges_dir
+./build/irongpu_metal viadrc  /path/to/vias_dir
+./build/irongpu_metal enclose /path/to/vias_dir /path/to/edges_dir
+./build/irongpu_metal antenna /path/to/antenna_v2.bin
+./build/irongpu_metal lvs     /path/to/lvs.bin
 ```
 
 ---
 
-## Honest Scope: Fast Pre-Flight vs. Foundry Signoff
+## 3-Engine Adversarial Hardening
 
-- **Bit-Exact / Graph-Exact Today:** `irongpu_sim`, `irongpu_3laser`, `irongpu_fuzz`, `irongpu_lvs`, `irongpu_aging`, `irongpu_radiation`, and `irongpu_fib` produce **bit-exact identical results** across AMD ROCm/HIP, NVIDIA CUDA, and CPU reference models (verified by `tests/test_diff_equiv.py` — `6/6 PASS` on both vendors!).
-- **Pre-Flight Approximations (`irongpu_precheck.py`):** `irongpu_drc` (Metal2–5 width/spacing/density) and `irongpu_antenna` (cumulative Metal1–5 sidewall/gate ratio) give **`~44,000×` faster inner-loop feedback (`60 ms` vs `45+ min`)** during RTL/P&R iteration, **not** a legal replacement for the foundry's full 400+ rule `KLayout` / `Magic` signoff container. Always run the official `wafer.space` precheck container once before final tapeout submission!
+Prior to release, `irongpu-eda` underwent an independent 3-engine adversarial code, geometry, concurrency, and foundry-rule audit (Antigravity + Claude Code + Codex). Key hardened guarantees verified by `tests/test_diff_equiv.py`:
+- **Fail-closed everywhere:** Missing/empty directories, truncated GDSII streams (missing `ENDLIB`), and missing/corrupt graph files exit non-zero (`rc=1`).
+- **Floating-via & hole-via containment:** `irongpu_enclose` proves every via center lies strictly inside a merged metal region via exact nearest-edge-to-the-right ray casting before checking side/EOL/corner clearances.
+- **Corner-to-corner & 45° Euclidean DRC:** `irongpu_drc_v2` expands spatial queries in both axes and checks exact Euclidean segment-to-segment distance across all edges (`dir 0..4`).
+- **Order-independent via spacing:** `irongpu_viadrc` expands lower spatial hash bounds by `min_s_nm + max_via_dim` with negative-safe floor division (`gpu_floor_div`), eliminating hash-boundary blind zones regardless of input order or coordinate origin.
+- **Diagonal-safe density & window enforcement:** `irongpu_density` splits diagonal edges into exact per-pixel trapezoids, aligns far-edge windows to cover right/top die margins, and enforces both global and window bounds.
+- **Volta+ & Wave32/Wave64 safety:** `gpu_compat.h` uses `__activemask()` + active-leader election on CUDA, checks every kernel launch via `HIP_CHECK_LAUNCH()`, and compiles with zero warnings across `hipcc`, `nvcc`, and `clang++`.
+
+---
+
+## Known Limitations & Roadmap
+
+- **Not a replacement for foundry signoff decks:** GF180MCU `gf180mcuD` contains 400+ contextual rules (voltage-dependent 5V `COMP`/`Poly2` rules, wide-metal `>10 µm` spacing, `≥4×4` dense via-array spacing, `Nwell` different-potential spacing, `CO.4`/`CO.5` FEOL contact enclosure, and per-layer disconnected-island antenna connectivity). Use `IronGPU-EDA` for instant engineering feedback and always gate final tapeouts with official `wafer.space` KLayout + Magic + Netgen.
+- **1-WL LVS:** 16-round 1-WL catches practical netlist swaps/opens/shorts in milliseconds, but 1-WL is theoretically incomplete on highly regular symmetric rings without backtracking bijection verification; use Netgen for final LVS signoff.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

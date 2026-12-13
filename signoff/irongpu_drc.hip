@@ -18,14 +18,6 @@
 #include <vector>
 #include <algorithm>
 
-#define HIP_CHECK(call) do {                                                \
-    hipError_t _e = (call);                                                 \
-    if (_e != hipSuccess) {                                                 \
-        fprintf(stderr, "HIP error %s:%d: %s\n", __FILE__, __LINE__,        \
-                hipGetErrorString(_e));                                     \
-        exit(1);                                                            \
-    }                                                                       \
-} while (0)
 
 struct Rect {
     int32_t x0, y0, x1, y1; // nanometers (nm)

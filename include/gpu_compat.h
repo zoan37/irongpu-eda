@@ -26,6 +26,8 @@ using hipEvent_t         = cudaEvent_t;
 #define hipMemcpyDeviceToDevice     cudaMemcpyDeviceToDevice
 
 #define hipGetErrorString           cudaGetErrorString
+#define hipGetLastError             cudaGetLastError
+#define hipPeekAtLastError          cudaPeekAtLastError
 #define hipSetDevice                cudaSetDevice
 #define hipGetDeviceCount           cudaGetDeviceCount
 #define hipGetDeviceProperties      cudaGetDeviceProperties
@@ -48,19 +50,38 @@ using hipEvent_t         = cudaEvent_t;
 #define hipLaunchKernelGGL(kernel, grid, block, shmem, stream, ...) \
     kernel<<<grid, block, shmem, stream>>>(__VA_ARGS__)
 
+// Volta+ safe ballot using __activemask() so partial warps never deadlock!
 __device__ __forceinline__ uint64_t gpu_ballot(int pred) {
-    return (uint64_t)__ballot_sync(0xFFFFFFFFu, pred);
+    return (uint64_t)__ballot_sync(__activemask(), pred);
+}
+
+__device__ __forceinline__ bool gpu_is_active_leader() {
+    unsigned mask = __activemask();
+    int leader = __ffs(mask) - 1;
+    return ((int)(threadIdx.x & 31) == leader);
 }
 
 #else
 #include <hip/hip_runtime.h>
-#include <cstdio>
-#include <cstdlib>
 
 __device__ __forceinline__ uint64_t gpu_ballot(int pred) {
     return (uint64_t)__ballot(pred);
 }
+
+__device__ __forceinline__ bool gpu_is_active_leader() {
+    uint64_t mask = (uint64_t)__ballot(1);
+    int leader = __ffsll((long long)mask) - 1;
+    return ((int)(threadIdx.x & (warpSize - 1)) == leader);
+}
 #endif
+
+// Exact negative-safe floor division (C++ '/' truncates toward zero!)
+__host__ __device__ __forceinline__ int32_t gpu_floor_div(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) --q;
+    return (int32_t)q;
+}
 
 #ifndef HIP_CHECK
 #define HIP_CHECK(call) do { \
@@ -71,3 +92,19 @@ __device__ __forceinline__ uint64_t gpu_ballot(int pred) {
     } \
 } while (0)
 #endif
+
+#ifndef HIP_CHECK_LAUNCH
+#define HIP_CHECK_LAUNCH() HIP_CHECK(hipGetLastError())
+#endif
+
+static inline int gpu_select_device(int requested_id) {
+    int count = 0;
+    HIP_CHECK(hipGetDeviceCount(&count));
+    if (count <= 0) {
+        fprintf(stderr, "No GPU devices found!\n");
+        exit(1);
+    }
+    int dev = (requested_id >= 0 && requested_id < count) ? requested_id : 0;
+    HIP_CHECK(hipSetDevice(dev));
+    return dev;
+}
