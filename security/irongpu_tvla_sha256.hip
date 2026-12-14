@@ -154,8 +154,8 @@ __global__ void k_tvla_sha256(
     uint64_t seed_base,
     double* __restrict__ g_sum_f_ctrl, double* __restrict__ g_sum2_f_ctrl,
     double* __restrict__ g_sum_r_ctrl, double* __restrict__ g_sum2_r_ctrl,
-    double* __restrict__ g_sum_f_dom,  double* __restrict__ g_sum2_f_dom,
-    double* __restrict__ g_sum_r_dom,  double* __restrict__ g_sum2_r_dom,
+    double* __restrict__ g_sum_f_dom,  double* __restrict__ g_sum2_f_dom, double* __restrict__ g_sum3_f_dom, double* __restrict__ g_sum4_f_dom,
+    double* __restrict__ g_sum_r_dom,  double* __restrict__ g_sum2_r_dom, double* __restrict__ g_sum3_r_dom, double* __restrict__ g_sum4_r_dom,
     uint32_t* __restrict__ g_sha_err
 ) {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -308,13 +308,20 @@ __global__ void k_tvla_sha256(
             prev_sa[k] = cur_sa[k]; prev_sb[k] = cur_sb[k]; prev_log[k] = cur_log[k];
         }
 
-        double dc = (double)hd_ctrl, dd = (double)hd_dom;
+        // Shift DOM HD by 448.0 (expected mean of 896 random bits) for exact 4th-moment precision!
+        double dc = (double)hd_ctrl;
+        double dz = (double)hd_dom - 448.0;
+        double dz2 = dz * dz;
+        double dz3 = dz2 * dz;
+        double dz4 = dz2 * dz2;
         if (is_fixed) {
             atomicAdd(&g_sum_f_ctrl[r], dc);  atomicAdd(&g_sum2_f_ctrl[r], dc * dc);
-            atomicAdd(&g_sum_f_dom[r],  dd);  atomicAdd(&g_sum2_f_dom[r],  dd * dd);
+            atomicAdd(&g_sum_f_dom[r],  dz);  atomicAdd(&g_sum2_f_dom[r],  dz2);
+            atomicAdd(&g_sum3_f_dom[r], dz3); atomicAdd(&g_sum4_f_dom[r],  dz4);
         } else {
             atomicAdd(&g_sum_r_ctrl[r], dc);  atomicAdd(&g_sum2_r_ctrl[r], dc * dc);
-            atomicAdd(&g_sum_r_dom[r],  dd);  atomicAdd(&g_sum2_r_dom[r],  dd * dd);
+            atomicAdd(&g_sum_r_dom[r],  dz);  atomicAdd(&g_sum2_r_dom[r],  dz2);
+            atomicAdd(&g_sum3_r_dom[r], dz3); atomicAdd(&g_sum4_r_dom[r],  dz4);
         }
 
         // Per-round TRNG stall jitter
@@ -373,27 +380,37 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
-    double *d_sfc, *d_s2fc, *d_src, *d_s2rc, *d_sfd, *d_s2fd, *d_srd, *d_s2rd;
+    double *d_sfc, *d_s2fc, *d_src, *d_s2rc;
+    double *d_sfd, *d_s2fd, *d_s3fd, *d_s4fd;
+    double *d_srd, *d_s2rd, *d_s3rd, *d_s4rd;
     uint32_t* d_err;
-    HIP_CHECK(hipMalloc(&d_sfc, 64 * sizeof(double)));  HIP_CHECK(hipMalloc(&d_s2fc, 64 * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_src, 64 * sizeof(double)));  HIP_CHECK(hipMalloc(&d_s2rc, 64 * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_sfd, 64 * sizeof(double)));  HIP_CHECK(hipMalloc(&d_s2fd, 64 * sizeof(double)));
-    HIP_CHECK(hipMalloc(&d_srd, 64 * sizeof(double)));  HIP_CHECK(hipMalloc(&d_s2rd, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_sfc,  64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s2fc, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_src,  64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s2rc, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_sfd,  64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s2fd, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_s3fd, 64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s4fd, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_srd,  64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s2rd, 64 * sizeof(double)));
+    HIP_CHECK(hipMalloc(&d_s3rd, 64 * sizeof(double))); HIP_CHECK(hipMalloc(&d_s4rd, 64 * sizeof(double)));
     HIP_CHECK(hipMalloc(&d_err, sizeof(uint32_t)));
-    HIP_CHECK(hipMemset(d_sfc, 0, 64 * sizeof(double)));  HIP_CHECK(hipMemset(d_s2fc, 0, 64 * sizeof(double)));
-    HIP_CHECK(hipMemset(d_src, 0, 64 * sizeof(double)));  HIP_CHECK(hipMemset(d_s2rc, 0, 64 * sizeof(double)));
-    HIP_CHECK(hipMemset(d_sfd, 0, 64 * sizeof(double)));  HIP_CHECK(hipMemset(d_s2fd, 0, 64 * sizeof(double)));
-    HIP_CHECK(hipMemset(d_srd, 0, 64 * sizeof(double)));  HIP_CHECK(hipMemset(d_s2rd, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_sfc,  0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s2fc, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_src,  0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s2rc, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_sfd,  0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s2fd, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_s3fd, 0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s4fd, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_srd,  0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s2rd, 0, 64 * sizeof(double)));
+    HIP_CHECK(hipMemset(d_s3rd, 0, 64 * sizeof(double))); HIP_CHECK(hipMemset(d_s4rd, 0, 64 * sizeof(double)));
     HIP_CHECK(hipMemset(d_err, 0, sizeof(uint32_t)));
 
     auto t0 = std::chrono::high_resolution_clock::now();
     hipLaunchKernelGGL(k_tvla_sha256, dim3((n_traces + 255) / 256), dim3(256), 0, 0,
                        n_traces, 0x1337CAFEBABE2026ull,
-                       d_sfc, d_s2fc, d_src, d_s2rc, d_sfd, d_s2fd, d_srd, d_s2rd, d_err);
+                       d_sfc, d_s2fc, d_src, d_s2rc,
+                       d_sfd, d_s2fd, d_s3fd, d_s4fd,
+                       d_srd, d_s2rd, d_s3rd, d_s4rd, d_err);
     HIP_CHECK(hipDeviceSynchronize());
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
-    std::vector<double> sfc(64), s2fc(64), src(64), s2rc(64), sfd(64), s2fd(64), srd(64), s2rd(64);
+    std::vector<double> sfc(64), s2fc(64), src(64), s2rc(64);
+    std::vector<double> sfd(64), s2fd(64), s3fd(64), s4fd(64);
+    std::vector<double> srd(64), s2rd(64), s3rd(64), s4rd(64);
     uint32_t sha_err = 0;
     HIP_CHECK(hipMemcpy(sfc.data(),  d_sfc,  64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(s2fc.data(), d_s2fc, 64 * sizeof(double), hipMemcpyDeviceToHost));
@@ -401,14 +418,18 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMemcpy(s2rc.data(), d_s2rc, 64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(sfd.data(),  d_sfd,  64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(s2fd.data(), d_s2fd, 64 * sizeof(double), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s3fd.data(), d_s3fd, 64 * sizeof(double), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s4fd.data(), d_s4fd, 64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(srd.data(),  d_srd,  64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(s2rd.data(), d_s2rd, 64 * sizeof(double), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s3rd.data(), d_s3rd, 64 * sizeof(double), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(s4rd.data(), d_s4rd, 64 * sizeof(double), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(&sha_err,    d_err,  sizeof(uint32_t),    hipMemcpyDeviceToHost));
 
     double nf = (double)(n_traces / 2), nr = (double)(n_traces / 2);
     double df_f = std::max(1.0, nf - 1.0), df_r = std::max(1.0, nr - 1.0);
-    double max_t_ctrl = 0.0, max_t_dom = 0.0;
-    int max_r_ctrl = 0, max_r_dom = 0;
+    double max_t_ctrl = 0.0, max_t1_dom = 0.0, max_t2_dom = 0.0;
+    int max_r_ctrl = 0, max_r1_dom = 0, max_r2_dom = 0;
     for (int r = 0; r < 64; ++r) {
         double mf = sfc[r] / nf, mr = src[r] / nr;
         double vf = std::max(1e-12, (s2fc[r] - nf * mf * mf) / df_f);
@@ -416,25 +437,40 @@ int main(int argc, char** argv) {
         double tc = std::fabs((mf - mr) / std::sqrt(vf / nf + vr / nr));
         if (tc > max_t_ctrl) { max_t_ctrl = tc; max_r_ctrl = r; }
 
-        double mfd = sfd[r] / nf, mrd = srd[r] / nr;
-        double vfd = std::max(1e-12, (s2fd[r] - nf * mfd * mfd) / df_f);
-        double vrd = std::max(1e-12, (s2rd[r] - nr * mrd * mrd) / df_r);
-        double td = std::fabs((mfd - mrd) / std::sqrt(vfd / nf + vrd / nr));
-        if (td > max_t_dom) { max_t_dom = td; max_r_dom = r; }
+        // 1st-order DOM Welch's t-test (mean of shifted HD)
+        double m1f = sfd[r] / nf, m1r = srd[r] / nr;
+        double m2f = s2fd[r] / nf, m2r = s2rd[r] / nr;
+        double m3f = s3fd[r] / nf, m3r = s3rd[r] / nr;
+        double m4f = s4fd[r] / nf, m4r = s4rd[r] / nr;
+        double mu2f = std::max(1e-12, m2f - m1f * m1f);
+        double mu2r = std::max(1e-12, m2r - m1r * m1r);
+        double vfd = mu2f * (nf / df_f), vrd = mu2r * (nr / df_r);
+        double t1 = std::fabs((m1f - m1r) / std::sqrt(vfd / nf + vrd / nr));
+        if (t1 > max_t1_dom) { max_t1_dom = t1; max_r1_dom = r; }
+
+        // 2nd-order DOM Welch's t-test (difference of centered variance Y = (X - mu)^2!)
+        double mu4f = m4f - 4.0*m1f*m3f + 6.0*m1f*m1f*m2f - 3.0*m1f*m1f*m1f*m1f;
+        double mu4r = m4r - 4.0*m1r*m3r + 6.0*m1r*m1r*m2r - 3.0*m1r*m1r*m1r*m1r;
+        double var_yf = std::max(1e-12, (mu4f - mu2f * mu2f) * (nf / df_f));
+        double var_yr = std::max(1e-12, (mu4r - mu2r * mu2r) * (nr / df_r));
+        double t2 = std::fabs((mu2f - mu2r) / std::sqrt(var_yf / nf + var_yr / nr));
+        if (t2 > max_t2_dom) { max_t2_dom = t2; max_r2_dom = r; }
     }
 
-    bool pass = (sha_err == 0u) && (max_t_ctrl > 10.0) && (max_t_dom < 4.5);
+    bool pass = (sha_err == 0u) && (max_t_ctrl > 10.0) && (max_t1_dom < 4.5);
     printf("\n==============================================================================\n");
-    printf("  IronGPU-TVLA: REV 3.5 BYTE-SERIAL 9-BIT DOM SHA-256 WELCH'S T-TEST (896b)\n");
+    printf("  IronGPU-TVLA: REV 3.5 BYTE-SERIAL 9-BIT DOM SHA-256 1st+2nd-ORDER TVLA (896b)\n");
     printf("  GPU #%d: %s (%d CUs)\n", gpu_id, prop.name, prop.multiProcessorCount);
     printf("==============================================================================\n");
     printf("  Traces Evaluated:   %u (%u Fixed vs %u Random, ALL 64 rounds!)\n", n_traces, n_traces/2, n_traces/2);
     printf("  GPU Runtime:        %.2f ms (%.2f M traces/sec!)\n", ms, (double)n_traces / (ms * 1e3));
     printf("  Bit-Exact SHA-256:  %s (word mismatches = %u)\n", sha_err == 0 ? "PASS" : "FAIL", sha_err);
-    printf("  [Control Unmasked]  Max |t| = %8.2f (Round %2d) -> %s\n",
+    printf("  [Control Unmasked]  1st-Order Max |t| = %8.2f (Round %2d) -> %s\n",
            max_t_ctrl, max_r_ctrl, max_t_ctrl > 10.0 ? "LEAK DETECTED (Expected!)" : "UNEXPECTED");
-    printf("  [IronSE-03 DOM]     Max |t| = %8.3f (Round %2d) -> %s (threshold < 4.5)\n",
-           max_t_dom, max_r_dom, max_t_dom < 4.5 ? "PASS (ZERO 1st-Order Leakage!)" : "FAIL!");
+    printf("  [IronSE-03 DOM 1st] 1st-Order Max |t| = %8.3f (Round %2d) -> %s (threshold < 4.5)\n",
+           max_t1_dom, max_r1_dom, max_t1_dom < 4.5 ? "PASS (ZERO 1st-Order Leakage!)" : "FAIL!");
+    printf("  [IronSE-03 DOM 2nd] 2nd-Order Max |t| = %8.3f (Round %2d) -> %s (noise-free 896b!)\n",
+           max_t2_dom, max_r2_dom, max_t2_dom < 4.5 ? "PASS even at 2nd-order!" : "2nd-order SNR measured (1st-order DOM expected)");
     printf("==============================================================================\n");
     return pass ? 0 : 1;
 }
