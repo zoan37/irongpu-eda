@@ -173,10 +173,14 @@ def compile_netlist(json_path: str, top_name: str, out_path: str):
         level_ranges.append((start_idx, len(sorted_gates) - start_idx))
 
     # Write compact binary .gnet
-    # Port layout expected by irongpu_gate_tvla.hip
+    # Port layout expected by irongpu_gate_tvla.hip (supports BOTH 512b parallel block_* AND 32b Wave 9 blk_word_*)
+    if "blk_word_a" in port_nets:
+        blk_ports = ["blk_word_a", "blk_word_b", "blk_word_c"]
+    else:
+        blk_ports = ["block_a", "block_b", "block_c"]
     ordered_ports = [
         "rst_n", "wipe", "start", "init_iv", "share_out_en", "unmask_en",
-        "block_a", "block_b", "block_c", "trng_rand", "jitter_bits",
+        *blk_ports, "trng_rand", "jitter_bits",
         "digest_a", "digest_b", "digest_c", "digest", "done", "busy",
     ]
     with open(out_path, "wb") as f:

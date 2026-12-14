@@ -49,6 +49,7 @@ struct PortMap {
     uint32_t init_iv;
     uint32_t share_out_en;
     uint32_t unmask_en;
+    uint32_t block_w; // 512 (Wave 8 parallel) or 32 (Wave 9 word-streaming!)
     uint32_t block_a[512];
     uint32_t block_b[512];
     uint32_t block_c[512];
@@ -114,7 +115,7 @@ __device__ __forceinline__ uint64_t eval_op(
 // Each workgroup (256 threads) executes 64 parallel traces in lockstep across
 // all 26,676 mapped GF180MCU cells, accumulating per-cycle shifted 4-moment
 // statistics for BOTH Transition HD and Glitch-Extended HD!
-static constexpr int MAX_CYC = 36000;
+static constexpr int MAX_CYC = 64000;
 
 __global__ void gate_tvla_kernel(
     const Gate*       __restrict__ gates,
@@ -172,6 +173,10 @@ __global__ void gate_tvla_kernel(
         0x99AABBCCU, 0xDDEEFF00U, 0x00000000U, 0x00000100U
     };
 
+    __shared__ uint64_t sh_blk_a[512];
+    __shared__ uint64_t sh_blk_b[512];
+    __shared__ uint64_t sh_blk_c[512];
+
     for (int b = 0; b < n_batches; ++b) {
         // Initialize ALL nets to 0 (net 1 = all-ones)
         for (uint32_t n = tid; n < num_nets; n += nt) {
@@ -188,9 +193,8 @@ __global__ void gate_tvla_kernel(
                                  ^ ((uint64_t)tid * 0xBF58476D1CE4E5B9ULL);
         splitmix64(rng);
 
-        // Set constant control ports & 512-bit shared block_a / block_b (loop covers all 512 bits!)
+        // Set constant control ports & 512-bit shared block_a / block_b / block_c
         for (int bit_idx = tid; bit_idx < 512; bit_idx += nt) {
-            // bit idx: Verilog block_a[511] is MSB of word 0
             int w_idx = 15 - (bit_idx >> 5);
             int b_in_w = bit_idx & 31;
             uint64_t pt_bits = 0ULL;
@@ -206,12 +210,17 @@ __global__ void gate_tvla_kernel(
             uint64_t ba = pt_bits ^ m1_bits ^ m2_bits;
             uint64_t bb = m1_bits;
             uint64_t bc = m2_bits;
-            net_curr[pm->block_a[bit_idx]] = ba;
-            net_prev[pm->block_a[bit_idx]] = ba;
-            net_curr[pm->block_b[bit_idx]] = bb;
-            net_prev[pm->block_b[bit_idx]] = bb;
-            net_curr[pm->block_c[bit_idx]] = bc;
-            net_prev[pm->block_c[bit_idx]] = bc;
+            sh_blk_a[bit_idx] = ba;
+            sh_blk_b[bit_idx] = bb;
+            sh_blk_c[bit_idx] = bc;
+            if (pm->block_w == 512U) {
+                net_curr[pm->block_a[bit_idx]] = ba;
+                net_prev[pm->block_a[bit_idx]] = ba;
+                net_curr[pm->block_b[bit_idx]] = bb;
+                net_prev[pm->block_b[bit_idx]] = bb;
+                net_curr[pm->block_c[bit_idx]] = bc;
+                net_prev[pm->block_c[bit_idx]] = bc;
+            }
         }
         if (tid < 32) {
             uint64_t tv = (mode == 1) ? 0ULL : splitmix64(rng);
@@ -240,6 +249,20 @@ __global__ void gate_tvla_kernel(
             if (tid == 0) {
                 net_curr[pm->rst_n] = (cyc < 3) ? 0ULL : ~0ULL;
                 net_curr[pm->start] = (cyc == 7) ? ~0ULL : 0ULL;
+            }
+            // Wave 9 word-streaming block feed during ST_LOAD_MASK (cyc 8..23 -> word 0..15)
+            if (pm->block_w == 32U && tid < 32) {
+                int w = cyc - 8;
+                if (w >= 0 && w < 16) {
+                    int bit_idx = ((15 - w) << 5) | tid;
+                    net_curr[pm->block_a[tid]] = sh_blk_a[bit_idx];
+                    net_curr[pm->block_b[tid]] = sh_blk_b[bit_idx];
+                    net_curr[pm->block_c[tid]] = sh_blk_c[bit_idx];
+                } else {
+                    net_curr[pm->block_a[tid]] = 0ULL;
+                    net_curr[pm->block_b[tid]] = 0ULL;
+                    net_curr[pm->block_c[tid]] = 0ULL;
+                }
             }
             // Refresh trng_rand every cycle (simulating live TRNG; 0 in broken-PRNG control)
             if (tid < 32) {
@@ -513,15 +536,22 @@ int main(int argc, char** argv) {
         if (w != expect_w) { fprintf(stderr, "Port width mismatch: got %u expect %u\n", w, expect_w); exit(1); }
         fread(dst, 4, w, fp);
     };
+    auto read_block_port = [&](uint32_t* dst) {
+        uint32_t w = 0;
+        fread(&w, 4, 1, fp);
+        if (w != 512U && w != 32U) { fprintf(stderr, "Block port width mismatch: got %u\n", w); exit(1); }
+        fread(dst, 4, w, fp);
+        return w;
+    };
     read_port(&h_pm.rst_n, 1);
     read_port(&h_pm.wipe, 1);
     read_port(&h_pm.start, 1);
     read_port(&h_pm.init_iv, 1);
     read_port(&h_pm.share_out_en, 1);
     read_port(&h_pm.unmask_en, 1);
-    read_port(h_pm.block_a, 512);
-    read_port(h_pm.block_b, 512);
-    read_port(h_pm.block_c, 512);
+    h_pm.block_w = read_block_port(h_pm.block_a);
+    read_block_port(h_pm.block_b);
+    read_block_port(h_pm.block_c);
     read_port(h_pm.trng_rand, 32);
     read_port(h_pm.jitter_bits, 3);
     read_port(h_pm.digest_a, 256);
@@ -626,7 +656,7 @@ int main(int argc, char** argv) {
     auto core_gl = compute_tvla(h_mom, num_wg, 1, n_per_cls, 25, sim_cycles - 2);
 
     double total_gate_evals = (double)actual_traces * sim_cycles * (num_gates + num_dffs);
-    printf("[3] Wave 8 d=2 3-Share Mapped GF180MCU Gate-Level TVLA (%d traces, %d cycs, %.2f s | %.2fB gate-evals/s):\n",
+    printf("[3] d=2 3-Share Mapped GF180MCU Gate-Level TVLA (%d traces, %d cycs, %.2f s | %.2fB gate-evals/s):\n",
            actual_traces, sim_cycles, dt_run, total_gate_evals / dt_run / 1e9);
     printf("    ALL CYCLES [7..%d]:\n", sim_cycles - 1);
     printf("      Transition HD : 1st-Order |t1| = %6.3f (cyc %4d) | 2nd-Order |t2| = %6.3f (cyc %4d)\n",
