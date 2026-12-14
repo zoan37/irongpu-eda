@@ -690,10 +690,11 @@ def main():
     nw6_vio       = (nwell.interacting(res_mk) & dnwell) if (not res_mk.is_empty() and not dnwell.is_empty()) else E
 
     # DN.3: DNWELL must be enclosed by a PCOMP ring not enclosing unrelated NCOMP/NWELL/NAT
+    # Exact KLayout dnwell.drc parity: pcomp.holes.not(pcomp).interacting(dnwell, 1..1).extents
     dn3_vio = E
     if not dnwell.is_empty():
         p_holes = pcomp.holes() - pcomp
-        good_rings = p_holes.interacting(dnwell, 1, 1)
+        good_rings = p_holes.interacting(dnwell, 1, 1).extents()
         bad_other = p_holes.covering((nat | ncomp | nwell).not_interacting(dnwell))
         dn3_vio = dnwell.not_inside(good_rings) | dnwell.inside(bad_other)
 

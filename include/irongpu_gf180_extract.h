@@ -477,11 +477,17 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
     Region nwell_in_dn_mv = rel_int(nwell_mv, dnwell, nthr);
     Region nw6_vio       = (res_mk.empty() || dnwell.empty()) ? E : and_fast(rel_int(nwell, res_mk, nthr), dnwell, nthr);
 
-    // DN.3
+    // DN.3 (exact KLayout dnwell.drc parity: pcomp.holes.not(pcomp).interacting(dnwell, 1..1).extents!)
     Region dn3_vio = E;
     if (!dnwell.empty()) {
         Region p_holes = sub_fast(holes_only(pcomp, nthr), pcomp, nthr);
-        Region good_rings = rel_int(p_holes, dnwell, nthr, 1, 1);
+        Region good_rings_raw = rel_int(p_holes, dnwell, nthr, 1, 1);
+        Region good_rings;
+        good_rings.polys.reserve(good_rings_raw.polys.size());
+        for (const auto& p : good_rings_raw.polys) {
+            good_rings.polys.push_back(Poly::from_box(p.bbox));
+        }
+        good_rings = merge_region(good_rings);
         Region other = rel_not_int(or_fast(or_fast(nat, ncomp, nthr), nwell, nthr), dnwell, nthr);
         Region bad_other = rel_cov(p_holes, other, nthr);
         dn3_vio = or_fast(rel_not_in(dnwell, good_rings, nthr), rel_in(dnwell, bad_other, nthr), nthr);
