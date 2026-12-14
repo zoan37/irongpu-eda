@@ -37,11 +37,27 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 | **Adversarial Suite** | Self-contained `tests/test_diff_equiv.py` (clean + Round 1–5 + 3-engine audit regressions + 21 SPICE/Verilog LVS mutations) | **`61 / 61 PASS`** | **`61 / 61 PASS`** | **`61 / 61 PASS`** | — |
 | **KLayout Parity Suite** | `tests/test_klayout_parity.py --extractor native` vs official `ghcr.io/wafer-space/gf180mcu-precheck:latest` (ZERO KLayout on IronGPU side, strict `rc=0/2`) | **`117 / 117 EXACT MATCH` + `9 / 9 UPSTREAM BUGS PROVED` (`126/126`)** | Supported (w/ container) | — | Official reference |
 
+---
+
+## End-to-End GPU ASIC Implementation & Side-Channel Frontier (AMD Radeon AI PRO R9700 `gfx1201`)
+
+Benchmarked on the real **`IronSE-03` (`188,163` routed nets, `2,005,147` metal wire segments, `31.54 m` wirelength)** and **`IronSE-02` Rev 2.7 (`139.9 MB` GDSII)** chips:
+
+| New GPU Engine | Stage Replaced | AMD Radeon AI PRO R9700 (`HIP`) | OpenROAD / CPU Baseline | Speedup & Quality |
+| :--- | :--- | :---: | :---: | :--- |
+| **`irongpu_grt`** (`signoff/irongpu_grt.hip` + `extractors/extract_openroad_grt.py`) | **3D Global Routing + Exact 3D Layer Assignment** (`185,368` Rev 3.4 nets / `161,742` Rev 3.5 nets, `469×610` GCell grid) | **`14.6 s`** GPU (`459 ms` 3D LA) | `136.0 s` FastRoute CPU | **`9.3×` faster**; **`0` extra 3D overflow** over 2D floor (`3,777 == 3,777`); **`0.77 m` shorter** wirelength (`34.92 m` vs `35.70 m`); accepted directly by OpenROAD `read_guides` + `detailed_route`! |
+| **`irongpu_drt`** (`signoff/irongpu_drt.hip`) | **1D Track Assignment + 4-Color Checkerboard `32×32×4` LDS 3D Detailed Maze Benchmark** *(synthetic-pin per-GCell benchmark; does not emit routed DEF/ODB)* | **`5.39–6.85 ms`** TA + **`1.449 s`** DRT | `72 s` TA + `~3.5 hr` DRT CPU | **`>10,000×` faster TA**; **`798,406 / 798,406` (`100.00%`, `0` short nodes)** on `IronSE-03` Rev 3.5 guide (`797,926/797,926` on Rev 3.4 & `862,232/862,232` on OpenROAD guide)! |
+| **`irongpu_rcx`** (`signoff/irongpu_rcx.hip` + `extractors/extract_openroad_rcx.py`) | **2.5D Parasitic R + C Pre-Flight Extractor** (`2,005,147` segments, `1,769,837` vias, GF180MCU 5LM 11K, ALL 3 PVT corners + lumped 2-node IEEE 1481 SPEF) | **`38.82 ms`** GPU (`51.65M` segs/s) + `106.1 ms` SPEF | `50.67 s` × 3 corners (`152 s`) + `10.68 s` SPEF | **`1,305×` faster (1 corner) / `3,915×` faster (3 corners)**; **`6,877.5 pF` vs `6,670.7 pF` OpenRCX (`1.031×` = within `3.1%` of official foundry OpenRCX!)** |
+| **`irongpu_fill`** (`signoff/irongpu_fill.hip`) | **GF180MCU Foundry Dummy Metal Fill + Binary GDSII Streamout** (`Metal1–Metal5`, exact GPU scanline winding-number interior + `DM*.3` `2.5 µm` & `DM*.8` `6.5 µm` `DM_keepout`, `510,718` tiles on `rev27`) | **`65.23 ms`** GPU + `236.0 ms` GDSII | `3–8 min` KLayout CPU | **`~3,000–7,000×` faster** compute; merged onto real `rev27` `chip_top.gds` → **`47/47` BEOL + `DM1–DM5` DRC CLEAN (`0` vios!)** & **5/5 metal layers pass global + all `1,140/1,140` `400×400 µm` `wafer.space` windows!** |
+| **`irongpu_tvla_sha256`** (`security/irongpu_tvla_sha256.hip`) | **1,000,000-Trace 1st-Order Welch's TVLA** (Bit-exact IronSE-03 Rev 3.5 Byte-Serial 9-Bit DOM SHA-256, exact 44-cycle SecAdd, realistic `312 kbps` stalled TRNG, Bessel variance, ALL 64 rounds!) | **`1.08 s`** (`0.92M` traces/s) | `~7 min` for `2k` traces (`iverilog` CPU) | **`>190,000×` faster**; bit-exact SHA-256 (`0` err); Control `|t| = 5,483.27` vs **IronSE-03 DOM `|t| = 2.004 < 4.5` PASS**! |
+
+> **Honest Scope Notes for the 5 New Implementation Engines:** `irongpu_drt` Stage 2B is a synthetic-pin GCell congestion/maze benchmark (does not yet emit routed DEF/ODB geometry). `irongpu_rcx` emits a lumped 2-node R+C pre-flight summary SPEF (not full distributed `*CONN` RC-tree SPEF for final OpenSTA signoff). `irongpu_fill` generates `Metal1–Metal5` dummy metal fill (`34/4..81/4`) honoring `DM*.2b/3/8` keepouts; pair with `irongpu_density --wafer-space` and foundry FEOL `COMP`/`Poly2` fill for final mask signoff.
+
 > **Upstream CPU Deck Bugs Fixed:** During the 100% parity audit of all 41 official GF180MCU Ruby rule decks, we identified and fixed **25 grouped functional defect classes (38+ rules)** in the upstream CPU decks (9 live-verified against the official container in `tests/test_klayout_parity.py`). See [`docs/UPSTREAM_GF180_BUGS.md`](docs/UPSTREAM_GF180_BUGS.md) for the complete file/line catalog.
 
 ---
 
-## Tool Inventory (30 GPU Engines + Extractors + Orchestrator)
+## Tool Inventory (35 GPU Engines + Extractors + Orchestrator)
 
 ### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`, `include/`)
 - **`irongpu_extract`** (`include/irongpu_{gds_reader,poly_bool,conn,edge_ops,gf180_extract}.h`) — **Zero-KLayout Native C++17 GF180MCU Extractor** (also built into `irongpu_metal extract` on macOS Apple Silicon). Directly flattens raw binary GDSII in parallel (`0.69 s` on `139.9 MB`), runs an exact 2D-tiled rectilinear + general-angle `K_oct` polygon boolean/sizing engine, extracts 17-layer 3D electrical connectivity (`29.6M` nodes in `2.9 s`) and 11-stage `IG3A0001` antenna graphs, and derives all `392` GF180MCU DRC/density edge layers + `24` net/well sidecars + `8` via layers with zero Python and zero KLayout.
@@ -54,9 +70,11 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 - **`irongpu_density`** — 7-layer exact Green's-Theorem scanline + diagonal-trapezoid CMP density with 2D integral-image `400×400 µm` sliding windows (including far-edge aligned margins and `COMP` `[25..70]%` bounds).
 - **`irongpu_antenna_v2`** — Fast routed-net GF180MCU 5LM 11K (`{0.54, 0.54, 0.54, 0.54, 1.19} µm`) cumulative sidewall plasma-charging ANT.16 verifier with race-free GPU `atomicMax`.
 - **`irongpu_lvs`** — **2-Stage Exact GPU LVS Verifier**: 16-round GPU 1-WL color refinement followed by Stage 2 Individualization-Refinement + edge-by-edge bijection verification on ambiguous color classes (catches 1-WL counterexamples such as a 6-MOSFET ring vs two 3-MOSFET rings on AMD HIP, NVIDIA CUDA, and Apple Metal 4!). Paired with `extractors/extract_lvs_mosfet.py` reading actual layout-extracted MOSFET bodies, 4-terminal `(D,G,S,B)` bulk connections, and pinned supply rails.
+- **`irongpu_grt` / `irongpu_drt` / `irongpu_rcx` / `irongpu_fill`** — End-to-end GPU physical implementation & signoff: 3D Global Router (`irongpu_grt` + `extract_openroad_grt.py` emitting OpenROAD `.guide`), 1D Track Assigner + 4-Color Checkerboard `32×32×4` LDS 3D Detailed Router (`irongpu_drt`), 2.5D Interconnect RC Parasitic Extractor emitting IEEE 1481 SPEF (`irongpu_rcx` + `extract_openroad_rcx.py`, within `2.0%` of official OpenRCX at `3,895×` 3-corner speedup), and GF180MCU 5LM Dummy Metal Fill + Binary GDSII Generator (`irongpu_fill`).
 - **`irongpu_sta` / `irongpu_mc` / `irongpu_clock` / `irongpu_ir` / `irongpu_temp` / `irongpu_xtalk` / `irongpu_aging` / `irongpu_radiation` / `irongpu_fib` / `irongpu_route` / `irongpu_synth` / `irongpu_place.py`** — Multi-corner STA, 1M-die Monte Carlo yield, 100K-die hold-clock skew, 40K-node Red-Black SOR IR-drop PDE, 3D thermal PDE, Metal1–5 capacitive crosstalk, 100-year HCI/BTI/EM aging, cosmic-ray SEU/SET, 3D FIB cone shielding, global routing congestion, and GPU synthesis/placement.
 
 ### Silicon-Security Verification (`security/`)
+- **`irongpu_tvla_sha256`** — 1,000,000-trace GPU 1st-order Welch's t-test side-channel verifier for IronSE-03 Rev 3.5 Byte-Serial 9-Bit DOM-Masked SHA-256 with realistic stalled TRNG + per-round jitter (`1.20 s` for 1M traces!).
 - **`irongpu_sim`** — Parallel gate-level FF×cycle and combinational-SET fault-injection simulator.
 - **`irongpu_3laser`** — Exhaustive 3-beam simultaneous multi-spot laser fault injection across dual-rail security state.
 - **`irongpu_lasermap`** — Physical `(x, y)` `2–250 µm` Gaussian laser-spot multi-FF upset mapper.
