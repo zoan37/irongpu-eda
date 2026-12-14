@@ -70,7 +70,8 @@ struct Seg3D {
 __device__ __forceinline__ float tile_cost_live(int32_t u, uint8_t cap, float hist, float scale) {
     float c = (float)cap;
     float ui = (float)u;
-    if (c <= 0.0f) return 5000.0f + 100.0f * ui;
+    // IronGPU-GR v7 FIX: Keep cap==0 macro blockage strictly above ANY normal congested tile cost!
+    if (c <= 0.0f) return 1e8f + 1e5f * ui;
     // Cost of ADDING 1 more wire into a tile with current usage `u`:
     // If u >= cap, adding 1 wire causes overflow (u + 1 - cap)!
     float next_u = ui + 1.0f;
@@ -80,14 +81,14 @@ __device__ __forceinline__ float tile_cost_live(int32_t u, uint8_t cap, float hi
     return 1.0f + 0.35f * r * r * r + (1.0f + hist) * (ov > 0.0f ? pen : (0.15f * r));
 }
 
-__device__ __forceinline__ float q_h(const float* __restrict__ pref_h, int GX, int y, int xa, int xb) {
+__device__ __forceinline__ double q_h(const double* __restrict__ pref_h, int GX, int y, int xa, int xb) {
     int lo = (xa < xb) ? xa : xb;
     int hi = (xa < xb) ? xb : xa;
     int off = y * (GX + 1);
     return pref_h[off + hi] - pref_h[off + lo];
 }
 
-__device__ __forceinline__ float q_v(const float* __restrict__ pref_v, int GY, int x, int ya, int yb) {
+__device__ __forceinline__ double q_v(const double* __restrict__ pref_v, int GY, int x, int ya, int yb) {
     int lo = (ya < yb) ? ya : yb;
     int hi = (ya < yb) ? yb : ya;
     int off = x * (GY + 1);
@@ -144,6 +145,43 @@ __device__ __forceinline__ int32_t load_l2(int32_t* p) {
     return atomicAdd(p, 0);
 }
 
+__device__ __forceinline__ float eval_route_live_cost(
+    const EdgeRec& e, const Route2D& r, int32_t mslot, const MazePath* __restrict__ maze_pool,
+    int GX, float iter_scale,
+    int32_t* __restrict__ u_h, int32_t* __restrict__ u_v,
+    const uint8_t* __restrict__ cap_h, const uint8_t* __restrict__ cap_v,
+    const float* __restrict__ h_h, const float* __restrict__ h_v
+) {
+    float tot = 0.0f;
+    auto sum_h = [&](int y, int xa, int xb) {
+        int lo = xa < xb ? xa : xb, hi = xa < xb ? xb : xa;
+        int off = y * GX;
+        for (int x = lo; x < hi; ++x)
+            tot += tile_cost_live(load_l2(&u_h[off + x]), cap_h[off + x], h_h[off + x], iter_scale);
+    };
+    auto sum_v = [&](int x, int ya, int yb) {
+        int lo = ya < yb ? ya : yb, hi = ya < yb ? yb : ya;
+        for (int y = lo; y < hi; ++y) {
+            int g = y * GX + x;
+            tot += tile_cost_live(load_l2(&u_v[g]), cap_v[g], h_v[g], iter_scale);
+        }
+    };
+    if (r.mode == 0) { sum_h(e.y0, e.x0, e.x1); sum_v(e.x1, e.y0, e.y1); }
+    else if (r.mode == 1) { sum_v(e.x0, e.y0, e.y1); sum_h(e.y1, e.x0, e.x1); }
+    else if (r.mode == 2) { sum_h(e.y0, e.x0, r.split); sum_v(r.split, e.y0, e.y1); sum_h(e.y1, r.split, e.x1); tot += 0.25f; }
+    else if (r.mode == 3) { sum_v(e.x0, e.y0, r.split); sum_h(r.split, e.x0, e.x1); sum_v(e.x1, r.split, e.y1); tot += 0.25f; }
+    else if (r.mode == 4 && mslot >= 0 && maze_pool) {
+        const MazePath& mp = maze_pool[mslot];
+        for (int k = 0; k + 1 < (int)mp.n_pts; ++k) {
+            int x0 = mp.px[k], y0 = mp.py[k], x1 = mp.px[k + 1], y1 = mp.py[k + 1];
+            if (y0 == y1) sum_h(y0, x0, x1);
+            else          sum_v(x0, y0, y1);
+        }
+        if (mp.n_pts > 2) tot += 0.25f * (float)(mp.n_pts - 2);
+    }
+    return tot;
+}
+
 __device__ __forceinline__ bool route_is_congested_2d(
     const EdgeRec& e, const Route2D& r, int32_t mslot, const MazePath* __restrict__ maze_pool,
     int GX,
@@ -193,42 +231,42 @@ __global__ void k_update_cost_2d(
     if (i >= N) return;
     if (update_hist) {
         if (cap_h[i] > 0 && u_h[i] > cap_h[i])
-            h_h[i] += hist_inc * (1.0f + 1.5f * (float)(u_h[i] - cap_h[i]) / (float)cap_h[i]);
+            h_h[i] = fminf(250.0f, h_h[i] + hist_inc * (1.0f + 1.5f * (float)(u_h[i] - cap_h[i]) / (float)cap_h[i]));
         if (cap_v[i] > 0 && u_v[i] > cap_v[i])
-            h_v[i] += hist_inc * (1.0f + 1.5f * (float)(u_v[i] - cap_v[i]) / (float)cap_v[i]);
+            h_v[i] = fminf(250.0f, h_v[i] + hist_inc * (1.0f + 1.5f * (float)(u_v[i] - cap_v[i]) / (float)cap_v[i]));
     }
     c_h[i] = tile_cost_live(u_h[i], cap_h[i], h_h[i], iter_scale);
     c_v[i] = tile_cost_live(u_v[i], cap_v[i], h_v[i], iter_scale);
 }
 
-__global__ void k_prefix_h(const float* __restrict__ c_h, float* __restrict__ pref_h, int GX, int GY) {
+__global__ void k_prefix_h(const float* __restrict__ c_h, double* __restrict__ pref_h, int GX, int GY) {
     int y = blockIdx.x * blockDim.x + threadIdx.x;
     if (y >= GY) return;
     int p_off = y * (GX + 1);
     int c_off = y * GX;
-    float acc = 0.0f;
-    pref_h[p_off] = 0.0f;
+    double acc = 0.0;
+    pref_h[p_off] = 0.0;
     for (int x = 0; x < GX; ++x) {
-        acc += c_h[c_off + x];
+        acc += (double)c_h[c_off + x];
         pref_h[p_off + x + 1] = acc;
     }
 }
 
-__global__ void k_prefix_v(const float* __restrict__ c_v, float* __restrict__ pref_v, int GX, int GY) {
+__global__ void k_prefix_v(const float* __restrict__ c_v, double* __restrict__ pref_v, int GX, int GY) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x >= GX) return;
     int p_off = x * (GY + 1);
-    float acc = 0.0f;
-    pref_v[p_off] = 0.0f;
+    double acc = 0.0;
+    pref_v[p_off] = 0.0;
     for (int y = 0; y < GY; ++y) {
-        acc += c_v[y * GX + x];
+        acc += (double)c_v[y * GX + x];
         pref_v[p_off + y + 1] = acc;
     }
 }
 
 __global__ void k_route_2d_init(
     const EdgeRec* __restrict__ edges, uint32_t num_edges,
-    const float* __restrict__ pref_h, const float* __restrict__ pref_v,
+    const double* __restrict__ pref_h, const double* __restrict__ pref_v,
     int GX, int GY,
     Route2D* __restrict__ routes,
     int32_t* __restrict__ u_h, int32_t* __restrict__ u_v
@@ -237,8 +275,8 @@ __global__ void k_route_2d_init(
     if (i >= num_edges) return;
     EdgeRec e = edges[i];
     int x0 = e.x0, y0 = e.y0, x1 = e.x1, y1 = e.y1;
-    float c_hv = q_h(pref_h, GX, y0, x0, x1) + q_v(pref_v, GY, x1, y0, y1);
-    float c_vh = q_v(pref_v, GY, x0, y0, y1) + q_h(pref_h, GX, y1, x0, x1);
+    double c_hv = q_h(pref_h, GX, y0, x0, x1) + q_v(pref_v, GY, x1, y0, y1);
+    double c_vh = q_v(pref_v, GY, x0, y0, y1) + q_h(pref_h, GX, y1, x0, x1);
     Route2D r = (c_hv < c_vh || (c_hv == c_vh && ((i & 1u) == 0u)))
               ? Route2D{0, (uint16_t)x1} : Route2D{1, (uint16_t)y1};
     routes[i] = r;
@@ -248,9 +286,10 @@ __global__ void k_route_2d_init(
 __global__ void k_route_2d_batch_inplace(
     const EdgeRec* __restrict__ edges, uint32_t num_edges,
     uint32_t batch_id, uint32_t num_batches,
-    const float* __restrict__ pref_h, const float* __restrict__ pref_v,
-    int GX, int GY, int detour_pad, int only_congested,
+    const double* __restrict__ pref_h, const double* __restrict__ pref_v,
+    int GX, int GY, int detour_pad, int only_congested, float iter_scale,
     const uint8_t* __restrict__ cap_h, const uint8_t* __restrict__ cap_v,
+    const float* __restrict__ h_h, const float* __restrict__ h_v,
     Route2D* __restrict__ routes,
     int32_t* __restrict__ u_h, int32_t* __restrict__ u_v
 ) {
@@ -265,13 +304,13 @@ __global__ void k_route_2d_batch_inplace(
     }
 
     int x0 = e.x0, y0 = e.y0, x1 = e.x1, y1 = e.y1;
-    const float BEND_PEN = 0.25f;
+    const double BEND_PEN = 0.25;
     uint32_t h_seed = i * 2654435761u;
 
-    float best_c = q_h(pref_h, GX, y0, x0, x1) + q_v(pref_v, GY, x1, y0, y1);
+    double best_c = q_h(pref_h, GX, y0, x0, x1) + q_v(pref_v, GY, x1, y0, y1);
     uint16_t best_m = 0, best_s = (uint16_t)x1;
 
-    float c_vh = q_v(pref_v, GY, x0, y0, y1) + q_h(pref_h, GX, y1, x0, x1);
+    double c_vh = q_v(pref_v, GY, x0, y0, y1) + q_h(pref_h, GX, y1, x0, x1);
     if (c_vh < best_c) { best_c = c_vh; best_m = 1; best_s = (uint16_t)y1; }
 
     auto eval_z = [&](int pad, int max_span_step) {
@@ -279,11 +318,11 @@ __global__ void k_route_2d_batch_inplace(
         int xhi = (x0 < x1 ? x1 : x0) + pad; if (xhi >= GX) xhi = GX - 1;
         int xstep = (max_span_step > 0 && (xhi - xlo) > max_span_step) ? ((xhi - xlo) / max_span_step) : 1;
         for (int xm = xlo; xm <= xhi; xm += xstep) {
-            float tie = 1e-3f * (float)(((h_seed ^ (uint32_t)(xm * 2246822519u)) >> 24) & 255u) / 255.0f;
-            float c = BEND_PEN + tie +
-                      q_h(pref_h, GX, y0, x0, xm) +
-                      q_v(pref_v, GY, xm, y0, y1) +
-                      q_h(pref_h, GX, y1, xm, x1);
+            double tie = 1e-3 * (double)(((h_seed ^ (uint32_t)(xm * 2246822519u)) >> 24) & 255u) / 255.0;
+            double c = BEND_PEN + tie +
+                       q_h(pref_h, GX, y0, x0, xm) +
+                       q_v(pref_v, GY, xm, y0, y1) +
+                       q_h(pref_h, GX, y1, xm, x1);
             if (c < best_c) { best_c = c; best_m = 2; best_s = (uint16_t)xm; }
         }
 
@@ -291,23 +330,113 @@ __global__ void k_route_2d_batch_inplace(
         int yhi = (y0 < y1 ? y1 : y0) + pad; if (yhi >= GY) yhi = GY - 1;
         int ystep = (max_span_step > 0 && (yhi - ylo) > max_span_step) ? ((yhi - ylo) / max_span_step) : 1;
         for (int ym = ylo; ym <= yhi; ym += ystep) {
-            float tie = 1e-3f * (float)(((h_seed ^ (uint32_t)(ym * 3266489917u)) >> 24) & 255u) / 255.0f;
-            float c = BEND_PEN + tie +
-                      q_v(pref_v, GY, x0, y0, ym) +
-                      q_h(pref_h, GX, ym, x0, x1) +
-                      q_v(pref_v, GY, x1, ym, y1);
+            double tie = 1e-3 * (double)(((h_seed ^ (uint32_t)(ym * 3266489917u)) >> 24) & 255u) / 255.0;
+            double c = BEND_PEN + tie +
+                       q_v(pref_v, GY, x0, y0, ym) +
+                       q_h(pref_h, GX, ym, x0, x1) +
+                       q_v(pref_v, GY, x1, ym, y1);
             if (c < best_c) { best_c = c; best_m = 3; best_s = (uint16_t)ym; }
         }
     };
 
     eval_z(detour_pad, 0);
-    if (best_c >= 2000.0f) eval_z(140, 120);
+    if (best_c >= 5e7) eval_z(140, 120);
 
     if (best_m == cur.mode && best_s == cur.split) return;
-    apply_route_2d(e, cur, GX, u_h, u_v, -1);
     Route2D nxt{best_m, best_s};
-    routes[i] = nxt;
-    apply_route_2d(e, nxt, GX, u_h, u_v, +1);
+    apply_route_2d(e, cur, GX, u_h, u_v, -1);
+    float live_cur = eval_route_live_cost(e, cur, -1, nullptr, GX, iter_scale, u_h, u_v, cap_h, cap_v, h_h, h_v);
+    float live_nxt = eval_route_live_cost(e, nxt, -1, nullptr, GX, iter_scale, u_h, u_v, cap_h, cap_v, h_h, h_v);
+    if (live_nxt < live_cur - 1e-3f) {
+        routes[i] = nxt;
+        apply_route_2d(e, nxt, GX, u_h, u_v, +1);
+    } else {
+        apply_route_2d(e, cur, GX, u_h, u_v, +1);
+    }
+}
+
+// IronGPU-GR v9: Dedicated Interleaved Ultra-Long Edge Pattern-RRR Kernel (FP64 Prefix Sums!)
+// Routes ALL edges > 58x42 tiles with exact FP64 history-penalized prefix sums & wide +/-160 detours
+// so long buses never suffer FP32 macro-cost cancellation or stay frozen across congested tiles!
+__global__ void k_route_ultra_batch(
+    const uint32_t* __restrict__ ultra_list, uint32_t n_ultra,
+    uint32_t batch_id, uint32_t num_batches,
+    const EdgeRec* __restrict__ edges,
+    const double* __restrict__ pref_h, const double* __restrict__ pref_v,
+    int GX, int GY, int detour_pad, float iter_scale,
+    const uint8_t* __restrict__ cap_h, const uint8_t* __restrict__ cap_v,
+    const float* __restrict__ h_h, const float* __restrict__ h_v,
+    Route2D* __restrict__ routes, int32_t* __restrict__ maze_slot,
+    const MazePath* __restrict__ maze_pool,
+    int32_t* __restrict__ u_h, int32_t* __restrict__ u_v
+) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t idx = tid * num_batches + batch_id;
+    if (idx >= n_ultra) return;
+    uint32_t i = ultra_list[idx];
+
+    EdgeRec e = edges[i];
+    Route2D cur = routes[i];
+    int32_t cur_slot = maze_slot[i];
+    if (!route_is_congested_2d(e, cur, cur_slot, maze_pool, GX, u_h, u_v, cap_h, cap_v)) return;
+
+    int x0 = e.x0, y0 = e.y0, x1 = e.x1, y1 = e.y1;
+    const double BEND_PEN = 0.25;
+    uint32_t h_seed = i * 2654435761u;
+
+    double best_c = q_h(pref_h, GX, y0, x0, x1) + q_v(pref_v, GY, x1, y0, y1);
+    uint16_t best_m = 0, best_s = (uint16_t)x1;
+
+    double c_vh = q_v(pref_v, GY, x0, y0, y1) + q_h(pref_h, GX, y1, x0, x1);
+    if (c_vh < best_c) { best_c = c_vh; best_m = 1; best_s = (uint16_t)y1; }
+
+    auto eval_z = [&](int pad, int max_steps) {
+        int xlo = (x0 < x1 ? x0 : x1) - pad; if (xlo < 0) xlo = 0;
+        int xhi = (x0 < x1 ? x1 : x0) + pad; if (xhi >= GX) xhi = GX - 1;
+        int xstep = (max_steps > 0 && (xhi - xlo) > max_steps) ? ((xhi - xlo) / max_steps) : 1;
+        for (int xm = xlo; xm <= xhi; xm += xstep) {
+            double tie = 1e-3 * (double)(((h_seed ^ (uint32_t)(xm * 2246822519u)) >> 24) & 255u) / 255.0;
+            double c = BEND_PEN + tie +
+                       q_h(pref_h, GX, y0, x0, xm) +
+                       q_v(pref_v, GY, xm, y0, y1) +
+                       q_h(pref_h, GX, y1, xm, x1);
+            if (c < best_c) { best_c = c; best_m = 2; best_s = (uint16_t)xm; }
+        }
+        int ylo = (y0 < y1 ? y0 : y1) - pad; if (ylo < 0) ylo = 0;
+        int yhi = (y0 < y1 ? y1 : y0) + pad; if (yhi >= GY) yhi = GY - 1;
+        int ystep = (max_steps > 0 && (yhi - ylo) > max_steps) ? ((yhi - ylo) / max_steps) : 1;
+        for (int ym = ylo; ym <= yhi; ym += ystep) {
+            double tie = 1e-3 * (double)(((h_seed ^ (uint32_t)(ym * 3266489917u)) >> 24) & 255u) / 255.0;
+            double c = BEND_PEN + tie +
+                       q_v(pref_v, GY, x0, y0, ym) +
+                       q_h(pref_h, GX, ym, x0, x1) +
+                       q_v(pref_v, GY, x1, ym, y1);
+            if (c < best_c) { best_c = c; best_m = 3; best_s = (uint16_t)ym; }
+        }
+    };
+
+    eval_z(detour_pad, 180);
+    if (best_c >= 5e7) eval_z(240, 220);
+
+    Route2D nxt{best_m, best_s};
+    if (best_m == cur.mode && best_s == cur.split) return;
+
+    // IronGPU-GR v9 LIVE SELF-RIPUP ACCEPTANCE GUARD:
+    // Rip up `cur`, measure TRUE live cost of `cur` vs `nxt` without phantom self-overflow,
+    // and ONLY accept `nxt` if it is strictly better! Kills +40k overflow blowups permanently!
+    if (cur.mode == 4 && cur_slot >= 0) apply_maze_path(maze_pool[cur_slot], GX, u_h, u_v, -1);
+    else apply_route_2d(e, cur, GX, u_h, u_v, -1);
+
+    float live_cur = eval_route_live_cost(e, cur, cur_slot, maze_pool, GX, iter_scale, u_h, u_v, cap_h, cap_v, h_h, h_v);
+    float live_nxt = eval_route_live_cost(e, nxt, -1, nullptr, GX, iter_scale, u_h, u_v, cap_h, cap_v, h_h, h_v);
+
+    if (live_nxt < live_cur - 1e-3f) {
+        routes[i] = nxt;
+        apply_route_2d(e, nxt, GX, u_h, u_v, +1);
+    } else {
+        if (cur.mode == 4 && cur_slot >= 0) apply_maze_path(maze_pool[cur_slot], GX, u_h, u_v, +1);
+        else apply_route_2d(e, cur, GX, u_h, u_v, +1);
+    }
 }
 
 // =============================================================================
@@ -415,7 +544,7 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
         __syncthreads();
 
         const float BEND = 0.25f;
-        const int MAX_IT = (MW <= 32) ? 34 : 56;
+        const int MAX_IT = (MW <= 32) ? 48 : 72;
         for (int it = 0; it < MAX_IT; ++it) {
             if (tid == 0) s_changed = 0;
             __syncthreads();
@@ -567,7 +696,7 @@ __global__ void k_maze_64x48(
 __device__ __forceinline__ float c3d_1d(int32_t u, uint8_t cap, float bias, float sc) {
     float c = (float)cap;
     float nu = (float)u + 1.0f;
-    if (c <= 0.0f) return 4000.0f + 100.0f * nu;
+    if (c <= 0.0f) return 1e8f + 1e5f * nu;
     float ov = (nu > c) ? (nu - c) : 0.0f;
     float r = nu / c;
     return bias + 0.35f * r * r * r + (ov > 0.0f ? sc * (3.0f + 2.0f * ov) * (1.0f + ov / c) : 0.0f);
@@ -738,6 +867,17 @@ static void emit_openroad_guides(
                 add_piece(s.is_h != 0, s.fixed_c, a3.split_c, s.b, a3.lyr_b);
             }
         }
+        // IronGPU-GR v8: Ensure 100% 3D via-pillar connectivity at ALL interior pins & T-junctions on merged segments!
+        size_t n_seg_boxes = boxes.size();
+        for (auto& sp : spans) {
+            for (size_t bi = 0; bi < n_seg_boxes; ++bi) {
+                const auto& b = boxes[bi];
+                if (b.gx0 <= sp.gx && sp.gx <= b.gx1 && b.gy0 <= sp.gy && sp.gy <= b.gy1) {
+                    if (b.layer < sp.lmin) sp.lmin = b.layer;
+                    if (b.layer > sp.lmax) sp.lmax = b.layer;
+                }
+            }
+        }
         for (const auto& sp : spans)
             for (uint8_t l = sp.lmin; l <= sp.lmax; ++l)
                 boxes.push_back({sp.gx, sp.gy, sp.gx, sp.gy, l});
@@ -752,6 +892,29 @@ static void emit_openroad_guides(
         boxes.erase(std::unique(boxes.begin(), boxes.end(), [](const GuideBox& a, const GuideBox& b) {
             return a.layer == b.layer && a.gx0 == b.gx0 && a.gy0 == b.gy0 && a.gx1 == b.gx1 && a.gy1 == b.gy1;
         }), boxes.end());
+
+        // IronGPU-GR v7: Prune 1x1 boxes strictly subsumed by a spanning segment box on the SAME layer
+        size_t n_b = boxes.size();
+        size_t w_b = 0;
+        for (size_t bi = 0; bi < n_b; ++bi) {
+            const GuideBox& b = boxes[bi];
+            bool subsumed = false;
+            if (b.gx0 == b.gx1 && b.gy0 == b.gy1) {
+                for (size_t bj = 0; bj < n_b; ++bj) {
+                    if (bj == bi) continue;
+                    const GuideBox& o = boxes[bj];
+                    if (o.layer != b.layer) continue;
+                    if ((o.gx1 > o.gx0 || o.gy1 > o.gy0) &&
+                        o.gx0 <= b.gx0 && b.gx1 <= o.gx1 &&
+                        o.gy0 <= b.gy0 && b.gy1 <= o.gy1) {
+                        subsumed = true;
+                        break;
+                    }
+                }
+            }
+            if (!subsumed) boxes[w_b++] = b;
+        }
+        boxes.resize(w_b);
 
         fputs(net_names[ni].c_str(), fp);
         fputs("\n(\n", fp);
@@ -823,7 +986,7 @@ int main(int argc, char** argv) {
         pos = (nul == std::string::npos) ? name_bytes : nul + 1;
     }
 
-    const uint32_t MAX_MAZE = 200000;
+    const uint32_t MAX_MAZE = 400000;
     EdgeRec* d_edges = nullptr;
     Route2D* d_r2d = nullptr;
     int32_t* d_maze_slot = nullptr;
@@ -833,10 +996,10 @@ int main(int argc, char** argv) {
     uint8_t *d_cap_m2 = nullptr, *d_cap_m3 = nullptr, *d_cap_m4 = nullptr, *d_cap_m5 = nullptr;
     int32_t *d_uh = nullptr, *d_uv = nullptr;
     float *d_hh = nullptr, *d_hv = nullptr, *d_ch = nullptr, *d_cv = nullptr;
-    float *d_pref_h = nullptr, *d_pref_v = nullptr;
+    double *d_pref_h = nullptr, *d_pref_v = nullptr;
 
-    size_t pref_h_bytes = (size_t)GY * (GX + 1) * sizeof(float);
-    size_t pref_v_bytes = (size_t)GX * (GY + 1) * sizeof(float);
+    size_t pref_h_bytes = (size_t)GY * (GX + 1) * sizeof(double);
+    size_t pref_v_bytes = (size_t)GX * (GY + 1) * sizeof(double);
 
     HIP_CHECK(hipMalloc(&d_edges, num_edges * sizeof(EdgeRec)));
     HIP_CHECK(hipMemcpy(d_edges, h_edges.data(), num_edges * sizeof(EdgeRec), hipMemcpyHostToDevice));
@@ -894,8 +1057,8 @@ int main(int argc, char** argv) {
             uint32_t b_edges = (num_edges + BATCHES_2D - 1) / BATCHES_2D;
             hipLaunchKernelGGL(k_route_2d_batch_inplace, dim3((b_edges + 255) / 256), dim3(256), 0, 0,
                                d_edges, num_edges, b, BATCHES_2D, d_pref_h, d_pref_v,
-                               (int)GX, (int)GY, detour_pad, only_cong,
-                               d_cap_h2d, d_cap_v2d, d_r2d, d_uh, d_uv);
+                               (int)GX, (int)GY, detour_pad, only_cong, iter_scale,
+                               d_cap_h2d, d_cap_v2d, d_hh, d_hv, d_r2d, d_uh, d_uv);
         }
     }
     HIP_CHECK(hipDeviceSynchronize());
@@ -969,7 +1132,7 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto print_2d_ovf = [&](const char* tag) {
+    auto print_2d_ovf = [&](const char* tag) -> long long {
         std::vector<int32_t> th(N_GRID), tv(N_GRID);
         HIP_CHECK(hipMemcpy(th.data(), d_uh, N_GRID * 4, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(tv.data(), d_uv, N_GRID * 4, hipMemcpyDeviceToHost));
@@ -979,10 +1142,14 @@ int main(int argc, char** argv) {
             if (tv[i] > h_cap_v2d[i]) { long long d = tv[i] - h_cap_v2d[i]; ov += d; if (d > mv) mv = d; }
         }
         printf("    [%s] 2D Ovf: total=%lld (H=%lld max=%lld | V=%lld max=%lld)\n", tag, oh + ov, oh, mh, ov, mv);
+        return oh + ov;
     };
 
     print_2d_ovf("After Phase 1 Pat");
-    for (int mr = 0; mr < 8; ++mr) {
+    std::vector<uint32_t> e_ultra;
+    uint32_t* d_ultra_list = nullptr;
+    HIP_CHECK(hipMalloc(&d_ultra_list, num_edges * 4));
+    for (int mr = 0; mr < 28; ++mr) {
         float sc = 8.0f + 8.0f * (float)mr;
         hipLaunchKernelGGL(k_update_cost_2d, dim3((N_GRID + 255) / 256), dim3(256), 0, 0,
                            d_uh, d_uv, d_cap_h2d, d_cap_v2d, d_hh, d_hv, d_ch, d_cv,
@@ -998,21 +1165,42 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMemcpy(h_cong_list.data(), d_cong_list, h_cong * 4, hipMemcpyDeviceToHost));
 
         std::vector<uint32_t> e_short, e_long;
-        e_short.reserve(h_cong); e_long.reserve(h_cong / 4);
-        uint32_t n_ultra = 0;
+        e_short.reserve(h_cong); e_long.reserve(h_cong / 4); e_ultra.clear();
         for (uint32_t ei : h_cong_list) {
             const EdgeRec& e = h_edges[ei];
             int dx = abs((int)e.x1 - (int)e.x0), dy = abs((int)e.y1 - (int)e.y0);
             if (dx <= 26 && dy <= 26) e_short.push_back(ei);
             else if (dx <= 58 && dy <= 42) e_long.push_back(ei);
-            else n_ultra++;
+            else e_ultra.push_back(ei);
         }
-        printf("  [Maze Round %d] congested edges=%u (short<=26:%zu, med<=58x42:%zu, ultra:%u)\n",
-               mr, h_cong, e_short.size(), e_long.size(), n_ultra);
+        printf("  [Maze Round %d] congested edges=%u (short<=26:%zu, med<=58x42:%zu, ultra:%zu)\n",
+               mr, h_cong, e_short.size(), e_long.size(), e_ultra.size());
+
+        // IronGPU-GR v9: Ultra-Fine Batched Ultra-Long Edge Pattern-RRR (kills herd-effect oscillation!)
+        // Only ~10-16 spatially scattered edges route per prefix-sum snapshot -> zero corridor stampedes!
+        if (!e_ultra.empty()) {
+            uint32_t nu = (uint32_t)e_ultra.size();
+            HIP_CHECK(hipMemcpy(d_ultra_list, e_ultra.data(), nu * 4, hipMemcpyHostToDevice));
+            const uint32_t U_BATCHES = std::min<uint32_t>(nu, 1024u);
+            int upad = (mr < 4) ? 48 : ((mr < 8) ? 96 : 160);
+            for (uint32_t ub = 0; ub < U_BATCHES; ++ub) {
+                hipLaunchKernelGGL(k_update_cost_2d, dim3((N_GRID + 255) / 256), dim3(256), 0, 0,
+                                   d_uh, d_uv, d_cap_h2d, d_cap_v2d, d_hh, d_hv, d_ch, d_cv,
+                                   (int)N_GRID, 0.0f, sc, 0);
+                hipLaunchKernelGGL(k_prefix_h, dim3((GY + 255) / 256), dim3(256), 0, 0, d_ch, d_pref_h, (int)GX, (int)GY);
+                hipLaunchKernelGGL(k_prefix_v, dim3((GX + 255) / 256), dim3(256), 0, 0, d_cv, d_pref_v, (int)GX, (int)GY);
+                uint32_t b_u = (nu + U_BATCHES - 1) / U_BATCHES;
+                hipLaunchKernelGGL(k_route_ultra_batch, dim3((b_u + 255) / 256), dim3(256), 0, 0,
+                                   d_ultra_list, nu, ub, U_BATCHES, d_edges, d_pref_h, d_pref_v,
+                                   (int)GX, (int)GY, upad, sc, d_cap_h2d, d_cap_v2d, d_hh, d_hv,
+                                   d_r2d, d_maze_slot, d_maze_pool, d_uh, d_uv);
+            }
+        }
         run_persistent_scale(32, 32, 26, 26, false, e_short, sc);
         run_persistent_scale(64, 48, 58, 42, true,  e_long,  sc);
-        print_2d_ovf("After Round");
+        if (print_2d_ovf("After Round") == 0) break;
     }
+    HIP_CHECK(hipFree(d_ultra_list));
     HIP_CHECK(hipDeviceSynchronize());
     auto t1b = std::chrono::high_resolution_clock::now();
 
@@ -1029,19 +1217,21 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMemcpy(h_maze.data(), d_maze_pool, h_maze_used * sizeof(MazePath), hipMemcpyDeviceToHost));
 
     std::vector<Seg2D> h_segs; h_segs.reserve(num_edges * 3);
+    std::vector<Seg2D> net_tmp; net_tmp.reserve(64);
     std::vector<uint32_t> net_seg_off(num_nets, 0), net_seg_cnt(num_nets, 0);
     auto push_seg = [&](uint32_t nid, uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
         if (x0 == x1 && y0 == y1) return;
         if (y0 == y1) {
             uint16_t a = x0 < x1 ? x0 : x1, b = x0 < x1 ? x1 : x0;
-            h_segs.push_back({nid, y0, a, b, 1, 0});
+            net_tmp.push_back({nid, y0, a, b, 1, 0});
         } else {
             uint16_t a = y0 < y1 ? y0 : y1, b = y0 < y1 ? y1 : y0;
-            h_segs.push_back({nid, x0, a, b, 0, 0});
+            net_tmp.push_back({nid, x0, a, b, 0, 0});
         }
     };
     for (uint32_t ni = 0; ni < num_nets; ++ni) {
         net_seg_off[ni] = (uint32_t)h_segs.size();
+        net_tmp.clear();
         const NetMeta& m = h_metas[ni];
         for (uint32_t ei = 0; ei < m.edge_cnt; ++ei) {
             uint32_t idx = m.edge_off + ei;
@@ -1056,6 +1246,27 @@ int main(int argc, char** argv) {
                 for (int k = 0; k + 1 < (int)mp.n_pts; ++k)
                     push_seg(ni, mp.px[k], mp.py[k], mp.px[k + 1], mp.py[k + 1]);
             }
+        }
+        // IronGPU-GR v8: Merge overlapping/touching collinear segments within each net (eliminates RMST double-counting!)
+        if (net_tmp.size() > 1) {
+            std::sort(net_tmp.begin(), net_tmp.end(), [](const Seg2D& s0, const Seg2D& s1) {
+                if (s0.is_h != s1.is_h) return s0.is_h < s1.is_h;
+                if (s0.fixed_c != s1.fixed_c) return s0.fixed_c < s1.fixed_c;
+                if (s0.a != s1.a) return s0.a < s1.a;
+                return s0.b < s1.b;
+            });
+            for (const auto& s : net_tmp) {
+                if (!h_segs.empty() && h_segs.size() > net_seg_off[ni]) {
+                    auto& prev = h_segs.back();
+                    if (prev.is_h == s.is_h && prev.fixed_c == s.fixed_c && s.a <= prev.b) {
+                        if (s.b > prev.b) prev.b = s.b;
+                        continue;
+                    }
+                }
+                h_segs.push_back(s);
+            }
+        } else if (net_tmp.size() == 1) {
+            h_segs.push_back(net_tmp[0]);
         }
         net_seg_cnt[ni] = (uint32_t)h_segs.size() - net_seg_off[ni];
     }
@@ -1167,7 +1378,7 @@ int main(int argc, char** argv) {
     double ms_gpu  = ms_p1 + ms_maze + ms_p2;
 
     printf("\n==============================================================================\n");
-    printf("  IronGPU-GR v6: 9-COLOR ZERO-OVERLAP LDS MAZE + 1-VIA-HOP 3D GLOBAL ROUTER\n");
+    printf("  IronGPU-GR v9: RSMT + FP64 SELF-RIPUP + 9-COLOR LDS MAZE + 3D ROUTER\n");
     printf("  GPU #%d: %s (%d CUs)\n", gpu_id, prop.name, prop.multiProcessorCount);
     printf("==============================================================================\n");
     printf("  Design:     %u nets (%u pins -> %u subnets -> %u 2D segs) on %ux%u grid\n",
