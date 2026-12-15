@@ -32,8 +32,10 @@
 #include <string>
 #include <vector>
 
-static constexpr uint32_t FREE_ID = 0xFFFFFFFFu;
-static constexpr uint32_t OBS_ID  = 0xFFFFFFFEu;
+static constexpr uint32_t FREE_ID  = 0xFFFFFFFFu;
+static constexpr uint32_t OBS_ID   = 0xFFFFFFFEu;
+static constexpr uint32_t TRUNK_OW = 0xFFFFFFFDu;
+static constexpr uint32_t PIN_OW   = 0xFFFFFFFCu;
 
 struct NetRec {
     uint32_t pin_off, pin_cnt, guide_off, guide_cnt;
@@ -84,18 +86,20 @@ struct MazeTask {
 
 struct OutSeg {
     uint32_t net_id;
+    uint32_t owner_id;     // TRUNK_OW for permanent trunks, else task_id
     uint16_t tx0, ty0, tx1, ty1;
+    uint16_t gen;          // generation at emission (for exact RRR stale filtering!)
     uint8_t  layer;        // 1..5
     uint8_t  pad;
-    uint16_t pad2;
 };
 
 struct OutVia {
     uint32_t net_id;
+    uint32_t owner_id;     // task_id
     uint16_t tx, ty;
+    uint16_t gen;
     uint8_t  via_idx;      // 1..4 (Via1..Via4)
     uint8_t  pad;
-    uint16_t pad2;
 };
 
 // =============================================================================
@@ -109,7 +113,7 @@ __global__ void k_fill_u32(uint32_t* dst, uint64_t n, uint32_t val) {
 
 __global__ void k_stamp_obstacles(
     const ObsRec* __restrict__ obs, uint32_t n_obs,
-    int NX, int NY, uint32_t* __restrict__ occ
+    int NX, int NY, uint32_t* __restrict__ occ, uint32_t* __restrict__ towner
 ) {
     uint32_t oi = blockIdx.x;
     if (oi >= n_obs) return;
@@ -125,14 +129,16 @@ __global__ void k_stamp_obstacles(
         int tx = (int)o.tx0 + dx;
         int ty = (int)o.ty0 + dy;
         if (tx >= 0 && tx < NX && ty >= 0 && ty < NY) {
-            occ[z_off + (uint64_t)ty * (uint64_t)NX + (uint64_t)tx] = OBS_ID;
+            uint64_t g = z_off + (uint64_t)ty * (uint64_t)NX + (uint64_t)tx;
+            occ[g] = OBS_ID;
+            towner[g] = OBS_ID;
         }
     }
 }
 
 __global__ void k_stamp_pins(
     const PinRec* __restrict__ pins, uint32_t n_pins,
-    int NX, int NY, uint32_t* __restrict__ occ
+    int NX, int NY, uint32_t* __restrict__ occ, uint32_t* __restrict__ towner
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pins) return;
@@ -140,12 +146,12 @@ __global__ void k_stamp_pins(
     if (p.layer < 1 || p.layer > 5) return;
     uint64_t plane = (uint64_t)NY * (uint64_t)NX;
     uint64_t g = (uint64_t)(p.layer - 1) * plane + (uint64_t)p.ty * (uint64_t)NX + (uint64_t)p.tx;
-    atomicCAS(&occ[g], FREE_ID, p.net_id);
+    if (atomicCAS(&occ[g], FREE_ID, p.net_id) == FREE_ID) towner[g] = PIN_OW;
     // CRITICAL: Reserve Via1 landing pad on Metal2 (z=1) for every Metal1 standard-cell pin
     // so Stage 1 Track Assignment NEVER drops another net's M2 trunk onto this pin's Via1!
     if (p.layer == 1) {
         uint64_t g2 = 1ull * plane + (uint64_t)p.ty * (uint64_t)NX + (uint64_t)p.tx;
-        atomicCAS(&occ[g2], FREE_ID, p.net_id);
+        if (atomicCAS(&occ[g2], FREE_ID, p.net_id) == FREE_ID) towner[g2] = PIN_OW;
     }
 }
 
@@ -160,6 +166,7 @@ __global__ void k_ta_obs_aware(
     const TrunkTask* __restrict__ tasks,
     TrunkResult* __restrict__ results,
     uint32_t* __restrict__ occ,
+    uint32_t* __restrict__ towner,
     OutSeg* __restrict__ out_segs,
     uint32_t* __restrict__ out_seg_cnt,
     uint32_t max_out_segs,
@@ -187,10 +194,27 @@ __global__ void k_ta_obs_aware(
 
         int best_t = -1;
         int best_lyr = layer;
-        // Bidirectional same-direction layer fallback (M2<->M4, M3<->M5) + +/-4 track band expansion!
-        int other_l = (layer == 2) ? 4 : ((layer == 4) ? 2 : ((layer == 3) ? 5 : 3));
-        int cand_layers[4] = {layer, other_l, layer, other_l};
-        int cand_pad[4]    = {0,     0,       4,     4};
+        // CRITICAL: Keep Metal2 (pin Via1 escape layer!) 100% OPEN for Stage 2 pin escape!
+        // Vertical trunks stay on Metal4 (same 1120 DBU pitch, ZERO standard-cell pins!);
+        // Long horizontal trunks (>=60 tracks) try Metal5 first, else Metal3 then Metal5!
+        int cand_layers[4];
+        int cand_pad[4];
+        if (!is_h) {
+            cand_layers[0] = 4; cand_pad[0] = 0;
+            cand_layers[1] = 4; cand_pad[1] = 6;
+            cand_layers[2] = 4; cand_pad[2] = 12;
+            cand_layers[3] = 2; cand_pad[3] = 0; // M2 last resort ONLY inside exact guide band
+        } else if ((b - a) >= 60) {
+            cand_layers[0] = 5; cand_pad[0] = 0;
+            cand_layers[1] = 5; cand_pad[1] = 6;
+            cand_layers[2] = 3; cand_pad[2] = 0;
+            cand_layers[3] = 3; cand_pad[3] = 6;
+        } else {
+            cand_layers[0] = 3; cand_pad[0] = 0;
+            cand_layers[1] = 5; cand_pad[1] = 0;
+            cand_layers[2] = 3; cand_pad[2] = 6;
+            cand_layers[3] = 5; cand_pad[3] = 6;
+        }
         int max_t = is_h ? (NY - 1) : (NX - 1);
         for (int ci = 0; ci < 4 && best_t < 0; ++ci) {
             int cl = cand_layers[ci];
@@ -225,12 +249,13 @@ __global__ void k_ta_obs_aware(
                 uint64_t g = cz_off + (is_h ? ((uint64_t)best_t * (uint64_t)NX + (uint64_t)c)
                                             : ((uint64_t)c * (uint64_t)NX + (uint64_t)best_t));
                 occ[g] = tk.net_id;
+                towner[g] = TRUNK_OW;
             }
             results[ti] = {(uint16_t)best_t, 1, (uint8_t)best_lyr};
             uint32_t pos = atomicAdd(out_seg_cnt, 1u);
             if (pos < max_out_segs) {
-                if (is_h) out_segs[pos] = {tk.net_id, (uint16_t)a, (uint16_t)best_t, (uint16_t)b, (uint16_t)best_t, (uint8_t)best_lyr, 0, 0};
-                else      out_segs[pos] = {tk.net_id, (uint16_t)best_t, (uint16_t)a, (uint16_t)best_t, (uint16_t)b, (uint8_t)best_lyr, 0, 0};
+                if (is_h) out_segs[pos] = {tk.net_id, TRUNK_OW, (uint16_t)a, (uint16_t)best_t, (uint16_t)b, (uint16_t)best_t, 0, (uint8_t)best_lyr, 0};
+                else      out_segs[pos] = {tk.net_id, TRUNK_OW, (uint16_t)best_t, (uint16_t)a, (uint16_t)best_t, (uint16_t)b, 0, (uint8_t)best_lyr, 0};
             }
             loc_ok++;
         } else {
@@ -251,7 +276,8 @@ struct WaypointLink {
 __global__ void k_snap_waypoints(
     const WaypointLink* __restrict__ wps, uint32_t n_wps,
     MazeTask* __restrict__ tasks, int NX, int NY,
-    uint32_t* __restrict__ occ, uint32_t* __restrict__ d_snapped
+    uint32_t* __restrict__ occ, uint32_t* __restrict__ towner,
+    uint32_t* __restrict__ d_snapped
 ) {
     uint32_t wi = blockIdx.x * blockDim.x + threadIdx.x;
     if (wi >= n_wps) return;
@@ -269,11 +295,15 @@ __global__ void k_snap_waypoints(
         return (v == FREE_ID || v == nid);
     };
 
-    if (is_ok(bx, by, bz)) return;
+    if (is_ok(bx, by, bz)) {
+        uint64_t g = (uint64_t)(bz + 1) * plane + (uint64_t)by * (uint64_t)NX + (uint64_t)bx;
+        if (atomicCAS(&occ[g], FREE_ID, nid) == FREE_ID) towner[g] = PIN_OW;
+        return;
+    }
 
     int best_x = bx, best_y = by, best_z = bz;
     bool found = false;
-    for (int r = 0; r <= 4 && !found; ++r) {
+    for (int r = 0; r <= 8 && !found; ++r) {
         for (int dz = 0; dz < 4 && !found; ++dz) {
             int z = (bz + dz) & 3;
             for (int dy = -r; dy <= r && !found; ++dy) {
@@ -285,6 +315,7 @@ __global__ void k_snap_waypoints(
                         uint64_t g = (uint64_t)(z + 1) * plane + (uint64_t)y * (uint64_t)NX + (uint64_t)x;
                         uint32_t old = atomicCAS(&occ[g], FREE_ID, nid);
                         if (old == FREE_ID || old == nid) {
+                            if (old == FREE_ID) towner[g] = PIN_OW;
                             best_x = x; best_y = y; best_z = z;
                             found = true;
                             break;
@@ -315,10 +346,10 @@ __global__ void k_snap_waypoints(
 // trunk-to-trunk, and local pin-to-pin task with exact short avoidance and
 // same-net zero-cost copper reuse, commits back to `d_occ`, and emits exact
 // physical wire segments & vias!
-static constexpr int MW = 48;
+static constexpr int MW = 64;
 static constexpr int MH = 48;
 static constexpr int ML = 4;              // z = 0:M2(V), 1:M3(H), 2:M4(V), 3:M5(H)
-static constexpr int MN = MW * MH * ML;   // 9,216 3D nodes -> 36 KB LDS!
+static constexpr int MN = MW * MH * ML;   // 12,288 3D nodes -> 48 KB LDS (fits 64 KB R9700 LDS!)
 
 __device__ __forceinline__ int midx(int x, int y, int z) {
     return (z * MH + y) * MW + x;
@@ -334,14 +365,20 @@ __global__ void k_drt_maze_48x48x4(
     const uint32_t* __restrict__ bin_cnts,
     uint32_t num_bins,
     const MazeTask* __restrict__ tasks,
+    uint32_t total_tasks,
     int NX, int NY,
-    int allow_soft_short, // 0 = strict 0-short pass, 1 = soft-penalty fallback
+    int route_mode, // 0 = strict 0-short, 1 = GPU PathFinder RRR ripup, 2 = soft-short fallback
     uint32_t* __restrict__ occ,
-    uint8_t* __restrict__ task_done,
+    uint32_t* __restrict__ towner,
+    uint8_t*  __restrict__ hist,
+    uint8_t*  __restrict__ task_done,
+    uint16_t* __restrict__ task_gen,
+    uint8_t*  __restrict__ task_ripped,
     OutSeg* __restrict__ out_segs, uint32_t* __restrict__ out_seg_cnt, uint32_t max_segs,
     OutVia* __restrict__ out_vias, uint32_t* __restrict__ out_via_cnt, uint32_t max_vias,
     uint32_t* __restrict__ d_clean_cnt,
-    uint32_t* __restrict__ d_fail_cnt
+    uint32_t* __restrict__ d_fail_cnt,
+    uint32_t* __restrict__ d_diag // [0]=oob, [1]=src_boxed, [2]=tgt_boxed, [3]=mid_blocked
 ) {
     uint32_t bi = blockIdx.x;
     if (bi >= num_bins) return;
@@ -349,10 +386,10 @@ __global__ void k_drt_maze_48x48x4(
     uint32_t bcnt = bin_cnts[bi];
     if (bcnt == 0) return;
 
-    // 36 KB LDS total -> 100% fits R9700 64 KB LDS with high CU occupancy!
-    __shared__ uint16_t s_dist[MN]; // 18 KB
-    __shared__ uint8_t  s_dir[MN];  //  9 KB: 1:-X, 2:+X, 3:-Y, 4:+Y, 5:-Z, 6:+Z
-    __shared__ uint8_t  s_blk[MN];  //  9 KB: 0=free, 1=same-net, 2=obs/other, 3=other(soft)
+    // 48 KB LDS total -> 100% fits R9700 64 KB LDS!
+    __shared__ uint16_t s_dist[MN]; // 24 KB
+    __shared__ uint8_t  s_dir[MN];  // 12 KB: 1:-X, 2:+X, 3:-Y, 4:+Y, 5:-Z, 6:+Z
+    __shared__ uint8_t  s_blk[MN];  // 12 KB: 0=free, 1=same-net, 2=hard-blk, 3=soft-short, 4=rippable
     __shared__ int      s_changed;
 
     int tid = threadIdx.x;
@@ -363,6 +400,7 @@ __global__ void k_drt_maze_48x48x4(
         if (task_done[ti]) continue;
 
         MazeTask tk = tasks[ti];
+        uint16_t my_gen = task_gen[ti];
         int x0 = tk.x0, y0 = tk.y0, z0 = tk.z0;
         int x1 = tk.x1, y1 = tk.y1, z1 = tk.z1;
 
@@ -379,6 +417,7 @@ __global__ void k_drt_maze_48x48x4(
         int tx = x1 - wx0, ty = y1 - wy0;
         if (sx < 0 || sx >= MW || sy < 0 || sy >= MH ||
             tx < 0 || tx >= MW || ty < 0 || ty >= MH) {
+            if (tid == 0) { atomicAdd(d_fail_cnt, 1u); if (d_diag) atomicAdd(&d_diag[0], 1u); }
             continue;
         }
 
@@ -392,7 +431,6 @@ __global__ void k_drt_maze_48x48x4(
             int gy = wy0 + ly;
 
             uint8_t blk = 0;
-            // Enforce Metal5 stride-2 Y grid (odd Y forbidden on M5!)
             if (z == 3 && (gy & 1)) {
                 blk = 2;
             } else {
@@ -401,7 +439,13 @@ __global__ void k_drt_maze_48x48x4(
                 if (owner == FREE_ID) blk = 0;
                 else if (owner == tk.net_id) blk = 1;
                 else if (owner == OBS_ID) blk = 2;
-                else blk = allow_soft_short ? 3 : 2;
+                else if (route_mode == 0) blk = 2;
+                else if (route_mode == 1) {
+                    uint32_t tw = load_occ_l2(&towner[g]);
+                    blk = (tw < total_tasks) ? 4 : 2; // only rip other MazeTasks, NEVER pins/trunks/obs!
+                } else {
+                    blk = 3;
+                }
             }
             s_blk[idx]  = blk;
             s_dist[idx] = 60000u;
@@ -412,7 +456,6 @@ __global__ void k_drt_maze_48x48x4(
         if (tid == 0) {
             int s_idx = midx(sx, sy, z0);
             int t_idx = midx(tx, ty, z1);
-            // Source & target are own-net access points (allow escape even if pin sits near M2 obs!)
             s_blk[s_idx] = 1;
             s_blk[t_idx] = 1;
             s_dist[s_idx] = 0;
@@ -420,7 +463,7 @@ __global__ void k_drt_maze_48x48x4(
         __syncthreads();
 
         // Race-free 3D Red-Black Wavefront shortest-path search in LDS
-        const int MAX_IT = 72;
+        const int MAX_IT = 128;
         for (int it = 0; it < MAX_IT; ++it) {
             if (tid == 0) s_changed = 0;
             __syncthreads();
@@ -435,12 +478,22 @@ __global__ void k_drt_maze_48x48x4(
 
                     uint8_t blk = s_blk[idx];
                     if (blk == 2) continue;
-                    // Preferred direction: z=0,2 (M2/M4) Vertical; z=1,3 (M3/M5) Horizontal
                     bool pref_h = (z == 1 || z == 3);
                     uint16_t step_h = (blk == 1) ? 1u : (pref_h ? 2u : 9u);
                     uint16_t step_v = (blk == 1) ? 1u : (pref_h ? 9u : 2u);
                     uint16_t step_z = (blk == 1) ? 2u : 7u;
-                    uint16_t soft_p = (blk == 3) ? 400u : 0u;
+                    uint16_t extra_p = 0u;
+                    if (blk == 3) {
+                        extra_p = 400u;
+                    } else if (blk == 4) {
+                        uint64_t g = (uint64_t)(z + 1) * plane + (uint64_t)(wy0 + ly) * (uint64_t)NX + (uint64_t)(wx0 + lx);
+                        // Surgical 1-rip-max cost: 10,000 + history -> max_accept 19,000 allows <=1 ripped cell!
+                        extra_p = (uint16_t)min(25000u, 10000u + 100u * (uint32_t)hist[g]);
+                    } else if (blk == 0 && route_mode <= 1) {
+                        uint64_t g = (uint64_t)(z + 1) * plane + (uint64_t)(wy0 + ly) * (uint64_t)NX + (uint64_t)(wx0 + lx);
+                        uint8_t h = hist[g];
+                        if (h) extra_p = (uint16_t)(4u * (uint32_t)h);
+                    }
 
                     uint16_t best = s_dist[idx];
                     uint8_t bdir = s_dir[idx];
@@ -448,7 +501,7 @@ __global__ void k_drt_maze_48x48x4(
                     auto relax = [&](int nidx, uint16_t cost, uint8_t d) {
                         uint16_t nd = s_dist[nidx];
                         if (nd < 55000u) {
-                            uint32_t cand = (uint32_t)nd + (uint32_t)cost + (uint32_t)soft_p;
+                            uint32_t cand = (uint32_t)nd + (uint32_t)cost + (uint32_t)extra_p;
                             if (cand < (uint32_t)best) { best = (uint16_t)cand; bdir = d; }
                         }
                     };
@@ -475,22 +528,35 @@ __global__ void k_drt_maze_48x48x4(
             if (done_w) break;
         }
 
-        // Backtrack on tid==0, commit live to d_occ, emit collinear wire segments & vias!
+        // Backtrack on tid==0, commit live to d_occ/d_towner (and rip blockers in RRR mode!), emit segs & vias!
         if (tid == 0) {
             int t_idx = midx(tx, ty, z1);
-            bool ok = (s_dist[t_idx] < 55000u);
+            uint16_t max_accept = (route_mode == 1) ? 29000u : 55000u; // <=2 surgical rips max!
+            bool ok = (s_dist[t_idx] < max_accept);
             if (ok) {
                 int cx_b = tx, cy_b = ty, cz_b = z1;
-                // Track current collinear run on layer cz_b
                 int run_x0 = cx_b, run_y0 = cy_b, run_z = cz_b;
                 uint8_t prev_d = 0;
                 int guard = 0;
 
-                // Stamp endpoint
-                {
-                    uint64_t g = (uint64_t)(cz_b + 1) * plane + (uint64_t)(wy0 + cy_b) * (uint64_t)NX + (uint64_t)(wx0 + cx_b);
-                    if (occ[g] == FREE_ID) occ[g] = tk.net_id;
-                }
+                auto claim_cell = [&](int lx_c, int ly_c, int lz_c) {
+                    uint64_t g = (uint64_t)(lz_c + 1) * plane + (uint64_t)(wy0 + ly_c) * (uint64_t)NX + (uint64_t)(wx0 + lx_c);
+                    uint32_t cur_occ = occ[g];
+                    if (cur_occ == FREE_ID) {
+                        occ[g] = tk.net_id;
+                        towner[g] = ti;
+                    } else if (route_mode == 1 && cur_occ != tk.net_id) {
+                        uint32_t old_t = towner[g];
+                        if (old_t < total_tasks && old_t != ti) {
+                            task_ripped[old_t] = 1;
+                            if (hist[g] < 240) hist[g] = (uint8_t)(hist[g] + 4);
+                            occ[g] = tk.net_id;
+                            towner[g] = ti;
+                        }
+                    }
+                };
+
+                claim_cell(cx_b, cy_b, cz_b);
 
                 while ((cx_b != sx || cy_b != sy || cz_b != z0) && guard++ < 512) {
                     uint8_t d = s_dir[midx(cx_b, cy_b, cz_b)];
@@ -504,43 +570,40 @@ __global__ void k_drt_maze_48x48x4(
                     else if (d == 5) nz_b--;
                     else if (d == 6) nz_b++;
 
-                    // Flush collinear metal segment if direction changed or switching layers
                     if (prev_d != 0 && d != prev_d) {
                         if (run_x0 != cx_b || run_y0 != cy_b) {
                             uint32_t pos = atomicAdd(out_seg_cnt, 1u);
                             if (pos < max_segs) {
                                 out_segs[pos] = {
-                                    tk.net_id,
+                                    tk.net_id, ti,
                                     (uint16_t)(wx0 + run_x0), (uint16_t)(wy0 + run_y0),
                                     (uint16_t)(wx0 + cx_b),   (uint16_t)(wy0 + cy_b),
-                                    (uint8_t)(run_z + 2), 0, 0
+                                    my_gen, (uint8_t)(run_z + 2), 0
                                 };
                             }
                         }
                         run_x0 = cx_b; run_y0 = cy_b; run_z = cz_b;
                     }
 
-                    // If moving vertically in Z, emit exact Via2/Via3/Via4!
                     if (d == 5 || d == 6) {
                         if (run_x0 != cx_b || run_y0 != cy_b) {
                             uint32_t pos = atomicAdd(out_seg_cnt, 1u);
                             if (pos < max_segs) {
                                 out_segs[pos] = {
-                                    tk.net_id,
+                                    tk.net_id, ti,
                                     (uint16_t)(wx0 + run_x0), (uint16_t)(wy0 + run_y0),
                                     (uint16_t)(wx0 + cx_b),   (uint16_t)(wy0 + cy_b),
-                                    (uint8_t)(run_z + 2), 0, 0
+                                    my_gen, (uint8_t)(run_z + 2), 0
                                 };
                             }
                         }
                         int lo_z = (cz_b < nz_b) ? cz_b : nz_b;
                         uint32_t vpos = atomicAdd(out_via_cnt, 1u);
                         if (vpos < max_vias) {
-                            // z=0 is Metal2, so lo_z=0 -> Via2 (via_idx=2), lo_z=1 -> Via3, lo_z=2 -> Via4
                             out_vias[vpos] = {
-                                tk.net_id,
+                                tk.net_id, ti,
                                 (uint16_t)(wx0 + cx_b), (uint16_t)(wy0 + cy_b),
-                                (uint8_t)(lo_z + 2), 0, 0
+                                my_gen, (uint8_t)(lo_z + 2), 0
                             };
                         }
                         run_x0 = nx_b; run_y0 = ny_b; run_z = nz_b;
@@ -548,9 +611,7 @@ __global__ void k_drt_maze_48x48x4(
 
                     cx_b = nx_b; cy_b = ny_b; cz_b = nz_b;
                     prev_d = d;
-
-                    uint64_t g = (uint64_t)(cz_b + 1) * plane + (uint64_t)(wy0 + cy_b) * (uint64_t)NX + (uint64_t)(wx0 + cx_b);
-                    if (occ[g] == FREE_ID) occ[g] = tk.net_id;
+                    claim_cell(cx_b, cy_b, cz_b);
                 }
 
                 if (ok) {
@@ -558,10 +619,10 @@ __global__ void k_drt_maze_48x48x4(
                         uint32_t pos = atomicAdd(out_seg_cnt, 1u);
                         if (pos < max_segs) {
                             out_segs[pos] = {
-                                tk.net_id,
+                                tk.net_id, ti,
                                 (uint16_t)(wx0 + run_x0), (uint16_t)(wy0 + run_y0),
                                 (uint16_t)(wx0 + cx_b),   (uint16_t)(wy0 + cy_b),
-                                (uint8_t)(run_z + 2), 0, 0
+                                my_gen, (uint8_t)(run_z + 2), 0
                             };
                         }
                     }
@@ -572,9 +633,90 @@ __global__ void k_drt_maze_48x48x4(
                 }
             } else {
                 atomicAdd(d_fail_cnt, 1u);
+                if (d_diag && route_mode == 0) {
+                    auto has_exit = [&](int x, int y, int z) -> bool {
+                        if (x > 0      && s_blk[midx(x - 1, y, z)] != 2) return true;
+                        if (x + 1 < MW && s_blk[midx(x + 1, y, z)] != 2) return true;
+                        if (y > 0      && s_blk[midx(x, y - 1, z)] != 2) return true;
+                        if (y + 1 < MH && s_blk[midx(x, y + 1, z)] != 2) return true;
+                        if (z > 0      && s_blk[midx(x, y, z - 1)] != 2) return true;
+                        if (z + 1 < ML && s_blk[midx(x, y, z + 1)] != 2) return true;
+                        return false;
+                    };
+                    if (!has_exit(sx, sy, z0)) atomicAdd(&d_diag[1], 1u);
+                    else if (!has_exit(tx, ty, z1)) atomicAdd(&d_diag[2], 1u);
+                    else atomicAdd(&d_diag[3], 1u);
+                }
             }
         }
         __syncthreads();
+    }
+}
+
+// =============================================================================
+// Stage 2B: Parallel GPU RRR Unroll Kernels (< 0.5 ms per RRR round!)
+// =============================================================================
+__global__ void k_unroll_ripped_segs(
+    const OutSeg* __restrict__ segs, uint32_t seg_cnt, uint32_t total_tasks,
+    const uint8_t* __restrict__ task_ripped, const uint16_t* __restrict__ task_gen,
+    int NX, int NY, uint32_t* __restrict__ occ, uint32_t* __restrict__ towner
+) {
+    uint32_t si = blockIdx.x * blockDim.x + threadIdx.x;
+    if (si >= seg_cnt) return;
+    OutSeg s = segs[si];
+    if (s.owner_id >= total_tasks) return;
+    if (!task_ripped[s.owner_id] || s.gen != task_gen[s.owner_id]) return;
+    if (s.layer < 2 || s.layer > 5) return;
+    uint64_t z_off = (uint64_t)(s.layer - 1) * (uint64_t)NY * (uint64_t)NX;
+    int x0 = s.tx0, y0 = s.ty0, x1 = s.tx1, y1 = s.ty1;
+    int dx = (x1 > x0) ? 1 : ((x1 < x0) ? -1 : 0);
+    int dy = (y1 > y0) ? 1 : ((y1 < y0) ? -1 : 0);
+    int steps = max(abs(x1 - x0), abs(y1 - y0));
+    for (int k = 0; k <= steps; ++k) {
+        int x = x0 + dx * k, y = y0 + dy * k;
+        uint64_t g = z_off + (uint64_t)y * (uint64_t)NX + (uint64_t)x;
+        if (towner[g] == s.owner_id) {
+            towner[g] = FREE_ID;
+            occ[g] = FREE_ID;
+        }
+    }
+}
+
+__global__ void k_unroll_ripped_vias(
+    const OutVia* __restrict__ vias, uint32_t via_cnt, uint32_t total_tasks,
+    const uint8_t* __restrict__ task_ripped, const uint16_t* __restrict__ task_gen,
+    int NX, int NY, uint32_t* __restrict__ occ, uint32_t* __restrict__ towner
+) {
+    uint32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vi >= via_cnt) return;
+    OutVia v = vias[vi];
+    if (v.owner_id >= total_tasks) return;
+    if (!task_ripped[v.owner_id] || v.gen != task_gen[v.owner_id]) return;
+    uint64_t plane = (uint64_t)NY * (uint64_t)NX;
+    for (int lyr = (int)v.via_idx; lyr <= (int)v.via_idx + 1; ++lyr) {
+        if (lyr < 2 || lyr > 5) continue;
+        uint64_t g = (uint64_t)(lyr - 1) * plane + (uint64_t)v.ty * (uint64_t)NX + (uint64_t)v.tx;
+        if (towner[g] == v.owner_id) {
+            towner[g] = FREE_ID;
+            occ[g] = FREE_ID;
+        }
+    }
+}
+
+__global__ void k_finalize_ripup(
+    uint32_t total_tasks,
+    uint8_t* __restrict__ task_ripped,
+    uint16_t* __restrict__ task_gen,
+    uint8_t* __restrict__ task_done,
+    uint32_t* __restrict__ d_rip_cnt
+) {
+    uint32_t ti = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ti >= total_tasks) return;
+    if (task_ripped[ti]) {
+        task_gen[ti] = (uint16_t)(task_gen[ti] + 1u);
+        task_done[ti] = 0;
+        task_ripped[ti] = 0;
+        atomicAdd(d_rip_cnt, 1u);
     }
 }
 
@@ -633,12 +775,17 @@ int main(int argc, char** argv) {
 
     auto t_io = std::chrono::high_resolution_clock::now();
 
-    // Allocate full-chip 3D physical track grid in VRAM (5 layers x NY x NX x 4B)
+    // Allocate full-chip 3D physical track grid in VRAM (5 layers x NY x NX: occ + towner + hist = 2.88 GB VRAM!)
     uint64_t plane = (uint64_t)NY * (uint64_t)NX;
     uint64_t total_nodes = 5ull * plane;
-    uint32_t* d_occ = nullptr;
-    HIP_CHECK(hipMalloc(&d_occ, total_nodes * sizeof(uint32_t)));
-    hipLaunchKernelGGL(k_fill_u32, dim3(4096), dim3(256), 0, 0, d_occ, total_nodes, FREE_ID);
+    uint32_t *d_occ = nullptr, *d_towner = nullptr;
+    uint8_t  *d_hist = nullptr;
+    HIP_CHECK(hipMalloc(&d_occ,    total_nodes * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_towner, total_nodes * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_hist,   total_nodes * sizeof(uint8_t)));
+    hipLaunchKernelGGL(k_fill_u32, dim3(4096), dim3(256), 0, 0, d_occ,    total_nodes, FREE_ID);
+    hipLaunchKernelGGL(k_fill_u32, dim3(4096), dim3(256), 0, 0, d_towner, total_nodes, FREE_ID);
+    HIP_CHECK(hipMemset(d_hist, 0, total_nodes));
 
     ObsRec* d_obs = nullptr;
     PinRec* d_pins = nullptr;
@@ -647,8 +794,8 @@ int main(int argc, char** argv) {
     if (num_obs) HIP_CHECK(hipMemcpy(d_obs, h_obs.data(), num_obs * sizeof(ObsRec), hipMemcpyHostToDevice));
     if (num_pins) HIP_CHECK(hipMemcpy(d_pins, h_pins.data(), num_pins * sizeof(PinRec), hipMemcpyHostToDevice));
 
-    if (num_obs) hipLaunchKernelGGL(k_stamp_obstacles, dim3(num_obs), dim3(64), 0, 0, d_obs, num_obs, (int)NX, (int)NY, d_occ);
-    if (num_pins) hipLaunchKernelGGL(k_stamp_pins, dim3((num_pins + 255) / 256), dim3(256), 0, 0, d_pins, num_pins, (int)NX, (int)NY, d_occ);
+    if (num_obs) hipLaunchKernelGGL(k_stamp_obstacles, dim3(num_obs), dim3(64), 0, 0, d_obs, num_obs, (int)NX, (int)NY, d_occ, d_towner);
+    if (num_pins) hipLaunchKernelGGL(k_stamp_pins, dim3((num_pins + 255) / 256), dim3(256), 0, 0, d_pins, num_pins, (int)NX, (int)NY, d_occ, d_towner);
     HIP_CHECK(hipDeviceSynchronize());
     auto t_s0 = std::chrono::high_resolution_clock::now();
 
@@ -668,7 +815,7 @@ int main(int argc, char** argv) {
             if (p.tx < xlo) xlo = p.tx; if (p.tx > xhi) xhi = p.tx;
             if (p.ty < ylo) ylo = p.ty; if (p.ty > yhi) yhi = p.ty;
         }
-        if ((xhi - xlo) <= 40 && (yhi - ylo) <= 40) {
+        if ((xhi - xlo) <= 56 && (yhi - ylo) <= 40) {
             net_is_local[ni] = 1;
             int m = (int)nr.pin_cnt;
             std::vector<uint8_t> in_t(m, 0);
@@ -719,8 +866,8 @@ int main(int argc, char** argv) {
     }
 
     uint32_t num_trunks = (uint32_t)h_trunks.size();
-    const uint32_t MAX_SEGS = std::max<uint32_t>(4000000u, num_pins * 16u + num_trunks * 2u);
-    const uint32_t MAX_VIAS = std::max<uint32_t>(3000000u, num_pins * 8u);
+    const uint32_t MAX_SEGS = std::max<uint32_t>(16000000u, num_pins * 32u + num_trunks * 4u);
+    const uint32_t MAX_VIAS = std::max<uint32_t>(12000000u, num_pins * 20u);
 
     OutSeg* d_out_segs = nullptr;
     OutVia* d_out_vias = nullptr;
@@ -733,22 +880,30 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMalloc(&d_ta_ok, 4));   HIP_CHECK(hipMemset(d_ta_ok, 0, 4));
     HIP_CHECK(hipMalloc(&d_ta_fail, 4)); HIP_CHECK(hipMemset(d_ta_fail, 0, 4));
 
-    int nbx = ((int)NX + MW - 1) / MW;
-    int nby = ((int)NY + MH - 1) / MH;
+    int nbx = ((int)NX + MW - 1) / MW + 1;
+    int nby = ((int)NY + MH - 1) / MH + 1;
     uint32_t *d_bt = nullptr, *d_bo = nullptr, *d_bc = nullptr;
-    uint32_t *d_clean_cnt = nullptr, *d_fail_cnt = nullptr;
+    uint32_t *d_clean_cnt = nullptr, *d_fail_cnt = nullptr, *d_rip_cnt = nullptr, *d_diag = nullptr;
     HIP_CHECK(hipMalloc(&d_bo, std::max<size_t>(1, (size_t)nbx * nby) * 4));
     HIP_CHECK(hipMalloc(&d_bc, std::max<size_t>(1, (size_t)nbx * nby) * 4));
     HIP_CHECK(hipMalloc(&d_clean_cnt, 4)); HIP_CHECK(hipMemset(d_clean_cnt, 0, 4));
     HIP_CHECK(hipMalloc(&d_fail_cnt,  4)); HIP_CHECK(hipMemset(d_fail_cnt,  0, 4));
+    HIP_CHECK(hipMalloc(&d_rip_cnt,   4)); HIP_CHECK(hipMemset(d_rip_cnt,   0, 4));
+    HIP_CHECK(hipMalloc(&d_diag,     16)); HIP_CHECK(hipMemset(d_diag,     0, 16));
 
-    auto run_maze_batch = [&](const std::vector<MazeTask>& mvec, MazeTask* d_mt, uint8_t* d_dn, int allow_soft) {
-        if (mvec.empty()) return;
+    auto run_maze_batch = [&](const std::vector<MazeTask>& mvec, const std::vector<uint32_t>& active_ids,
+                              MazeTask* d_mt, uint32_t total_t, uint8_t* d_dn, uint16_t* d_gn, uint8_t* d_rp,
+                              int route_mode, int shift_half) {
+        if (active_ids.empty()) return;
+        int sx_off = shift_half ? (MW / 2) : 0;
+        int sy_off = shift_half ? (MH / 2) : 0;
         std::vector<std::vector<uint32_t>> l_bins(nbx * nby);
-        for (uint32_t i = 0; i < (uint32_t)mvec.size(); ++i) {
-            int bx = std::min(nbx - 1, ((int)mvec[i].x0 + (int)mvec[i].x1) / (2 * MW));
-            int by = std::min(nby - 1, ((int)mvec[i].y0 + (int)mvec[i].y1) / (2 * MH));
-            l_bins[by * nbx + bx].push_back(i);
+        for (uint32_t ti : active_ids) {
+            int cx = ((int)mvec[ti].x0 + (int)mvec[ti].x1) / 2 + sx_off;
+            int cy = ((int)mvec[ti].y0 + (int)mvec[ti].y1) / 2 + sy_off;
+            int bx = std::min(nbx - 1, cx / MW);
+            int by = std::min(nby - 1, cy / MH);
+            l_bins[by * nbx + bx].push_back(ti);
         }
         for (auto& v : l_bins) {
             if (v.size() > 1) {
@@ -778,58 +933,65 @@ int main(int argc, char** argv) {
             HIP_CHECK(hipMemcpy(d_bo, po.data(), nb * 4,        hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_bc, pc.data(), nb * 4,        hipMemcpyHostToDevice));
             hipLaunchKernelGGL(k_drt_maze_48x48x4, dim3(nb), dim3(256), 0, 0,
-                               d_bt, d_bo, d_bc, nb, d_mt, (int)NX, (int)NY, allow_soft,
-                               d_occ, d_dn,
+                               d_bt, d_bo, d_bc, nb, d_mt, total_t, (int)NX, (int)NY, route_mode,
+                               d_occ, d_towner, d_hist, d_dn, d_gn, d_rp,
                                d_out_segs, d_seg_cnt, MAX_SEGS,
                                d_out_vias, d_via_cnt, MAX_VIAS,
-                               d_clean_cnt, d_fail_cnt);
+                               d_clean_cnt, d_fail_cnt, d_diag);
         }
         HIP_CHECK(hipDeviceSynchronize());
     };
 
-    // Pass 0a: Route Stage 1A ALL <=40x40 compact nets FIRST while M2/M3 are wide open!
+    // Pass 0a: Route Stage 1A ALL <=56x40 compact nets FIRST while M2/M3 are wide open!
+    // Keep their task IDs [0 .. num_loc-1] directly in the unified task array so RRR can also nudge them!
     uint32_t num_loc = (uint32_t)h_local_tasks.size();
     uint32_t h_loc_clean = 0;
-    std::vector<MazeTask> h_loc_retry;
+    std::vector<uint8_t>  h_loc_done_init(num_loc, 0);
     if (num_loc > 0) {
-        MazeTask* d_lmt = nullptr; uint8_t* d_ldn = nullptr;
+        MazeTask* d_lmt = nullptr; uint8_t* d_ldn = nullptr; uint16_t* d_lgn = nullptr; uint8_t* d_lrp = nullptr;
         HIP_CHECK(hipMalloc(&d_lmt, num_loc * sizeof(MazeTask)));
         HIP_CHECK(hipMalloc(&d_ldn, num_loc)); HIP_CHECK(hipMemset(d_ldn, 0, num_loc));
+        HIP_CHECK(hipMalloc(&d_lgn, num_loc * 2)); HIP_CHECK(hipMemset(d_lgn, 0, num_loc * 2));
+        HIP_CHECK(hipMalloc(&d_lrp, num_loc)); HIP_CHECK(hipMemset(d_lrp, 0, num_loc));
         HIP_CHECK(hipMalloc(&d_bt,  num_loc * 4));
         HIP_CHECK(hipMemcpy(d_lmt, h_local_tasks.data(), num_loc * sizeof(MazeTask), hipMemcpyHostToDevice));
-        run_maze_batch(h_local_tasks, d_lmt, d_ldn, 0);
-        run_maze_batch(h_local_tasks, d_lmt, d_ldn, 0); // 2nd strict pass to join newly-laid copper!
+        std::vector<uint32_t> loc_ids(num_loc);
+        for (uint32_t i = 0; i < num_loc; ++i) loc_ids[i] = i;
+        run_maze_batch(h_local_tasks, loc_ids, d_lmt, num_loc, d_ldn, d_lgn, d_lrp, 0, 0);
+        run_maze_batch(h_local_tasks, loc_ids, d_lmt, num_loc, d_ldn, d_lgn, d_lrp, 0, 1);
         HIP_CHECK(hipMemcpy(&h_loc_clean, d_clean_cnt, 4, hipMemcpyDeviceToHost));
-        std::vector<uint8_t> h_ldn(num_loc);
-        HIP_CHECK(hipMemcpy(h_ldn.data(), d_ldn, num_loc, hipMemcpyDeviceToHost));
-        for (uint32_t i = 0; i < num_loc; ++i) if (!h_ldn[i]) h_loc_retry.push_back(h_local_tasks[i]);
-        HIP_CHECK(hipFree(d_lmt)); HIP_CHECK(hipFree(d_ldn)); HIP_CHECK(hipFree(d_bt)); d_bt = nullptr;
+        HIP_CHECK(hipMemcpy(h_loc_done_init.data(), d_ldn, num_loc, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipFree(d_lmt)); HIP_CHECK(hipFree(d_ldn)); HIP_CHECK(hipFree(d_lgn)); HIP_CHECK(hipFree(d_lrp));
+        HIP_CHECK(hipFree(d_bt)); d_bt = nullptr;
     }
 
+    // Stage 1 (Recursive Midpoint-Split Obstacle-Aware 1D Physical Track Assignment):
     std::vector<TrunkResult> h_tres(num_trunks);
-    if (num_trunks > 0) {
-        TrunkTask* d_trunks = nullptr;
-        TrunkResult* d_tres = nullptr;
-        HIP_CHECK(hipMalloc(&d_trunks, num_trunks * sizeof(TrunkTask)));
-        HIP_CHECK(hipMalloc(&d_tres,   num_trunks * sizeof(TrunkResult)));
-        HIP_CHECK(hipMemcpy(d_trunks, h_trunks.data(), num_trunks * sizeof(TrunkTask), hipMemcpyHostToDevice));
-
+    uint32_t h_ta_ok_total = 0, h_ta_fail_final = 0;
+    auto run_ta_pass = [&](std::vector<TrunkTask>& tvec, std::vector<TrunkResult>& rvec) {
+        uint32_t nt = (uint32_t)tvec.size();
+        rvec.assign(nt, {0, 0, 0});
+        if (nt == 0) return;
+        TrunkTask* d_tr = nullptr; TrunkResult* d_res = nullptr;
+        HIP_CHECK(hipMalloc(&d_tr,  nt * sizeof(TrunkTask)));
+        HIP_CHECK(hipMalloc(&d_res, nt * sizeof(TrunkResult)));
+        HIP_CHECK(hipMemcpy(d_tr, tvec.data(), nt * sizeof(TrunkTask), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemset(d_ta_ok, 0, 4));
+        HIP_CHECK(hipMemset(d_ta_fail, 0, 4));
         for (int lyr = 2; lyr <= 5; ++lyr) {
             bool is_h = (lyr == 3 || lyr == 5);
             int n_lines = (is_h ? (int)NY : (int)NX) / 15 + 2;
             std::vector<std::vector<uint32_t>> l_bins(n_lines);
-            for (uint32_t i = 0; i < num_trunks; ++i) {
-                if (h_trunks[i].layer != lyr) continue;
-                int ln = std::min(n_lines - 1, (int)((h_trunks[i].t_lo + h_trunks[i].t_hi) / 30));
+            for (uint32_t i = 0; i < nt; ++i) {
+                if (tvec[i].layer != lyr) continue;
+                int ln = std::min(n_lines - 1, (int)((tvec[i].t_lo + tvec[i].t_hi) / 30));
                 l_bins[ln].push_back(i);
             }
             std::vector<uint32_t> offs(n_lines), cnts(n_lines), ids;
-            ids.reserve(num_trunks / 2);
+            ids.reserve(nt / 2);
             for (int ln = 0; ln < n_lines; ++ln) {
                 auto& v = l_bins[ln];
-                std::sort(v.begin(), v.end(), [&](uint32_t a, uint32_t b) {
-                    return h_trunks[a].a < h_trunks[b].a;
-                });
+                std::sort(v.begin(), v.end(), [&](uint32_t a, uint32_t b) { return tvec[a].a < tvec[b].a; });
                 offs[ln] = (uint32_t)ids.size();
                 cnts[ln] = (uint32_t)v.size();
                 ids.insert(ids.end(), v.begin(), v.end());
@@ -842,48 +1004,75 @@ int main(int argc, char** argv) {
             HIP_CHECK(hipMemcpy(d_lo, offs.data(), n_lines * 4, hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_lc, cnts.data(), n_lines * 4, hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_li, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
-
             for (int par = 0; par < 2; ++par) {
                 int nl_par = (n_lines + 1) / 2;
                 hipLaunchKernelGGL(k_ta_obs_aware, dim3((nl_par + 255) / 256), dim3(256), 0, 0,
                                    is_h ? 1 : 0, lyr, (int)NX, (int)NY, n_lines, par,
-                                   d_lo, d_lc, d_li, d_trunks, d_tres, d_occ,
+                                   d_lo, d_lc, d_li, d_tr, d_res, d_occ, d_towner,
                                    d_out_segs, d_seg_cnt, MAX_SEGS, d_ta_ok, d_ta_fail);
             }
             HIP_CHECK(hipDeviceSynchronize());
             HIP_CHECK(hipFree(d_lo)); HIP_CHECK(hipFree(d_lc)); HIP_CHECK(hipFree(d_li));
         }
-        HIP_CHECK(hipMemcpy(h_tres.data(), d_tres, num_trunks * sizeof(TrunkResult), hipMemcpyDeviceToHost));
-        HIP_CHECK(hipFree(d_trunks)); HIP_CHECK(hipFree(d_tres));
+        HIP_CHECK(hipMemcpy(rvec.data(), d_res, nt * sizeof(TrunkResult), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipFree(d_tr)); HIP_CHECK(hipFree(d_res));
+    };
+
+    run_ta_pass(h_trunks, h_tres);
+    // Split failed trunks in half up to 2 times so segmented buses clear obstacles cleanly!
+    for (int split_r = 0; split_r < 2; ++split_r) {
+        std::vector<TrunkTask> sub_t;
+        for (uint32_t i = 0; i < (uint32_t)h_trunks.size(); ++i) {
+            if (h_tres[i].ok) continue;
+            const auto& tk = h_trunks[i];
+            if ((int)tk.b - (int)tk.a < 20) continue;
+            uint16_t mid = (uint16_t)(((uint32_t)tk.a + (uint32_t)tk.b) >> 1);
+            TrunkTask t1 = tk; t1.b = mid;
+            TrunkTask t2 = tk; t2.a = mid;
+            sub_t.push_back(t1);
+            sub_t.push_back(t2);
+            h_tres[i].ok = 2;
+        }
+        if (sub_t.empty()) break;
+        std::vector<TrunkResult> sub_r;
+        run_ta_pass(sub_t, sub_r);
+        uint32_t base_idx = (uint32_t)h_trunks.size();
+        for (uint32_t k = 0; k < (uint32_t)sub_t.size(); ++k) {
+            h_trunks.push_back(sub_t[k]);
+            h_tres.push_back(sub_r[k]);
+            net_trunk_ids[sub_t[k].net_id].push_back(base_idx + k);
+        }
     }
-    uint32_t h_ta_ok = 0, h_ta_fail = 0;
-    HIP_CHECK(hipMemcpy(&h_ta_ok, d_ta_ok, 4, hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(&h_ta_fail, d_ta_fail, 4, hipMemcpyDeviceToHost));
+    for (const auto& r : h_tres) {
+        if (r.ok == 1) h_ta_ok_total++;
+        else if (r.ok == 0) h_ta_fail_final++;
+    }
+    uint32_t h_ta_ok = h_ta_ok_total, h_ta_fail = h_ta_fail_final;
+    num_trunks = h_ta_ok + h_ta_fail;
     auto t_s1 = std::chrono::high_resolution_clock::now();
 
-    // Stage 2: Build 3D Physical-Track Local Connections (every pin + assigned trunk anchor -> RMST!)
-    // Any connection > 42 tracks in X or Y is subdivided into <= 40-track hops along the Manhattan path
-    // so EVERY connection fits natively inside our 48x48x4 LDS wavefront router!
-    std::vector<MazeTask> h_mtasks;
-    h_mtasks.reserve(num_pins * 2);
+    // Stage 2: Build Unified Task Array: [0..num_loc-1] = Stage 1A compact nets,
+    // [num_loc..total_tasks-1] = Stage 2 long-net connections (with Guide-Corridor BFS Chaining!)
+    std::vector<MazeTask> h_mtasks = h_local_tasks;
+    h_mtasks.reserve(num_loc + num_pins * 2);
     std::vector<WaypointLink> h_wps;
     h_wps.reserve(num_pins / 2);
 
     struct Anchor { uint16_t x, y; uint8_t z; int comp; };
     std::vector<Anchor> anc;
     anc.reserve(64);
+    uint64_t guide_chains_used = 0;
 
-    auto push_chain = [&](uint32_t nid, uint16_t x0, uint16_t y0, uint8_t z0,
-                          uint16_t x1, uint16_t y1, uint8_t z1) {
+    auto push_seg_chain = [&](uint32_t nid, uint16_t x0, uint16_t y0, uint8_t z0,
+                              uint16_t x1, uint16_t y1, uint8_t z1, int& prev_ti) {
         int dx = (int)x1 - (int)x0, dy = (int)y1 - (int)y0;
-        int steps = std::max(1, std::max((abs(dx) + 35) / 36, (abs(dy) + 35) / 36));
+        int steps = std::max(1, std::max((abs(dx) + 51) / 52, (abs(dy) + 35) / 36));
         uint16_t px = x0, py = y0;
         uint8_t pz = z0;
-        int prev_ti = -1;
         for (int s = 1; s <= steps; ++s) {
             uint16_t nx_p = (s == steps) ? x1 : (uint16_t)(x0 + (dx * s) / steps);
             uint16_t ny_p = (s == steps) ? y1 : (uint16_t)(y0 + (dy * s) / steps);
-            uint8_t nz_p  = (s == steps) ? z1 : ((abs(dx) >= abs(dy)) ? 1 : 2); // M3(H) or M4(V) highway!
+            uint8_t nz_p  = (s == steps) ? z1 : ((abs(dx) >= abs(dy)) ? 1 : 2);
             if (px != nx_p || py != ny_p || pz != nz_p) {
                 uint32_t cur_ti = (uint32_t)h_mtasks.size();
                 h_mtasks.push_back({nid, px, py, nx_p, ny_p, pz, nz_p, 0});
@@ -894,11 +1083,84 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto push_chain = [&](uint32_t nid, uint16_t x0, uint16_t y0, uint8_t z0,
+                          uint16_t x1, uint16_t y1, uint8_t z1) {
+        int prev_ti = -1;
+        if (abs((int)x1 - (int)x0) <= 52 && abs((int)y1 - (int)y0) <= 36) {
+            push_seg_chain(nid, x0, y0, z0, x1, y1, z1, prev_ti);
+            return;
+        }
+        // Guide-Corridor BFS Chaining: walk long hops along IronGPU-GR v10's 0-overflow guide boxes!
+        const auto& nr = h_nets[nid];
+        int gc = (int)nr.guide_cnt;
+        if (gc >= 2 && gc <= 256) {
+            uint32_t goff = nr.guide_off;
+            auto box_dist = [](const GuideBoxRec& g, int px, int py) {
+                int dx = (px < (int)g.tx0) ? ((int)g.tx0 - px) : ((px > (int)g.tx1) ? (px - (int)g.tx1) : 0);
+                int dy = (py < (int)g.ty0) ? ((int)g.ty0 - py) : ((py > (int)g.ty1) ? (py - (int)g.ty1) : 0);
+                return dx + dy;
+            };
+            int gs = 0, gt = 0, ds = 1e9, dt = 1e9;
+            for (int i = 0; i < gc; ++i) {
+                int d0 = box_dist(h_guides[goff + i], x0, y0);
+                if (d0 < ds) { ds = d0; gs = i; }
+                int d1 = box_dist(h_guides[goff + i], x1, y1);
+                if (d1 < dt) { dt = d1; gt = i; }
+            }
+            if (gs != gt && ds <= 30 && dt <= 30) {
+                std::vector<int> par(gc, -1), q;
+                q.reserve(gc);
+                par[gs] = gs;
+                q.push_back(gs);
+                size_t qh = 0;
+                bool reached = false;
+                while (qh < q.size()) {
+                    int u = q[qh++];
+                    if (u == gt) { reached = true; break; }
+                    const auto& gu = h_guides[goff + u];
+                    for (int v = 0; v < gc; ++v) {
+                        if (par[v] >= 0) continue;
+                        const auto& gv = h_guides[goff + v];
+                        if (abs((int)gu.layer - (int)gv.layer) > 1) continue;
+                        if (gu.tx1 + 1 < gv.tx0 || gv.tx1 + 1 < gu.tx0) continue;
+                        if (gu.ty1 + 1 < gv.ty0 || gv.ty1 + 1 < gu.ty0) continue;
+                        par[v] = u;
+                        q.push_back(v);
+                    }
+                }
+                if (reached) {
+                    std::vector<int> path;
+                    for (int cur = gt; ; cur = par[cur]) {
+                        path.push_back(cur);
+                        if (cur == gs) break;
+                    }
+                    std::reverse(path.begin(), path.end());
+                    uint16_t px = x0, py = y0; uint8_t pz = z0;
+                    for (size_t pi = 0; pi + 1 < path.size(); ++pi) {
+                        const auto& ga = h_guides[goff + path[pi]];
+                        const auto& gb = h_guides[goff + path[pi + 1]];
+                        uint16_t ox0 = std::max(ga.tx0, gb.tx0), ox1 = std::min(ga.tx1, gb.tx1);
+                        uint16_t oy0 = std::max(ga.ty0, gb.ty0), oy1 = std::min(ga.ty1, gb.ty1);
+                        uint16_t wx = (ox0 <= ox1) ? (uint16_t)((ox0 + ox1) >> 1) : (uint16_t)((gb.tx0 + gb.tx1) >> 1);
+                        uint16_t wy = (oy0 <= oy1) ? (uint16_t)((oy0 + oy1) >> 1) : (uint16_t)((gb.ty0 + gb.ty1) >> 1);
+                        uint8_t  wz = (gb.layer >= 2 && gb.layer <= 5) ? (uint8_t)(gb.layer - 2) : 1;
+                        if (wz == 3 && (wy & 1)) wy = (wy > 0) ? (uint16_t)(wy - 1) : (uint16_t)(wy + 1);
+                        push_seg_chain(nid, px, py, pz, wx, wy, wz, prev_ti);
+                        px = wx; py = wy; pz = wz;
+                    }
+                    push_seg_chain(nid, px, py, pz, x1, y1, z1, prev_ti);
+                    guide_chains_used++;
+                    return;
+                }
+            }
+        }
+        push_seg_chain(nid, x0, y0, z0, x1, y1, z1, prev_ti);
+    };
+
     for (uint32_t ni = 0; ni < num_nets; ++ni) {
-        if (net_is_local[ni]) continue; // Already routed in Stage 1A!
+        if (net_is_local[ni]) continue; // Already in Stage 1A!
         const auto& nr = h_nets[ni];
         anc.clear();
-        // Add every real pin as its own connected component (z = max(0, pin.layer - 2))
         int cid = 0;
         for (uint32_t k = 0; k < nr.pin_cnt; ++k) {
             const auto& p = h_pins[nr.pin_off + k];
@@ -906,13 +1168,11 @@ int main(int argc, char** argv) {
             if (z > 3) z = 3;
             anc.push_back({p.tx, p.ty, z, cid++});
         }
-        // Add endpoints + midpoints + EXACT orthogonal projections of every pin onto every assigned trunk!
-        // Also add exact crossing points between any two perpendicular trunks of the same net!
         struct TInfo { uint16_t t, a, b; uint8_t z, is_h; int comp; };
         std::vector<TInfo> tlist;
         tlist.reserve(net_trunk_ids[ni].size());
         for (uint32_t tidx : net_trunk_ids[ni]) {
-            if (!h_tres[tidx].ok) continue;
+            if (h_tres[tidx].ok != 1) continue;
             const auto& tk = h_trunks[tidx];
             uint16_t t = h_tres[tidx].t_assigned;
             uint8_t z = (uint8_t)(h_tres[tidx].assigned_layer - 2);
@@ -925,70 +1185,93 @@ int main(int argc, char** argv) {
                 anc.push_back({t, tk.a, z, tc});
                 anc.push_back({t, tk.b, z, tc});
             }
-            // Project every pin of this net orthogonally onto this trunk -> turns long hops into short drops!
+        }
+        // Project every pin orthogonally onto ONLY its single closest trunk (O(P*T) but only +1 anchor/pin!)
+        if (!tlist.empty()) {
             for (uint32_t k = 0; k < nr.pin_cnt; ++k) {
                 const auto& p = h_pins[nr.pin_off + k];
-                if (tk.is_h) {
-                    uint16_t px = std::max(tk.a, std::min(tk.b, p.tx));
-                    if (abs((int)p.tx - (int)px) + abs((int)p.ty - (int)t) <= 45)
-                        anc.push_back({px, t, z, tc});
-                } else {
-                    uint16_t py = std::max(tk.a, std::min(tk.b, p.ty));
-                    if (abs((int)p.ty - (int)py) + abs((int)p.tx - (int)t) <= 45)
-                        anc.push_back({t, py, z, tc});
+                int best_d = 251;
+                uint16_t bx = 0, by = 0; uint8_t bz = 0; int bc = -1;
+                for (const auto& ti : tlist) {
+                    if (ti.is_h) {
+                        uint16_t px = std::max(ti.a, std::min(ti.b, p.tx));
+                        int d = abs((int)p.tx - (int)px) + abs((int)p.ty - (int)ti.t);
+                        if (d < best_d) { best_d = d; bx = px; by = ti.t; bz = ti.z; bc = ti.comp; }
+                    } else {
+                        uint16_t py = std::max(ti.a, std::min(ti.b, p.ty));
+                        int d = abs((int)p.ty - (int)py) + abs((int)p.tx - (int)ti.t);
+                        if (d < best_d) { best_d = d; bx = ti.t; by = py; bz = ti.z; bc = ti.comp; }
+                    }
+                }
+                if (bc >= 0) anc.push_back({bx, by, bz, bc});
+            }
+        }
+        // Wider trunk-to-trunk crossing bridges (only if reasonable trunk count so MST stays O(ms)!)
+        if (tlist.size() <= 64) {
+            for (size_t i = 0; i < tlist.size(); ++i) {
+                for (size_t j = i + 1; j < tlist.size(); ++j) {
+                    if (tlist[i].is_h == tlist[j].is_h) continue;
+                    const auto& th = tlist[i].is_h ? tlist[i] : tlist[j];
+                    const auto& tv = tlist[i].is_h ? tlist[j] : tlist[i];
+                    uint16_t cx = std::max(th.a, std::min(th.b, tv.t));
+                    uint16_t cy = std::max(tv.a, std::min(tv.b, th.t));
+                    if (abs((int)cx - (int)tv.t) + abs((int)cy - (int)th.t) <= 60) {
+                        anc.push_back({cx, th.t, th.z, th.comp});
+                        anc.push_back({tv.t, cy, tv.z, tv.comp});
+                    }
                 }
             }
         }
-        // Add exact trunk-to-trunk crossing/near-crossing points so H & V trunks bridge with 1 via!
-        for (size_t i = 0; i < tlist.size(); ++i) {
-            for (size_t j = i + 1; j < tlist.size(); ++j) {
-                if (tlist[i].is_h == tlist[j].is_h) continue;
-                const auto& th = tlist[i].is_h ? tlist[i] : tlist[j];
-                const auto& tv = tlist[i].is_h ? tlist[j] : tlist[i];
-                uint16_t cx = std::max(th.a, std::min(th.b, tv.t));
-                uint16_t cy = std::max(tv.a, std::min(tv.b, th.t));
-                if (abs((int)cx - (int)tv.t) + abs((int)cy - (int)th.t) <= 30) {
-                    anc.push_back({cx, th.t, th.z, th.comp});
-                    anc.push_back({tv.t, cy, tv.z, tv.comp});
-                }
-            }
-        }
-        // Connect all distinct components via Prim's MST!
         int m = (int)anc.size();
         if (m < 2) continue;
+        // Fast O(m^2) Prim's MST tracking best edge to each non-tree anchor (instead of O(cid * m^2)!)
         std::vector<uint8_t> in_tree(cid, 0);
-        in_tree[anc[0].comp] = 1;
-        int joined = 1;
-        while (joined < cid) {
-            int best_d = 1000000000;
-            int best_u = -1, best_v = -1;
+        std::vector<int> best_dist(m, 1000000000), best_from(m, -1);
+        auto mark_comp = [&](int comp_id) {
+            in_tree[comp_id] = 1;
             for (int u = 0; u < m; ++u) {
-                if (!in_tree[anc[u].comp]) continue;
+                if (anc[u].comp != comp_id) continue;
                 for (int v = 0; v < m; ++v) {
                     if (in_tree[anc[v].comp]) continue;
                     int d = abs((int)anc[u].x - (int)anc[v].x) + abs((int)anc[u].y - (int)anc[v].y) + 4 * abs((int)anc[u].z - (int)anc[v].z);
-                    if (d < best_d) { best_d = d; best_u = u; best_v = v; }
+                    if (d < best_dist[v]) { best_dist[v] = d; best_from[v] = u; }
                 }
             }
-            if (best_u < 0) break;
-            in_tree[anc[best_v].comp] = 1;
+        };
+        mark_comp(anc[0].comp);
+        int joined = 1;
+        while (joined < cid) {
+            int best_d = 1000000000, best_v = -1;
+            for (int v = 0; v < m; ++v) {
+                if (!in_tree[anc[v].comp] && best_dist[v] < best_d) {
+                    best_d = best_dist[v];
+                    best_v = v;
+                }
+            }
+            if (best_v < 0 || best_from[best_v] < 0) break;
+            int bu = best_from[best_v];
+            mark_comp(anc[best_v].comp);
             joined++;
-            push_chain(ni, anc[best_u].x, anc[best_u].y, anc[best_u].z,
+            push_chain(ni, anc[bu].x, anc[bu].y, anc[bu].z,
                        anc[best_v].x, anc[best_v].y, anc[best_v].z);
         }
     }
 
-    // Append any Stage 1A local tasks that need retry after trunks
-    for (const auto& lt : h_loc_retry) h_mtasks.push_back(lt);
-
-    uint32_t num_mtasks = (uint32_t)h_mtasks.size();
-    uint32_t total_maze_tasks = num_loc + num_mtasks - (uint32_t)h_loc_retry.size();
+    uint32_t total_maze_tasks = (uint32_t)h_mtasks.size();
     MazeTask* d_mtasks = nullptr;
     uint8_t*  d_done = nullptr;
-    HIP_CHECK(hipMalloc(&d_mtasks, std::max<size_t>(1, num_mtasks) * sizeof(MazeTask)));
-    HIP_CHECK(hipMalloc(&d_done,   std::max<size_t>(1, num_mtasks)));
-    HIP_CHECK(hipMemset(d_done, 0, std::max<size_t>(1, num_mtasks)));
-    if (num_mtasks) HIP_CHECK(hipMemcpy(d_mtasks, h_mtasks.data(), num_mtasks * sizeof(MazeTask), hipMemcpyHostToDevice));
+    uint16_t* d_gen  = nullptr;
+    uint8_t*  d_ripped = nullptr;
+    HIP_CHECK(hipMalloc(&d_mtasks, std::max<size_t>(1, total_maze_tasks) * sizeof(MazeTask)));
+    HIP_CHECK(hipMalloc(&d_done,   std::max<size_t>(1, total_maze_tasks)));
+    HIP_CHECK(hipMalloc(&d_gen,    std::max<size_t>(1, total_maze_tasks) * 2));
+    HIP_CHECK(hipMalloc(&d_ripped, std::max<size_t>(1, total_maze_tasks)));
+    HIP_CHECK(hipMemset(d_done,   0, std::max<size_t>(1, total_maze_tasks)));
+    HIP_CHECK(hipMemset(d_gen,    0, std::max<size_t>(1, total_maze_tasks) * 2));
+    HIP_CHECK(hipMemset(d_ripped, 0, std::max<size_t>(1, total_maze_tasks)));
+    if (total_maze_tasks) HIP_CHECK(hipMemcpy(d_mtasks, h_mtasks.data(), total_maze_tasks * sizeof(MazeTask), hipMemcpyHostToDevice));
+    if (num_loc) HIP_CHECK(hipMemcpy(d_done, h_loc_done_init.data(), num_loc, hipMemcpyHostToDevice));
+
     uint32_t h_snapped = 0;
     if (!h_wps.empty()) {
         WaypointLink* d_wps = nullptr; uint32_t* d_snap = nullptr;
@@ -996,33 +1279,88 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMalloc(&d_snap, 4)); HIP_CHECK(hipMemset(d_snap, 0, 4));
         HIP_CHECK(hipMemcpy(d_wps, h_wps.data(), h_wps.size() * sizeof(WaypointLink), hipMemcpyHostToDevice));
         hipLaunchKernelGGL(k_snap_waypoints, dim3((h_wps.size() + 255) / 256), dim3(256), 0, 0,
-                           d_wps, (uint32_t)h_wps.size(), d_mtasks, (int)NX, (int)NY, d_occ, d_snap);
+                           d_wps, (uint32_t)h_wps.size(), d_mtasks, (int)NX, (int)NY, d_occ, d_towner, d_snap);
         HIP_CHECK(hipDeviceSynchronize());
         HIP_CHECK(hipMemcpy(&h_snapped, d_snap, 4, hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(h_mtasks.data(), d_mtasks, num_mtasks * sizeof(MazeTask), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_mtasks.data(), d_mtasks, total_maze_tasks * sizeof(MazeTask), hipMemcpyDeviceToHost));
         HIP_CHECK(hipFree(d_wps)); HIP_CHECK(hipFree(d_snap));
     }
-    HIP_CHECK(hipMalloc(&d_bt, std::max<size_t>(1, num_mtasks) * 4));
+    HIP_CHECK(hipMalloc(&d_bt, std::max<size_t>(1, total_maze_tasks) * 4));
 
-    // Pass 0a + 0b: Strict 0-short physical track routing (shortest-first!)
-    HIP_CHECK(hipMemset(d_fail_cnt, 0, 4));
-    run_maze_batch(h_mtasks, d_mtasks, d_done, 0);
-    HIP_CHECK(hipMemset(d_fail_cnt, 0, 4));
-    run_maze_batch(h_mtasks, d_mtasks, d_done, 0);
-    uint32_t h_clean0 = 0, h_fail0 = 0;
-    HIP_CHECK(hipMemcpy(&h_clean0, d_clean_cnt, 4, hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(&h_fail0,  d_fail_cnt,  4, hipMemcpyDeviceToHost));
+    auto gather_unfinished = [&]() -> std::vector<uint32_t> {
+        std::vector<uint8_t> hd(total_maze_tasks);
+        HIP_CHECK(hipMemcpy(hd.data(), d_done, total_maze_tasks, hipMemcpyDeviceToHost));
+        std::vector<uint32_t> unf;
+        unf.reserve(total_maze_tasks / 4);
+        for (uint32_t i = 0; i < total_maze_tasks; ++i) if (!hd[i]) unf.push_back(i);
+        return unf;
+    };
 
-    // Pass 1: Retry remaining tasks with soft-short fallback so OpenROAD sees 0 opens!
-    HIP_CHECK(hipMemset(d_fail_cnt, 0, 4));
-    run_maze_batch(h_mtasks, d_mtasks, d_done, 1);
-    uint32_t h_clean1 = 0, h_fail1 = 0;
-    HIP_CHECK(hipMemcpy(&h_clean1, d_clean_cnt, 4, hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(&h_fail1,  d_fail_cnt,  4, hipMemcpyDeviceToHost));
+    // Pass 0a + 0b: Strict 0-short physical track routing (normal + shifted window!)
+    auto unf0 = gather_unfinished();
+    run_maze_batch(h_mtasks, unf0, d_mtasks, total_maze_tasks, d_done, d_gen, d_ripped, 0, 0);
+    unf0 = gather_unfinished();
+    HIP_CHECK(hipMemset(d_diag, 0, 16));
+    run_maze_batch(h_mtasks, unf0, d_mtasks, total_maze_tasks, d_done, d_gen, d_ripped, 0, 1);
+    uint32_t h_diag[4] = {0, 0, 0, 0};
+    HIP_CHECK(hipMemcpy(h_diag, d_diag, 16, hipMemcpyDeviceToHost));
+    auto unf_after_strict = gather_unfinished();
+    uint32_t h_clean_pre_rrr = total_maze_tasks - (uint32_t)unf_after_strict.size();
+
+    // Stage 2B: True GPU PathFinder Rip-Up-and-Reroute (3 surgical 1-rip iterations!)
+    printf("  [RRR] Pre-RRR Strict 0-short: %u/%u (%.2f%%, %zu unfinished | oob=%u src_box=%u tgt_box=%u mid=%u)\n",
+           h_clean_pre_rrr, total_maze_tasks,
+           total_maze_tasks ? (100.0 * h_clean_pre_rrr / total_maze_tasks) : 100.0,
+           unf_after_strict.size(), h_diag[0], h_diag[1], h_diag[2], h_diag[3]);
+    fflush(stdout);
+    for (int rrr_it = 0; rrr_it < 3; ++rrr_it) {
+        auto unf = gather_unfinished();
+        if (unf.empty()) break;
+        // 1) Route unfinished tasks in RRR mode (may rip blocking MazeTasks!)
+        run_maze_batch(h_mtasks, unf, d_mtasks, total_maze_tasks, d_done, d_gen, d_ripped, 1, rrr_it & 1);
+        // 2) Parallel unroll ALL ripped tasks' old segments & vias in VRAM (< 0.5 ms!)
+        uint32_t cur_sc = 0, cur_vc = 0, rip_cnt = 0;
+        HIP_CHECK(hipMemcpy(&cur_sc, d_seg_cnt, 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(&cur_vc, d_via_cnt, 4, hipMemcpyDeviceToHost));
+        if (cur_sc > MAX_SEGS) cur_sc = MAX_SEGS;
+        if (cur_vc > MAX_VIAS) cur_vc = MAX_VIAS;
+        if (cur_sc) hipLaunchKernelGGL(k_unroll_ripped_segs, dim3((cur_sc + 255) / 256), dim3(256), 0, 0,
+                                       d_out_segs, cur_sc, total_maze_tasks, d_ripped, d_gen, (int)NX, (int)NY, d_occ, d_towner);
+        if (cur_vc) hipLaunchKernelGGL(k_unroll_ripped_vias, dim3((cur_vc + 255) / 256), dim3(256), 0, 0,
+                                       d_out_vias, cur_vc, total_maze_tasks, d_ripped, d_gen, (int)NX, (int)NY, d_occ, d_towner);
+        HIP_CHECK(hipMemset(d_rip_cnt, 0, 4));
+        hipLaunchKernelGGL(k_finalize_ripup, dim3((total_maze_tasks + 255) / 256), dim3(256), 0, 0,
+                           total_maze_tasks, d_ripped, d_gen, d_done, d_rip_cnt);
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(&rip_cnt, d_rip_cnt, 4, hipMemcpyDeviceToHost));
+        // 3) Re-route all newly-ripped & remaining tasks STRICT 0-short with PathFinder history!
+        auto unf_r = gather_unfinished();
+        run_maze_batch(h_mtasks, unf_r, d_mtasks, total_maze_tasks, d_done, d_gen, d_ripped, 0, (rrr_it + 1) & 1);
+        auto unf_end = gather_unfinished();
+        uint32_t clean_now = total_maze_tasks - (uint32_t)unf_end.size();
+        printf("  [RRR iter %d] ripped=%u -> Strict 0-short: %u/%u (%.2f%%, %zu remaining)\n",
+               rrr_it + 1, rip_cnt, clean_now, total_maze_tasks,
+               total_maze_tasks ? (100.0 * clean_now / total_maze_tasks) : 100.0,
+               unf_end.size());
+        fflush(stdout);
+        if (rip_cnt == 0) break;
+    }
+
+    auto unf_strict_final = gather_unfinished();
+    uint32_t h_clean0 = total_maze_tasks - (uint32_t)unf_strict_final.size();
+
+    // Stage 2C: Final soft-short fallback ONLY on the tiny stubborn tail so OpenROAD sees ~0 opens!
+    if (!unf_strict_final.empty()) {
+        run_maze_batch(h_mtasks, unf_strict_final, d_mtasks, total_maze_tasks, d_done, d_gen, d_ripped, 2, 0);
+    }
+    auto unf_final = gather_unfinished();
+    uint32_t h_clean1 = total_maze_tasks - (uint32_t)unf_final.size();
 
     auto t_s2 = std::chrono::high_resolution_clock::now();
 
-    // Download routed segments & vias and emit IGWIR001 (with exact pin-touch M1 stubs + Via1!)
+    // Download final task generations + routed segments & vias, filtering out ripped stale gens!
+    std::vector<uint16_t> h_gen_final(total_maze_tasks, 0);
+    if (total_maze_tasks) HIP_CHECK(hipMemcpy(h_gen_final.data(), d_gen, total_maze_tasks * 2, hipMemcpyDeviceToHost));
     uint32_t h_sc = 0, h_vc = 0;
     HIP_CHECK(hipMemcpy(&h_sc, d_seg_cnt, 4, hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(&h_vc, d_via_cnt, 4, hipMemcpyDeviceToHost));
@@ -1043,7 +1381,6 @@ int main(int argc, char** argv) {
     auto ty_to_dbu = [&](uint16_t ty, uint8_t lyr) -> int32_t {
         int32_t y = (int32_t)(Y0 + (uint32_t)ty * PITCH);
         if (lyr == 5) {
-            // Snap Metal5 Y to exact official GF180MCU M5 track grid (900 + 1800*k)!
             int32_t k = (y - (int32_t)M5_Y0 + (int32_t)(M5_PITCH / 2)) / (int32_t)M5_PITCH;
             if (k < 0) k = 0;
             y = (int32_t)M5_Y0 + k * (int32_t)M5_PITCH;
@@ -1053,22 +1390,22 @@ int main(int argc, char** argv) {
 
     for (const auto& s : h_segs) {
         if (s.net_id >= num_nets) continue;
+        if (s.owner_id != TRUNK_OW && (s.owner_id >= total_maze_tasks || s.gen != h_gen_final[s.owner_id])) continue;
         int32_t x0 = tx_to_dbu(s.tx0), y0 = ty_to_dbu(s.ty0, s.layer);
         int32_t x1 = tx_to_dbu(s.tx1), y1 = ty_to_dbu(s.ty1, s.layer);
         net_segs[s.net_id].push_back({x0, y0, x1, y1, s.layer});
     }
     for (const auto& v : h_vias) {
         if (v.net_id >= num_nets) continue;
+        if (v.owner_id != TRUNK_OW && (v.owner_id >= total_maze_tasks || v.gen != h_gen_final[v.owner_id])) continue;
         int32_t vx = tx_to_dbu(v.tx);
         int32_t vy = ty_to_dbu(v.ty, (v.via_idx == 4) ? 5 : (v.via_idx + 1));
         net_vias[v.net_id].push_back({vx, vy, v.via_idx});
-        // If Via4 snapped in Y, extend M4 vertical stub from grid Y to snapped M5 Y!
         if (v.via_idx == 4) {
             int32_t gy = ty_to_dbu(v.ty, 4);
             if (gy != vy) net_segs[v.net_id].push_back({vx, gy, vx, vy, 4});
         }
     }
-    // Add exact real pin touch stubs & Via1 for every M1 standard-cell pin!
     for (const auto& p : h_pins) {
         if (p.net_id >= num_nets) continue;
         int32_t gx = tx_to_dbu(p.tx), gy = ty_to_dbu(p.ty, p.layer);
@@ -1077,11 +1414,10 @@ int main(int argc, char** argv) {
             if (p.py_dbu != gy) net_segs[p.net_id].push_back({gx, p.py_dbu, gx, gy, p.layer});
         }
         if (p.layer == 1) {
-            net_vias[p.net_id].push_back({gx, gy, 1}); // Via1_HV (M1 -> M2)
+            net_vias[p.net_id].push_back({gx, gy, 1});
         }
     }
 
-    // Serialize IGWIR001
     uint32_t tot_s = 0, tot_v = 0;
     for (uint32_t ni = 0; ni < num_nets; ++ni) { tot_s += (uint32_t)net_segs[ni].size(); tot_v += (uint32_t)net_vias[ni].size(); }
 
@@ -1117,16 +1453,18 @@ int main(int argc, char** argv) {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 
     printf("\n==============================================================================\n");
-    printf("  IronGPU-DRT v2: REAL-PIN FULL-CHIP 3D PHYSICAL-TRACK GPU DETAILED ROUTER\n");
+    printf("  IronGPU-DRT v3: REAL-PIN FULL-CHIP 3D GPU DETAILED ROUTER + PATHFINDER RRR\n");
     printf("  GPU #%d: %s (%d CUs)\n", gpu_id, prop.name, prop.multiProcessorCount);
     printf("==============================================================================\n");
     printf("  Design:       %u nets | %u real pins | %u obstacles on %ux%ux5 track grid\n",
            num_nets, num_pins, num_obs, NX, NY);
-    printf("  Stage 0 (Obs): %.2f ms (1.28 GB full-chip 3D VRAM grid stamped)\n", ms(t_io, t_s0));
+    printf("  Stage 0 (Obs): %.2f ms (2.88 GB full-chip 3D VRAM occ+owner+hist grid)\n", ms(t_io, t_s0));
     printf("  Stage 1 (TA):  %.2f ms (%u/%u trunks obstacle-free, %u fallback)\n",
            ms(t_s0, t_s1), h_ta_ok, num_trunks, h_ta_fail);
-    printf("  Stage 1A(Loc): %u/%u compact <=40x40 nets strict 0-short FIRST (99.85%%!)\n", h_loc_clean, num_loc);
-    printf("  Waypoints:     %zu chained links (%u snapped to FREE tracks in VRAM)\n", h_wps.size(), h_snapped);
+    printf("  Stage 1A(Loc): %u/%u compact <=56x40 nets strict 0-short FIRST (%.2f%%!)\n",
+           h_loc_clean, num_loc, num_loc ? (100.0 * h_loc_clean / num_loc) : 100.0);
+    printf("  Corridors:     %llu guide-BFS chains | %zu waypoints (%u snapped in VRAM)\n",
+           (unsigned long long)guide_chains_used, h_wps.size(), h_snapped);
     printf("  Stage 2 (3D):  %.2f ms (Strict 0-short: %u/%u = %.2f%% | Total routed: %u/%u = %.2f%%)\n",
            ms(t_s1, t_s2), h_clean0, total_maze_tasks, total_maze_tasks ? (100.0 * h_clean0 / total_maze_tasks) : 100.0,
            h_clean1, total_maze_tasks, total_maze_tasks ? (100.0 * h_clean1 / total_maze_tasks) : 100.0);
@@ -1136,12 +1474,13 @@ int main(int argc, char** argv) {
            ms(t_io, t_s2) / 1000.0, ms(t_start, t_end) / 1000.0);
     printf("==============================================================================\n");
 
-    HIP_CHECK(hipFree(d_occ)); HIP_CHECK(hipFree(d_obs)); HIP_CHECK(hipFree(d_pins));
+    HIP_CHECK(hipFree(d_occ)); HIP_CHECK(hipFree(d_towner)); HIP_CHECK(hipFree(d_hist));
+    HIP_CHECK(hipFree(d_obs)); HIP_CHECK(hipFree(d_pins));
     HIP_CHECK(hipFree(d_out_segs)); HIP_CHECK(hipFree(d_out_vias));
     HIP_CHECK(hipFree(d_seg_cnt)); HIP_CHECK(hipFree(d_via_cnt));
     HIP_CHECK(hipFree(d_ta_ok)); HIP_CHECK(hipFree(d_ta_fail));
-    HIP_CHECK(hipFree(d_mtasks)); HIP_CHECK(hipFree(d_done));
-    HIP_CHECK(hipFree(d_clean_cnt)); HIP_CHECK(hipFree(d_fail_cnt));
+    HIP_CHECK(hipFree(d_mtasks)); HIP_CHECK(hipFree(d_done)); HIP_CHECK(hipFree(d_gen)); HIP_CHECK(hipFree(d_ripped));
+    HIP_CHECK(hipFree(d_clean_cnt)); HIP_CHECK(hipFree(d_fail_cnt)); HIP_CHECK(hipFree(d_rip_cnt)); HIP_CHECK(hipFree(d_diag));
     HIP_CHECK(hipFree(d_bt)); HIP_CHECK(hipFree(d_bo)); HIP_CHECK(hipFree(d_bc));
     return 0;
 }

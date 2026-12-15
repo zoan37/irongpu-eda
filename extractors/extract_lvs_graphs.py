@@ -44,31 +44,44 @@ def is_skipped(cell):
     return any(cell.startswith(p) for p in SKIP_PREFIXES)
 
 def parse_verilog_graph(nl_path):
-    """Parse active cell instances & signal-pin edges from chip_top.nl.v."""
+    """Parse active cell & custom macro instances & signal-pin edges from chip_top.nl.v."""
     txt = open(nl_path).read()
-    # Join lines inside cell instantiations
-    inst_re = re.compile(r"^\s*(gf180mcu_\S+)\s+(\S+)\s*\((.*?)\);\s*$", re.M | re.S)
+    # Match ANY non-keyword Verilog module instantiation (stdcells, IO pads, AND custom macros!)
+    kw = {"module", "endmodule", "wire", "reg", "input", "output", "inout",
+          "assign", "supply0", "supply1", "parameter", "localparam"}
+    inst_re = re.compile(r"^\s*([A-Za-z_]\w*)\s+([^\s(]+)\s*\((.*?)\);\s*$", re.M | re.S)
     pin_re  = re.compile(r"\.(\w+)\s*\(\s*([^)]*?)\s*\)")
     devs = [] # (cell_hash, [(pin_hash, net_name)])
     net_to_id = {}
     for cell, inst, body in inst_re.findall(txt):
-        if is_skipped(cell): continue
+        if cell in kw or is_skipped(cell): continue
         ch = fnv1a_64(cell)
         edges = []
         for pname, nval in pin_re.findall(body):
             if pname in PWR_NETS: continue
             nv = nval.strip()
             if not nv or nv in PWR_NETS: continue
-            if nv not in net_to_id: net_to_id[nv] = len(net_to_id)
-            edges.append((fnv1a_64(canonical_pin(cell, pname)), net_to_id[nv]))
+            if nv.startswith("{") and nv.endswith("}"):
+                # Expand Verilog bus concatenation {msb, ..., lsb} -> pname[N-1]..pname[0]
+                elems = [e.strip() for e in nv[1:-1].split(",") if e.strip()]
+                n_bits = len(elems)
+                for idx_b, el in enumerate(elems):
+                    if el in PWR_NETS: continue
+                    bit_idx = n_bits - 1 - idx_b
+                    bpname = f"{pname}[{bit_idx}]"
+                    if el not in net_to_id: net_to_id[el] = len(net_to_id)
+                    edges.append((fnv1a_64(canonical_pin(cell, bpname)), net_to_id[el]))
+            else:
+                if nv not in net_to_id: net_to_id[nv] = len(net_to_id)
+                edges.append((fnv1a_64(canonical_pin(cell, pname)), net_to_id[nv]))
         if edges:
             devs.append((ch, edges))
     return devs, len(net_to_id)
 
 def parse_spice_graph(spice_path, pdk_spice_files):
-    """Parse subckt pin orders from PDK SPICE + X-instances from Magic chip_top.spice."""
+    """Parse subckt pin orders from PDK SPICE + chip_top.spice (custom macros) + X-instances."""
     pin_order = {}
-    for sp in pdk_spice_files:
+    for sp in list(pdk_spice_files) + [spice_path]:
         if not os.path.exists(sp): continue
         lines = open(sp).read().splitlines()
         i = 0

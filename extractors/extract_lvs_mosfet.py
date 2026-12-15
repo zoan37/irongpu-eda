@@ -32,6 +32,7 @@ SKIP_PREFIXES = (
 MACRO_PREFIXES = (
     "gf180mcu_fd_io__",
     "gf180mcu_ws_ip__",
+    "ironse03_",
 )
 PINNED_RAILS = {"VDD", "VSS", "VNW", "VPW", "DVDD", "DVSS"}
 
@@ -240,6 +241,11 @@ def parse_layout_spice(spice_path, pdk_subckts, top_name="chip_top", allow_pdk_f
                 top_fets.append(fet)
             else:
                 pos_toks = [t for t in toks[1:] if "=" not in t]
+                if len(pos_toks) == 1:
+                    cell = pos_toks[0]
+                    if is_skipped(cell) or (cell in eff_subckts and len(eff_subckts[cell][0]) == 0):
+                        continue
+                    raise ValueError(f"Malformed top-level X instance: {s}")
                 if len(pos_toks) < 2:
                     raise ValueError(f"Malformed top-level X instance: {s}")
                 cell = pos_toks[-1]
@@ -362,13 +368,18 @@ def parse_verilog_netlist(nl_path):
         if not m:
             raise ValueError(f"Unrecognized Verilog instance statement (fail-closed): {s[:120]}")
         cell, pins = m.group(1), m.group(3)
+        if not pins.strip():
+            # 0-pin physical-only marker/logo/id instance
+            continue
         if not re.search(r"(?:^|[,(\s])\.[A-Za-z_]\w*\s*\(", pins):
             raise ValueError(f"Unsupported positional Verilog instance (fail-closed): {s[:120]}")
         if is_skipped(cell):
             continue
         pmap = {}
-        for pn, nn in re.findall(r"\.(\w+)\s*\(([^)]+)\)", pins):
-            pmap[pn] = uf_find(nn.strip())
+        inst_uid = len(insts)
+        for pn, nn in re.findall(r"\.(\w+)\s*\(([^)]*)\)", pins):
+            n_clean = nn.strip()
+            pmap[pn] = uf_find(n_clean) if n_clean else f"__NC_{inst_uid}_{pn}"
         if pmap:
             insts.append((cell, pmap, 1))
 
@@ -378,7 +389,7 @@ def parse_verilog_netlist(nl_path):
     return port_bindings, insts
 
 
-def expand_instances_to_mosfets(insts, subckts, top_fets=None, strict=True):
+def expand_instances_to_mosfets(insts, subckts, top_fets=None, strict=True, allow_implicit_outputs=False):
     """Recursively flatten instances + top-level FETs into 4-terminal MOSFETs with m*nf expansion."""
     net_ids = {}
     net_names = []
@@ -434,14 +445,20 @@ def expand_instances_to_mosfets(insts, subckts, top_fets=None, strict=True):
             return
         ports, cell_fets, cell_x = sub
         # Strict pin check: every declared subckt port must be bound in pmap!
-        if strict:
-            pmap_ci = {k.upper(): v for k, v in pmap.items()}
-            for p in ports:
-                if p not in pmap and p.upper() not in pmap_ci:
-                    raise ValueError(f"Unconnected required port '{p}' on instance of '{cell}'")
+        # Optional --allow-implicit-outputs binds omitted TritonCTS clkload Z/ZN/Q/QN pins
+        # to unique isolated nets (matching Netgen's implicit-pin behavior while still
+        # catching any layout short or missing real net!).
         uid = inst_counter[0]
         inst_counter[0] += 1
         pmap_ci = {k.upper(): v for k, v in pmap.items()}
+        if strict:
+            for p in ports:
+                pu = p.upper()
+                if p not in pmap and pu not in pmap_ci:
+                    if allow_implicit_outputs and pu in ("Z", "ZN", "Q", "QN"):
+                        pmap_ci[pu] = f"__IMPL_NC_{uid}_{p}"
+                    else:
+                        raise ValueError(f"Unconnected required port '{p}' on instance of '{cell}'")
         port_set = set(ports)
         port_set_ci = {p.upper() for p in ports}
 
@@ -551,10 +568,13 @@ def write_graph(f, nd, nn, init_c, off, nbr, elbl):
 
 
 def main():
-    if len(sys.argv) < 4:
-        print("Usage: extract_lvs_mosfet.py <final_dir> <pdk_dir> <out_bin>")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    allow_impl_out = "--allow-implicit-outputs" in flags
+    if len(args) < 3:
+        print("Usage: extract_lvs_mosfet.py <final_dir> <pdk_dir> <out_bin> [--allow-implicit-outputs]")
         sys.exit(1)
-    final_dir, pdk_dir, out_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+    final_dir, pdk_dir, out_bin = args[0], args[1], args[2]
     sc_spice = os.path.join(pdk_dir, "libs.ref/gf180mcu_fd_sc_mcu7t5v0/spice/gf180mcu_fd_sc_mcu7t5v0.spice")
     pdk_subckts = parse_pdk_mosfets(sc_spice)
     print(f"[Xtor-LVS] Loaded {len(pdk_subckts)} GF180MCU transistor-level subcircuits")
@@ -567,7 +587,7 @@ def main():
     s_ports, s_insts, s_top_fets, lay_subckts = parse_layout_spice(
         os.path.join(final_dir, "spice/chip_top.spice"), pdk_subckts
     )
-    v_fets, v_nets = expand_instances_to_mosfets(v_insts, pdk_subckts, strict=True)
+    v_fets, v_nets = expand_instances_to_mosfets(v_insts, pdk_subckts, strict=True, allow_implicit_outputs=allow_impl_out)
     s_fets, s_nets = expand_instances_to_mosfets(s_insts, lay_subckts, top_fets=s_top_fets, strict=True)
     print(f"[Xtor-LVS] Schematic (4-term MOSFETs): {len(v_fets):,} transistors, {len(v_nets):,} nets ({len(v_ports)} ports)")
     print(f"[Xtor-LVS] Layout    (4-term MOSFETs): {len(s_fets):,} transistors, {len(s_nets):,} nets ({len(s_ports)} ports)")
