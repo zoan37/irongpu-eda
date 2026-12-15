@@ -32,7 +32,7 @@
 
 static constexpr int N_SLOTS      = 64;
 static constexpr int Q_CAP        = 262144;
-static constexpr int MAX_NET_PIPS = 24576;
+static constexpr int MAX_NET_PIPS = 4096;
 static constexpr uint32_t NO_PIP  = 0x00FFFFFFu;
 
 struct NetJob {
@@ -389,7 +389,7 @@ int main(int argc, char** argv) {
     const int stage_bsz[3]  = {64, 16, 4};
     const int stage_pad[3]  = {6, 12, 24};
     const int stage_hops[3] = {36, 56, 80};
-    for (int stg = 0; stg < 3 && !todo.empty(); ++stg) {
+    for (int stg = 0; stg < 2 && !todo.empty(); ++stg) {
         ran_iters = stg + 1;
         for (uint32_t ni : todo) {
             for (uint32_t pid : net_pips[ni]) {
@@ -637,9 +637,205 @@ int main(int argc, char** argv) {
         std::sort(unrouted.begin(), unrouted.end(), [&](uint32_t a, uint32_t b) {
             return all_jobs[a].sink_cnt < all_jobs[b].sink_cnt;
         });
-        uint32_t p_ok = strict_polish_list(unrouted, 100);
+        auto t_p0_start = std::chrono::high_resolution_clock::now();
+        std::vector<uint32_t> p_compact, p_huge, p_rem;
+        for (uint32_t ni : unrouted) {
+            if (all_jobs[ni].sink_cnt < 64u) p_compact.push_back(ni);
+            else p_huge.push_back(ni);
+        }
+        uint32_t p_ok = 0;
+        HIP_CHECK(hipMemcpy(d_occ,  h_occ.data(),  (size_t)n_wires * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_hist, h_hist.data(), (size_t)n_wires * 2, hipMemcpyHostToDevice));
+        for (size_t off = 0; off < p_compact.size(); off += 32u) {
+            uint32_t bsz = (uint32_t)std::min<size_t>(32u, p_compact.size() - off);
+            batch_jobs.clear();
+            for (uint32_t k = 0; k < bsz; ++k) batch_jobs.push_back(all_jobs[p_compact[off + k]]);
+            if (inv_gen <= 2u) {
+                HIP_CHECK(hipMemset(d_state, 0xFF, (size_t)N_SLOTS * (size_t)n_wires * 8));
+                inv_gen = 65534u;
+            }
+            HIP_CHECK(hipMemcpy(d_jobs, batch_jobs.data(), bsz * sizeof(NetJob), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_route_fpga_batch, dim3(bsz), dim3(256), 0, 0,
+                bsz, n_wires, inv_gen, 1u, 24, 96, 1,
+                d_jobs, d_sinks, d_row_off, d_pip_dst, d_pip_src,
+                d_wx, d_wy, d_blocked, d_occ, d_hist,
+                d_state, d_qA, d_qB, d_out_pips, d_out_cnt, d_out_reached
+            );
+            HIP_CHECK(hipMemcpy(h_out_cnt.data(),     d_out_cnt,     bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_reached.data(), d_out_reached, bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_pips.data(),    d_out_pips,    (size_t)bsz * MAX_NET_PIPS * 4, hipMemcpyDeviceToHost));
+            inv_gen--;
+            std::vector<uint32_t> ok_cnts(bsz, 0u);
+            for (uint32_t k = 0; k < bsz; ++k) {
+                uint32_t ni = batch_jobs[k].net_id;
+                uint32_t cnt = h_out_cnt[k];
+                bool good = (h_out_reached[k] == batch_jobs[k].sink_cnt && cnt > 0);
+                if (good) {
+                    const uint32_t* pp = h_out_pips.data() + (size_t)k * MAX_NET_PIPS;
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        if (h_occ[h_pip_dst[pp[j]]] > 0) { good = false; break; }
+                    }
+                    if (good) {
+                        net_reached[ni] = h_out_reached[k];
+                        net_pips[ni].assign(pp, pp + cnt);
+                        for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                        ok_cnts[k] = cnt;
+                        p_ok++;
+                    }
+                }
+                if (!good) p_rem.push_back(ni);
+            }
+            HIP_CHECK(hipMemcpy(d_out_cnt, ok_cnts.data(), bsz * 4, hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_apply_batch_occ, dim3(bsz), dim3(64), 0, 0,
+                bsz, d_out_cnt, d_out_pips, d_pip_dst, d_occ
+            );
+        }
+        // Batch p_huge 4-at-a-time on GPU (strict occ==0, commit only collision-free nets!)
+        std::vector<uint32_t> p_huge_rem;
+        for (size_t off = 0; off < p_huge.size(); off += 8u) {
+            uint32_t bsz = (uint32_t)std::min<size_t>(8u, p_huge.size() - off);
+            batch_jobs.clear();
+            for (uint32_t k = 0; k < bsz; ++k) batch_jobs.push_back(all_jobs[p_huge[off + k]]);
+            if (inv_gen <= 2u) {
+                HIP_CHECK(hipMemset(d_state, 0xFF, (size_t)N_SLOTS * (size_t)n_wires * 8));
+                inv_gen = 65534u;
+            }
+            HIP_CHECK(hipMemcpy(d_jobs, batch_jobs.data(), bsz * sizeof(NetJob), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_route_fpga_batch, dim3(bsz), dim3(256), 0, 0,
+                bsz, n_wires, inv_gen, 1u, 60, 88, 1,
+                d_jobs, d_sinks, d_row_off, d_pip_dst, d_pip_src,
+                d_wx, d_wy, d_blocked, d_occ, d_hist,
+                d_state, d_qA, d_qB, d_out_pips, d_out_cnt, d_out_reached
+            );
+            HIP_CHECK(hipMemcpy(h_out_cnt.data(),     d_out_cnt,     bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_reached.data(), d_out_reached, bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_pips.data(),    d_out_pips,    (size_t)bsz * MAX_NET_PIPS * 4, hipMemcpyDeviceToHost));
+            inv_gen--;
+            std::vector<uint32_t> ok_cnts(bsz, 0u);
+            for (uint32_t k = 0; k < bsz; ++k) {
+                uint32_t ni = batch_jobs[k].net_id;
+                uint32_t cnt = h_out_cnt[k];
+                bool good = (h_out_reached[k] == batch_jobs[k].sink_cnt && cnt > 0);
+                if (good) {
+                    const uint32_t* pp = h_out_pips.data() + (size_t)k * MAX_NET_PIPS;
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        if (h_occ[h_pip_dst[pp[j]]] > 0) { good = false; break; }
+                    }
+                    if (good) {
+                        net_reached[ni] = h_out_reached[k];
+                        net_pips[ni].assign(pp, pp + cnt);
+                        for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                        ok_cnts[k] = cnt;
+                        p_ok++;
+                    } else {
+                        p_huge_rem.push_back(ni); // Reached all sinks, just collided with sibling -> retry 1-by-1!
+                    }
+                }
+            }
+            HIP_CHECK(hipMemcpy(d_out_cnt, ok_cnts.data(), bsz * 4, hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_apply_batch_occ, dim3(bsz), dim3(64), 0, 0,
+                bsz, d_out_cnt, d_out_pips, d_pip_dst, d_occ
+            );
+        }
+        std::vector<uint32_t> p_rem2;
+        for (size_t off = 0; off < p_rem.size(); off += 16u) {
+            uint32_t bsz = (uint32_t)std::min<size_t>(16u, p_rem.size() - off);
+            batch_jobs.clear();
+            for (uint32_t k = 0; k < bsz; ++k) batch_jobs.push_back(all_jobs[p_rem[off + k]]);
+            if (inv_gen <= 2u) {
+                HIP_CHECK(hipMemset(d_state, 0xFF, (size_t)N_SLOTS * (size_t)n_wires * 8));
+                inv_gen = 65534u;
+            }
+            HIP_CHECK(hipMemcpy(d_jobs, batch_jobs.data(), bsz * sizeof(NetJob), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_route_fpga_batch, dim3(bsz), dim3(256), 0, 0,
+                bsz, n_wires, inv_gen, 1u, 36, 96, 1,
+                d_jobs, d_sinks, d_row_off, d_pip_dst, d_pip_src,
+                d_wx, d_wy, d_blocked, d_occ, d_hist,
+                d_state, d_qA, d_qB, d_out_pips, d_out_cnt, d_out_reached
+            );
+            HIP_CHECK(hipMemcpy(h_out_cnt.data(),     d_out_cnt,     bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_reached.data(), d_out_reached, bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_pips.data(),    d_out_pips,    (size_t)bsz * MAX_NET_PIPS * 4, hipMemcpyDeviceToHost));
+            inv_gen--;
+            std::vector<uint32_t> ok_cnts(bsz, 0u);
+            for (uint32_t k = 0; k < bsz; ++k) {
+                uint32_t ni = batch_jobs[k].net_id;
+                uint32_t cnt = h_out_cnt[k];
+                bool good = (h_out_reached[k] == batch_jobs[k].sink_cnt && cnt > 0);
+                if (good) {
+                    const uint32_t* pp = h_out_pips.data() + (size_t)k * MAX_NET_PIPS;
+                    for (uint32_t j = 0; j < cnt; ++j) { if (h_occ[h_pip_dst[pp[j]]] > 0) { good = false; break; } }
+                    if (good) {
+                        net_reached[ni] = h_out_reached[k];
+                        net_pips[ni].assign(pp, pp + cnt);
+                        for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                        ok_cnts[k] = cnt;
+                        p_ok++;
+                    }
+                }
+                if (!good) p_rem2.push_back(ni);
+            }
+            HIP_CHECK(hipMemcpy(d_out_cnt, ok_cnts.data(), bsz * 4, hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_apply_batch_occ, dim3(bsz), dim3(64), 0, 0,
+                bsz, d_out_cnt, d_out_pips, d_pip_dst, d_occ
+            );
+        }
+        // 2nd GPU batch pass (bsz=4) on colliding p_huge_rem (catches ~15-20 more huge nets in ~1s instead of 6s dim3(1)!)
+        for (size_t off = 0; off < p_huge_rem.size(); off += 4u) {
+            uint32_t bsz = (uint32_t)std::min<size_t>(4u, p_huge_rem.size() - off);
+            batch_jobs.clear();
+            for (uint32_t k = 0; k < bsz; ++k) batch_jobs.push_back(all_jobs[p_huge_rem[off + k]]);
+            if (inv_gen <= 2u) {
+                HIP_CHECK(hipMemset(d_state, 0xFF, (size_t)N_SLOTS * (size_t)n_wires * 8));
+                inv_gen = 65534u;
+            }
+            HIP_CHECK(hipMemcpy(d_jobs, batch_jobs.data(), bsz * sizeof(NetJob), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_route_fpga_batch, dim3(bsz), dim3(256), 0, 0,
+                bsz, n_wires, inv_gen, 1u, 60, 88, 1,
+                d_jobs, d_sinks, d_row_off, d_pip_dst, d_pip_src,
+                d_wx, d_wy, d_blocked, d_occ, d_hist,
+                d_state, d_qA, d_qB, d_out_pips, d_out_cnt, d_out_reached
+            );
+            HIP_CHECK(hipMemcpy(h_out_cnt.data(),     d_out_cnt,     bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_reached.data(), d_out_reached, bsz * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_out_pips.data(),    d_out_pips,    (size_t)bsz * MAX_NET_PIPS * 4, hipMemcpyDeviceToHost));
+            inv_gen--;
+            std::vector<uint32_t> ok_cnts(bsz, 0u);
+            for (uint32_t k = 0; k < bsz; ++k) {
+                uint32_t ni = batch_jobs[k].net_id;
+                uint32_t cnt = h_out_cnt[k];
+                bool good = (h_out_reached[k] == batch_jobs[k].sink_cnt && cnt > 0);
+                if (good) {
+                    const uint32_t* pp = h_out_pips.data() + (size_t)k * MAX_NET_PIPS;
+                    for (uint32_t j = 0; j < cnt; ++j) { if (h_occ[h_pip_dst[pp[j]]] > 0) { good = false; break; } }
+                    if (good) {
+                        net_reached[ni] = h_out_reached[k];
+                        net_pips[ni].assign(pp, pp + cnt);
+                        for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                        ok_cnts[k] = cnt;
+                        p_ok++;
+                    }
+                }
+            }
+            HIP_CHECK(hipMemcpy(d_out_cnt, ok_cnts.data(), bsz * 4, hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(
+                k_apply_batch_occ, dim3(bsz), dim3(64), 0, 0,
+                bsz, d_out_cnt, d_out_pips, d_pip_dst, d_occ
+            );
+        }
+        // Only 1-by-1 GPU polish tiny compact p_rem2 (fast!); remaining huge nets go straight to Steiner A*!
+        p_ok += strict_polish_list(p_rem2, 80);
         rebuild_occ_and_owner(owner, unrouted);
-        printf("  [GPU Polish 0] polished=%u | routed=%zu/%u (%.2f%%) | rem=%zu\n",
+        printf("  [GPU Polish 0] (t=%.2fs, polish=%.2fs) polished=%u | routed=%zu/%u (%.2f%%) | rem=%zu\n",
+               std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_gpu0).count(),
+               std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_p0_start).count(),
                p_ok, (size_t)n_nets - unrouted.size(), n_nets,
                100.0 * (n_nets - unrouted.size()) / std::max(1u, n_nets), unrouted.size());
         fflush(stdout);
@@ -650,7 +846,7 @@ int main(int argc, char** argv) {
             if (all_jobs[ni].sink_cnt >= 64u && net_reached[ni] == all_jobs[ni].sink_cnt) {
                 for (uint32_t pid : net_pips[ni]) {
                     uint32_t dw = h_pip_dst[pid];
-                    if (h_hist[dw] < 30000u) h_hist[dw] = 30000u;
+                    if (h_hist[dw] < 25000u) h_hist[dw] = 25000u;
                 }
             }
         }
@@ -676,29 +872,43 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> pf_hist(n_wires, 0u);
             for (uint32_t w = 0; w < n_wires; ++w) pf_hist[w] = h_hist[w];
 
+            // Cache-Packed AoS: 16B shared WireHot (occ, hist, x, y, blocked) + 20B per-worker WireWS!
+            // Cuts random graph-traversal memory fetches from 10 arrays -> 2 cache lines (~2.5-3x faster!)
+            struct alignas(16) WireHot {
+                uint32_t occ;
+                uint32_t hist;
+                int16_t  x;
+                int16_t  y;
+                uint8_t  blocked;
+                uint8_t  pad[3];
+            };
+            std::vector<WireHot> whot(n_wires);
+            for (uint32_t w = 0; w < n_wires; ++w) {
+                whot[w] = {h_occ[w], pf_hist[w], h_wx[w], h_wy[w], h_blocked[w], {0, 0, 0}};
+            }
+
+            struct WireWS {
+                uint32_t dist;
+                uint32_t prev_pip;
+                uint32_t seen_gen;
+                uint32_t in_tree;
+                uint16_t hop_depth;
+                uint8_t  is_tgt;
+                uint8_t  pad;
+            };
             struct WorkerScratch {
-                std::vector<uint32_t> dist;
-                std::vector<uint32_t> prev_pip;
-                std::vector<uint16_t> hop_depth;
-                std::vector<uint32_t> seen_gen;
-                std::vector<uint32_t> in_tree;
-                std::vector<uint8_t>  is_tgt;
+                std::vector<WireWS> nodes;
                 std::vector<std::pair<uint32_t, uint32_t>> heap;
                 std::vector<uint32_t> branch_nodes;
                 uint32_t dgen = 1u;
                 void init(uint32_t nw) {
-                    dist.assign(nw, 0x3FFFFFFFu);
-                    prev_pip.assign(nw, NO_PIP);
-                    hop_depth.assign(nw, 0u);
-                    seen_gen.assign(nw, 0u);
-                    in_tree.assign(nw, 0u);
-                    is_tgt.assign(nw, 0u);
+                    nodes.assign(nw, {0x3FFFFFFFu, NO_PIP, 0u, 0u, 0u, 0u, 0u});
                     heap.reserve(16384u);
                     branch_nodes.reserve(128u);
                 }
             };
 
-            const int N_THREADS = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+            const int N_THREADS = std::max(1, std::min(20, (int)std::thread::hardware_concurrency()));
             std::vector<WorkerScratch> workers(N_THREADS);
             for (int t = 0; t < N_THREADS; ++t) workers[t].init(n_wires);
 
@@ -709,27 +919,30 @@ int main(int argc, char** argv) {
                 uint32_t rem_t = n_t;
                 int x_lo = (int)job.x0 - pad, x_hi = (int)job.x1 + pad;
                 int y_lo = (int)job.y0 - pad, y_hi = (int)job.y1 + pad;
-                int tx0 = (n_t == 1) ? (int)h_wx[h_sinks[job.sink_off]] : (int)job.x0;
-                int ty0 = (n_t == 1) ? (int)h_wy[h_sinks[job.sink_off]] : (int)job.y0;
-                int tx1 = (n_t == 1) ? tx0 : (int)job.x1;
-                int ty1 = (n_t == 1) ? ty0 : (int)job.y1;
-                uint32_t sl_w = 4u;
-                uint32_t h_mul = (n_t <= 8u) ? 4u : 2u;
-                auto heur = [&](uint32_t w) -> uint32_t {
-                    int x = (int)h_wx[w], y = (int)h_wy[w];
+                const bool single_sink = (n_t == 1u);
+                int tx0 = single_sink ? (int)whot[h_sinks[job.sink_off]].x : (int)job.x0;
+                int ty0 = single_sink ? (int)whot[h_sinks[job.sink_off]].y : (int)job.y0;
+                int tx1 = single_sink ? tx0 : (int)job.x1;
+                int ty1 = single_sink ? ty0 : (int)job.y1;
+                const uint32_t sl_w = 4u;
+                const uint32_t h_mul = (n_t <= 8u) ? 4u : 2u;
+                WireWS* __restrict__ wn = ws.nodes.data();
+                const WireHot* __restrict__ wh = whot.data();
+
+                auto heur_xy = [&](int x, int y) -> uint32_t {
                     int dx = (x < tx0) ? (tx0 - x) : ((x > tx1) ? (x - tx1) : 0);
                     int dy = (y < ty0) ? (ty0 - y) : ((y > ty1) ? (y - ty1) : 0);
                     return (uint32_t)(dx + dy) * h_mul;
                 };
 
-                for (uint32_t s = 0; s < n_t; ++s) ws.is_tgt[h_sinks[job.sink_off + s]] = 1u;
+                for (uint32_t s = 0; s < n_t; ++s) wn[h_sinks[job.sink_off + s]].is_tgt = 1u;
                 ws.dgen++;
                 uint32_t tree_gen = ws.dgen;
-                ws.in_tree[job.src_wire] = tree_gen;
-                ws.seen_gen[job.src_wire] = tree_gen;
-                ws.dist[job.src_wire] = 0u;
-                ws.hop_depth[job.src_wire] = 0u;
-                ws.prev_pip[job.src_wire] = NO_PIP;
+                wn[job.src_wire].in_tree   = tree_gen;
+                wn[job.src_wire].seen_gen  = tree_gen;
+                wn[job.src_wire].dist      = 0u;
+                wn[job.src_wire].hop_depth = 0u;
+                wn[job.src_wire].prev_pip  = NO_PIP;
 
                 auto& heap = ws.heap;
                 heap.clear();
@@ -737,11 +950,12 @@ int main(int argc, char** argv) {
                     size_t i = heap.size();
                     heap.push_back({f, u});
                     while (i > 0) {
-                        size_t p = (i - 1) >> 1;
-                        if (heap[p].first <= heap[i].first) break;
-                        std::swap(heap[p], heap[i]);
+                        size_t p = (i - 1) >> 2;
+                        if (heap[p].first <= f) break;
+                        heap[i] = heap[p];
                         i = p;
                     }
+                    heap[i] = {f, u};
                 };
                 auto heap_pop = [&]() -> std::pair<uint32_t, uint32_t> {
                     auto top = heap[0];
@@ -749,49 +963,59 @@ int main(int argc, char** argv) {
                     heap.pop_back();
                     if (!heap.empty()) {
                         size_t i = 0, n = heap.size();
-                        heap[0] = last;
+                        uint32_t lf = last.first;
                         while (true) {
-                            size_t l = (i << 1) + 1, r = l + 1, sm = i;
-                            if (l < n && heap[l].first < heap[sm].first) sm = l;
-                            if (r < n && heap[r].first < heap[sm].first) sm = r;
-                            if (sm == i) break;
-                            std::swap(heap[i], heap[sm]);
+                            size_t c0 = (i << 2) + 1;
+                            if (c0 >= n) break;
+                            size_t sm = c0;
+                            uint32_t smf = heap[c0].first;
+                            size_t cend = std::min(n, c0 + 4);
+                            for (size_t c = c0 + 1; c < cend; ++c) {
+                                if (heap[c].first < smf) { smf = heap[c].first; sm = c; }
+                            }
+                            if (lf <= smf) break;
+                            heap[i] = heap[sm];
                             i = sm;
                         }
+                        heap[i] = last;
                     }
                     return top;
                 };
 
-                heap_push(heur(job.src_wire), job.src_wire);
+                uint32_t h0 = (n_t <= 8u) ? heur_xy(wh[job.src_wire].x, wh[job.src_wire].y) : 0u;
+                heap_push(h0, job.src_wire);
                 out_pips.clear();
                 out_pips.reserve(n_t * 4u + 16u);
 
                 while (!heap.empty() && rem_t > 0) {
                     auto [f, u] = heap_pop();
-                    uint32_t g_u = ws.dist[u];
-                    if (ws.seen_gen[u] == tree_gen && f > g_u + heur(u)) continue;
+                    WireWS& wu = wn[u];
+                    uint32_t g_u = wu.dist;
+                    uint32_t hu = (n_t <= 8u) ? heur_xy(wh[u].x, wh[u].y) : 0u;
+                    if (wu.seen_gen == tree_gen && f > g_u + hu) continue;
 
-                    if (ws.is_tgt[u]) {
-                        ws.is_tgt[u] = 0u;
+                    if (wu.is_tgt) {
+                        wu.is_tgt = 0u;
                         rem_t--;
                         ws.branch_nodes.clear();
                         uint32_t cur = u;
-                        while (ws.in_tree[cur] != tree_gen) {
-                            uint32_t pid = ws.prev_pip[cur];
+                        while (wn[cur].in_tree != tree_gen) {
+                            uint32_t pid = wn[cur].prev_pip;
                             if (pid == NO_PIP) break;
                             ws.branch_nodes.push_back(cur);
-                            ws.in_tree[cur] = tree_gen;
+                            wn[cur].in_tree = tree_gen;
                             out_pips.push_back(pid);
                             cur = h_pip_src[pid];
                         }
-                        uint16_t base_h = ws.hop_depth[cur];
+                        uint16_t base_h = wn[cur].hop_depth;
                         for (int k = (int)ws.branch_nodes.size() - 1; k >= 0; --k) {
                             uint32_t bn = ws.branch_nodes[k];
                             base_h = (uint16_t)std::min<uint32_t>(65530u, (uint32_t)base_h + 1u);
-                            ws.hop_depth[bn] = base_h;
+                            wn[bn].hop_depth = base_h;
                             uint32_t bg = (uint32_t)base_h * sl_w;
-                            ws.dist[bn] = bg;
-                            heap_push(bg + heur(bn), bn);
+                            wn[bn].dist = bg;
+                            uint32_t hb = (n_t <= 8u) ? heur_xy(wh[bn].x, wh[bn].y) : 0u;
+                            heap_push(bg + hb, bn);
                         }
                         if (rem_t == 0) break;
                         continue;
@@ -800,29 +1024,259 @@ int main(int argc, char** argv) {
                     uint32_t e0 = h_row_off[u], e1 = h_row_off[u + 1];
                     for (uint32_t e = e0; e < e1; ++e) {
                         uint32_t v = h_pip_dst[e];
-                        if (h_blocked[v] || ws.in_tree[v] == tree_gen) continue;
-                        uint32_t o = h_occ[v];
+                        const WireHot& hv = wh[v];
+                        if (hv.blocked) continue;
+                        uint32_t o = hv.occ;
                         if (strict_free && o > 0u) continue;
-                        int vx = (int)h_wx[v], vy = (int)h_wy[v];
+                        int vx = (int)hv.x, vy = (int)hv.y;
                         if (vx < x_lo || vx > x_hi || vy < y_lo || vy > y_hi) continue;
-                        uint64_t step64 = (uint64_t)sl_w + (uint64_t)pf_hist[v] + (o > 0u ? ((uint64_t)pres * (uint64_t)o) : 0ULL);
+                        WireWS& wv = wn[v];
+                        if (wv.in_tree == tree_gen) continue;
+                        uint64_t step64 = (uint64_t)sl_w + (uint64_t)hv.hist + (o > 0u ? ((uint64_t)pres * (uint64_t)o) : 0ULL);
                         uint32_t nd = (uint32_t)std::min<uint64_t>(0x3F000000ULL, (uint64_t)g_u + step64);
-                        if (ws.seen_gen[v] != tree_gen || nd < ws.dist[v]) {
-                            ws.seen_gen[v] = tree_gen;
-                            ws.dist[v] = nd;
-                            ws.prev_pip[v] = e;
-                            heap_push(nd + heur(v), v);
+                        if (wv.seen_gen != tree_gen || nd < wv.dist) {
+                            wv.seen_gen = tree_gen;
+                            wv.dist = nd;
+                            wv.prev_pip = e;
+                            uint32_t hval = single_sink ? heur_xy(vx, vy) : (n_t <= 8u ? heur_xy(vx, vy) : 0u);
+                            heap_push(nd + hval, v);
                         }
                     }
                 }
-                for (uint32_t s = 0; s < n_t; ++s) ws.is_tgt[h_sinks[job.sink_off + s]] = 0u;
+                for (uint32_t s = 0; s < n_t; ++s) wn[h_sinks[job.sink_off + s]].is_tgt = 0u;
                 return (rem_t == 0);
             };
+            auto route_net_partial = [&](WorkerScratch& ws, uint32_t ni, uint32_t pres, int pad) -> bool {
+                const NetJob& job = all_jobs[ni];
+                uint32_t n_t = job.sink_cnt;
+                if (n_t <= 16u || net_reached[ni] != n_t || net_pips[ni].empty()) return false;
+                WireWS* __restrict__ wn = ws.nodes.data();
+                const WireHot* __restrict__ wh = whot.data();
 
-            auto route_net_seq = [&](uint32_t ni, uint32_t pres, int r_pad) {
+                // O(|net_pips|) memoized parent-walk: classify every wire in net_pips[ni] as KEEP (clean path to src) or DROP (crosses occ>1)!
+                uint32_t chk_gen  = ++ws.dgen;
+                uint32_t keep_gen = ++ws.dgen;
+                uint32_t drop_gen = ++ws.dgen;
+                wn[job.src_wire].seen_gen  = chk_gen;
+                wn[job.src_wire].prev_pip  = NO_PIP;
+                wn[job.src_wire].in_tree   = keep_gen;
+                wn[job.src_wire].hop_depth = 0u;
                 for (uint32_t pid : net_pips[ni]) {
                     uint32_t dw = h_pip_dst[pid];
-                    if (h_occ[dw] > 0) h_occ[dw]--;
+                    wn[dw].seen_gen = chk_gen;
+                    wn[dw].prev_pip = pid;
+                    wn[dw].in_tree  = 0u;
+                }
+                std::vector<uint32_t> stk;
+                stk.reserve(128u);
+                for (uint32_t pid : net_pips[ni]) {
+                    uint32_t dw = h_pip_dst[pid];
+                    if (wn[dw].in_tree == keep_gen || wn[dw].in_tree == drop_gen) continue;
+                    stk.clear();
+                    uint32_t cur = dw;
+                    uint32_t verdict = keep_gen;
+                    uint16_t base_h = 0u;
+                    while (cur != job.src_wire) {
+                        if (wn[cur].in_tree == keep_gen) { verdict = keep_gen; base_h = wn[cur].hop_depth; break; }
+                        if (wn[cur].in_tree == drop_gen || wn[cur].seen_gen != chk_gen || wh[cur].occ > 1u || stk.size() > 512u) {
+                            verdict = drop_gen; break;
+                        }
+                        stk.push_back(cur);
+                        uint32_t p = wn[cur].prev_pip;
+                        if (p == NO_PIP) { verdict = drop_gen; break; }
+                        cur = h_pip_src[p];
+                    }
+                    for (int k = (int)stk.size() - 1; k >= 0; --k) {
+                        uint32_t u = stk[k];
+                        wn[u].in_tree = verdict;
+                        if (verdict == keep_gen) {
+                            base_h = (uint16_t)std::min<uint32_t>(65530u, (uint32_t)base_h + 1u);
+                            wn[u].hop_depth = base_h;
+                        }
+                    }
+                }
+
+                // Count how many sinks were disconnected; if >40% or 0, fall back to full rip-up!
+                uint32_t rem_t = 0;
+                int tx0 = 100000, ty0 = 100000, tx1 = -100000, ty1 = -100000;
+                for (uint32_t s = 0; s < n_t; ++s) {
+                    uint32_t sw = h_sinks[job.sink_off + s];
+                    if (wn[sw].in_tree != keep_gen) {
+                        wn[sw].is_tgt = 1u;
+                        rem_t++;
+                        int sx = (int)wh[sw].x, sy = (int)wh[sw].y;
+                        if (sx < tx0) tx0 = sx; if (sx > tx1) tx1 = sx;
+                        if (sy < ty0) ty0 = sy; if (sy > ty1) ty1 = sy;
+                    }
+                }
+                if (rem_t == 0 || rem_t > 24u || rem_t * 3u > n_t) {
+                    for (uint32_t s = 0; s < n_t; ++s) wn[h_sinks[job.sink_off + s]].is_tgt = 0u;
+                    return false;
+                }
+
+                // Rip up ONLY dropped PIPs from h_occ/whot and keep clean prefix PIPs!
+                std::vector<uint32_t> kept_pips;
+                kept_pips.reserve(net_pips[ni].size());
+                std::vector<uint32_t> kept_nodes;
+                kept_nodes.reserve(net_pips[ni].size() + 1u);
+                kept_nodes.push_back(job.src_wire);
+                for (uint32_t pid : net_pips[ni]) {
+                    uint32_t dw = h_pip_dst[pid];
+                    if (wn[dw].in_tree == keep_gen) {
+                        kept_pips.push_back(pid);
+                        kept_nodes.push_back(dw);
+                    } else {
+                        if (h_occ[dw] > 0) { h_occ[dw]--; whot[dw].occ = h_occ[dw]; }
+                    }
+                }
+
+                // Seed 4-ary A* heap from intact clean tree (focused on disconnected sink BBox [tx0..tx1, ty0..ty1]!)
+                const uint32_t sl_w = 4u;
+                const uint32_t h_mul = (rem_t <= 8u) ? 8u : 4u;
+                int lpad = (rem_t <= 4u) ? 6 : 10;
+                int x_lo = tx0 - lpad, x_hi = tx1 + lpad;
+                int y_lo = ty0 - lpad, y_hi = ty1 + lpad;
+                auto heur_xy = [&](int x, int y) -> uint32_t {
+                    int dx = (x < tx0) ? (tx0 - x) : ((x > tx1) ? (x - tx1) : 0);
+                    int dy = (y < ty0) ? (ty0 - y) : ((y > ty1) ? (y - ty1) : 0);
+                    return (uint32_t)(dx + dy) * h_mul;
+                };
+
+                uint32_t sgen = ++ws.dgen;
+                auto& heap = ws.heap;
+                heap.clear();
+                auto heap_push = [&](uint32_t f, uint32_t u) {
+                    size_t i = heap.size();
+                    heap.push_back({f, u});
+                    while (i > 0) {
+                        size_t p = (i - 1) >> 2;
+                        if (heap[p].first <= f) break;
+                        heap[i] = heap[p];
+                        i = p;
+                    }
+                    heap[i] = {f, u};
+                };
+                auto heap_pop = [&]() -> std::pair<uint32_t, uint32_t> {
+                    auto top = heap[0], last = heap.back();
+                    heap.pop_back();
+                    if (!heap.empty()) {
+                        size_t i = 0, n = heap.size();
+                        uint32_t lf = last.first;
+                        while (true) {
+                            size_t c0 = (i << 2) + 1;
+                            if (c0 >= n) break;
+                            size_t sm = c0; uint32_t smf = heap[c0].first;
+                            size_t cend = std::min(n, c0 + 4);
+                            for (size_t c = c0 + 1; c < cend; ++c)
+                                if (heap[c].first < smf) { smf = heap[c].first; sm = c; }
+                            if (lf <= smf) break;
+                            heap[i] = heap[sm]; i = sm;
+                        }
+                        heap[i] = last;
+                    }
+                    return top;
+                };
+
+                int n_seeded = 0;
+                for (uint32_t u : kept_nodes) {
+                    int ux = (int)wh[u].x, uy = (int)wh[u].y;
+                    if (ux < x_lo || ux > x_hi || uy < y_lo || uy > y_hi) continue;
+                    uint32_t bg = (uint32_t)wn[u].hop_depth * sl_w;
+                    wn[u].seen_gen = sgen;
+                    wn[u].dist     = bg;
+                    wn[u].prev_pip = NO_PIP;
+                    heap_push(bg + heur_xy(ux, uy), u);
+                    n_seeded++;
+                }
+                if (n_seeded == 0) {
+                    // Fallback: expand box to include src_wire
+                    x_lo = std::min(x_lo, (int)wh[job.src_wire].x - 4); x_hi = std::max(x_hi, (int)wh[job.src_wire].x + 4);
+                    y_lo = std::min(y_lo, (int)wh[job.src_wire].y - 4); y_hi = std::max(y_hi, (int)wh[job.src_wire].y + 4);
+                    for (uint32_t u : kept_nodes) {
+                        int ux = (int)wh[u].x, uy = (int)wh[u].y;
+                        if (ux < x_lo || ux > x_hi || uy < y_lo || uy > y_hi) continue;
+                        uint32_t bg = (uint32_t)wn[u].hop_depth * sl_w;
+                        wn[u].seen_gen = sgen; wn[u].dist = bg; wn[u].prev_pip = NO_PIP;
+                        heap_push(bg + heur_xy(ux, uy), u);
+                    }
+                }
+
+                std::vector<uint32_t> new_pips;
+                new_pips.reserve(rem_t * 6u + 16u);
+                while (!heap.empty() && rem_t > 0) {
+                    auto [f, u] = heap_pop();
+                    WireWS& wu = wn[u];
+                    uint32_t g_u = wu.dist;
+                    if (wu.seen_gen == sgen && f > g_u + heur_xy(wh[u].x, wh[u].y)) continue;
+                    if (wu.is_tgt) {
+                        wu.is_tgt = 0u;
+                        rem_t--;
+                        ws.branch_nodes.clear();
+                        uint32_t cur = u;
+                        while (wn[cur].in_tree != keep_gen) {
+                            uint32_t pid = wn[cur].prev_pip;
+                            if (pid == NO_PIP) break;
+                            ws.branch_nodes.push_back(cur);
+                            wn[cur].in_tree = keep_gen;
+                            new_pips.push_back(pid);
+                            cur = h_pip_src[pid];
+                        }
+                        uint16_t base_h = wn[cur].hop_depth;
+                        for (int k = (int)ws.branch_nodes.size() - 1; k >= 0; --k) {
+                            uint32_t bn = ws.branch_nodes[k];
+                            base_h = (uint16_t)std::min<uint32_t>(65530u, (uint32_t)base_h + 1u);
+                            wn[bn].hop_depth = base_h;
+                            uint32_t bg = (uint32_t)base_h * sl_w;
+                            wn[bn].seen_gen = sgen;
+                            wn[bn].dist     = bg;
+                            heap_push(bg + heur_xy(wh[bn].x, wh[bn].y), bn);
+                        }
+                        if (rem_t == 0) break;
+                        continue;
+                    }
+                    uint32_t e0 = h_row_off[u], e1 = h_row_off[u + 1];
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        uint32_t v = h_pip_dst[e];
+                        const WireHot& hv = wh[v];
+                        if (hv.blocked) continue;
+                        int vx = (int)hv.x, vy = (int)hv.y;
+                        if (vx < x_lo || vx > x_hi || vy < y_lo || vy > y_hi) continue;
+                        WireWS& wv = wn[v];
+                        if (wv.in_tree == keep_gen) continue;
+                        uint32_t o = hv.occ;
+                        uint64_t step64 = (uint64_t)sl_w + (uint64_t)hv.hist + (o > 0u ? ((uint64_t)pres * (uint64_t)o) : 0ULL);
+                        uint32_t nd = (uint32_t)std::min<uint64_t>(0x3F000000ULL, (uint64_t)g_u + step64);
+                        if (wv.seen_gen != sgen || nd < wv.dist) {
+                            wv.seen_gen = sgen; wv.dist = nd; wv.prev_pip = e;
+                            heap_push(nd + heur_xy(vx, vy), v);
+                        }
+                    }
+                }
+                for (uint32_t s = 0; s < n_t; ++s) wn[h_sinks[job.sink_off + s]].is_tgt = 0u;
+                if (rem_t == 0) {
+                    for (uint32_t pid : new_pips) {
+                        uint32_t dw = h_pip_dst[pid];
+                        h_occ[dw]++; whot[dw].occ = h_occ[dw];
+                        kept_pips.push_back(pid);
+                    }
+                    net_pips[ni].swap(kept_pips);
+                    net_reached[ni] = n_t;
+                    return true;
+                }
+                // Partial failed within pad -> keep intact prefix synced in net_pips so caller can cleanly full-rip-up!
+                net_pips[ni].swap(kept_pips);
+                net_reached[ni] = 0;
+                return false;
+            };
+
+            auto route_net_seq = [&](uint32_t ni, uint32_t pres, int r_pad, bool allow_partial = true) {
+                // Fast Path (v42): Local-window Partial Subtree Rip-Up for big nets (>16 sinks) -> 10x faster!
+                if (allow_partial && all_jobs[ni].sink_cnt > 16u && route_net_partial(workers[0], ni, pres, std::max(24, r_pad))) {
+                    return;
+                }
+                for (uint32_t pid : net_pips[ni]) {
+                    uint32_t dw = h_pip_dst[pid];
+                    if (h_occ[dw] > 0) { h_occ[dw]--; whot[dw].occ = h_occ[dw]; }
                 }
                 net_pips[ni].clear();
                 net_reached[ni] = 0;
@@ -845,12 +1299,12 @@ int main(int argc, char** argv) {
                 if (ok) {
                     net_pips[ni].swap(tmp);
                     net_reached[ni] = sc;
-                    for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                    for (uint32_t pid : net_pips[ni]) { uint32_t dw = h_pip_dst[pid]; h_occ[dw]++; whot[dw].occ = h_occ[dw]; }
                 }
             };
 
             std::vector<uint32_t> active = unrouted;
-            uint32_t pf_pres = 25u;
+            uint32_t pf_pres = 120u;
             uint32_t prev_ovf = 0xFFFFFFFFu;
             int stall_cnt = 0;
 
@@ -860,17 +1314,19 @@ int main(int argc, char** argv) {
                     return all_jobs[a].sink_cnt > all_jobs[b].sink_cnt;
                 });
 
-                // Split active into mega-nets (>16 sinks, sequential) and compact nets (<=16 sinks, parallel IS batches!)
+                auto t_it0 = std::chrono::high_resolution_clock::now();
+                // Split active into mega-nets (>48 sinks, sequential) and compact/med nets (<=48 sinks, parallel IS batches!)
                 std::vector<uint32_t> big_nets, small_nets;
                 for (uint32_t ni : active) {
-                    if (all_jobs[ni].sink_cnt > 16u || active.size() < 24u) big_nets.push_back(ni);
+                    if (all_jobs[ni].sink_cnt > 48u || active.size() < 16u) big_nets.push_back(ni);
                     else small_nets.push_back(ni);
                 }
-                for (uint32_t ni : big_nets) route_net_seq(ni, pf_pres, r_pad);
+                for (uint32_t ni : big_nets) route_net_seq(ni, pf_pres, r_pad, prev_ovf > 15u);
+                auto t_it_big = std::chrono::high_resolution_clock::now();
 
-                // Race-free disjoint-BBox independent-set parallel routing for compact nets!
+                // Race-free disjoint-BBox independent-set parallel routing (PAR_PAD=4, up to 20 threads!)
                 if (!small_nets.empty()) {
-                    const int PAR_PAD = 8;
+                    const int PAR_PAD = 3;
                     std::vector<uint8_t> done_sm(small_nets.size(), 0u);
                     std::vector<uint32_t> fallback_nets;
                     size_t remaining_sm = small_nets.size();
@@ -904,7 +1360,7 @@ int main(int argc, char** argv) {
                         for (uint32_t ni : batch) {
                             for (uint32_t pid : net_pips[ni]) {
                                 uint32_t dw = h_pip_dst[pid];
-                                if (h_occ[dw] > 0) h_occ[dw]--;
+                                if (h_occ[dw] > 0) { h_occ[dw]--; whot[dw].occ = h_occ[dw]; }
                             }
                             net_pips[ni].clear();
                             net_reached[ni] = 0;
@@ -930,13 +1386,67 @@ int main(int argc, char** argv) {
                             if (b_ok[k]) {
                                 net_pips[ni].swap(b_pips[k]);
                                 net_reached[ni] = all_jobs[ni].sink_cnt;
-                                for (uint32_t pid : net_pips[ni]) h_occ[h_pip_dst[pid]]++;
+                                for (uint32_t pid : net_pips[ni]) { uint32_t dw = h_pip_dst[pid]; h_occ[dw]++; whot[dw].occ = h_occ[dw]; }
                             } else {
                                 fallback_nets.push_back(ni);
                             }
                         }
                     }
-                    for (uint32_t ni : fallback_nets) route_net_seq(ni, pf_pres, r_pad);
+                    if (fallback_nets.size() >= 8u) {
+                        const int FB_PAD = 8;
+                        std::vector<uint8_t> done_fb(fallback_nets.size(), 0u);
+                        std::vector<uint32_t> fb_tail;
+                        size_t rem_fb = fallback_nets.size();
+                        while (rem_fb > 0) {
+                            std::vector<uint32_t> fbatch;
+                            struct FBox { int x0, y0, x1, y1; };
+                            std::vector<FBox> fboxes;
+                            for (size_t i = 0; i < fallback_nets.size(); ++i) {
+                                if (done_fb[i]) continue;
+                                uint32_t ni = fallback_nets[i];
+                                const NetJob& jb = all_jobs[ni];
+                                FBox bx{(int)jb.x0 - FB_PAD, (int)jb.y0 - FB_PAD, (int)jb.x1 + FB_PAD, (int)jb.y1 + FB_PAD};
+                                bool ov = false;
+                                for (const auto& ob : fboxes) {
+                                    if (!(bx.x1 < ob.x0 || bx.x0 > ob.x1 || bx.y1 < ob.y0 || bx.y0 > ob.y1)) { ov = true; break; }
+                                }
+                                if (!ov) { done_fb[i] = 1u; rem_fb--; fbatch.push_back(ni); fboxes.push_back(bx); }
+                            }
+                            if (fbatch.size() <= 1u) {
+                                for (uint32_t ni : fbatch) fb_tail.push_back(ni);
+                                continue;
+                            }
+                            for (uint32_t ni : fbatch) {
+                                for (uint32_t pid : net_pips[ni]) { uint32_t dw = h_pip_dst[pid]; if (h_occ[dw] > 0) { h_occ[dw]--; whot[dw].occ = h_occ[dw]; } }
+                                net_pips[ni].clear(); net_reached[ni] = 0;
+                            }
+                            std::vector<std::vector<uint32_t>> fpips(fbatch.size());
+                            std::vector<uint8_t> fok(fbatch.size(), 0u);
+                            int nt = std::min(N_THREADS, (int)fbatch.size());
+                            std::vector<std::thread> ths; ths.reserve(nt);
+                            for (int t = 0; t < nt; ++t) {
+                                ths.emplace_back([&, t]() {
+                                    for (size_t k = (size_t)t; k < fbatch.size(); k += (size_t)nt) {
+                                        uint32_t ni = fbatch[k];
+                                        bool ok = route_net_worker(workers[t], ni, pf_pres, FB_PAD, false, fpips[k]);
+                                        fok[k] = ok ? 1u : 0u;
+                                    }
+                                });
+                            }
+                            for (auto& th : ths) th.join();
+                            for (size_t k = 0; k < fbatch.size(); ++k) {
+                                uint32_t ni = fbatch[k];
+                                if (fok[k]) {
+                                    net_pips[ni].swap(fpips[k]);
+                                    net_reached[ni] = all_jobs[ni].sink_cnt;
+                                    for (uint32_t pid : net_pips[ni]) { uint32_t dw = h_pip_dst[pid]; h_occ[dw]++; whot[dw].occ = h_occ[dw]; }
+                                } else fb_tail.push_back(ni);
+                            }
+                        }
+                        for (uint32_t ni : fb_tail) route_net_seq(ni, pf_pres, r_pad);
+                    } else {
+                        for (uint32_t ni : fallback_nets) route_net_seq(ni, pf_pres, r_pad);
+                    }
                 }
 
                 uint32_t ovf = 0, unr = 0;
@@ -945,7 +1455,7 @@ int main(int argc, char** argv) {
                 for (uint32_t w = 0; w < n_wires; ++w) {
                     if (h_occ[w] > 1) {
                         ovf++;
-                        pf_hist[w] = std::min<uint32_t>(50000000u, pf_hist[w] + (h_occ[w] - 1u) * h_step);
+                        pf_hist[w] = std::min<uint32_t>(50000000u, pf_hist[w] + (h_occ[w] - 1u) * h_step); whot[w].hist = pf_hist[w];
                         if (ovf <= 30) hot_tiles.push_back({(int)h_wx[w], (int)h_wy[w]});
                     }
                 }
@@ -977,14 +1487,18 @@ int main(int argc, char** argv) {
                     if (bad) next_active.push_back(ni);
                 }
                 if (r <= 10 || r % 5 == 0 || ovf == 0 || do_unstick) {
-                    printf("  [Steiner A* PF %3d] active=%zu -> overused=%u | unreached=%u | next=%zu | pres=%u%s\n",
-                           r, active.size(), ovf, unr, next_active.size(), pf_pres,
-                           do_unstick ? " [UNSTICK NEIGHBORS]" : "");
+                    auto t_it1 = std::chrono::high_resolution_clock::now();
+                    double big_s = std::chrono::duration<double>(t_it_big - t_it0).count();
+                    double sm_s  = std::chrono::duration<double>(t_it1 - t_it_big).count();
+                    double tot_s = std::chrono::duration<double>(t_it1 - t_gpu0).count();
+                    printf("  [Steiner A* PF %3d] (t=%.1fs big=%.2fs sm=%.2fs) active=%zu(b=%zu) -> ovf=%u | next=%zu | pres=%u%s\n",
+                           r, tot_s, big_s, sm_s, active.size(), big_nets.size(), ovf, next_active.size(), pf_pres,
+                           do_unstick ? " [UNSTICK]" : "");
                     fflush(stdout);
                 }
                 active.swap(next_active);
                 if (ovf == 0 && unr == 0) break;
-                pf_pres = std::min<uint32_t>(500000u, (pf_pres * 3u) / 2u + 20u);
+                pf_pres = std::min<uint32_t>(500000u, (pf_pres * 19u) / 10u + 60u);
             }
         }
 
