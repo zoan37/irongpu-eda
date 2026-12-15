@@ -394,6 +394,90 @@ __global__ void k_compute_overflow(
     if (ovf > 0.0f) atomicAdd(d_ovf_area, ovf);
 }
 
+// =============================================================================
+// Kernel 6: Native GPU RUDY (Rectangular Uniform wire DensitY) Congestion Splat
+// =============================================================================
+// Estimates 2D horizontal + vertical routing demand on the 128x128 grid in
+// < 1 ms on GPU, enabling DREAMPlace-style congestion-aware cell inflation!
+// =============================================================================
+__global__ void k_rudy_splat(
+    uint32_t num_nets,
+    const NetRec* __restrict__ nets,
+    const PinRec* __restrict__ pins,
+    const float*  __restrict__ x,
+    const float*  __restrict__ y,
+    float cx0, float cy0, float inv_bx, float inv_by, float bx, float by,
+    float* __restrict__ rudy_grid
+) {
+    uint32_t ni = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ni >= num_nets) return;
+    NetRec nr = nets[ni];
+    if (nr.pin_cnt < 2 || nr.pin_cnt > 64) return;
+
+    float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
+    for (uint32_t k = 0; k < nr.pin_cnt; ++k) {
+        PinRec p = pins[nr.pin_off + k];
+        float px = x[p.cell_id] + (float)p.dx;
+        float py = y[p.cell_id] + (float)p.dy;
+        if (px < xmin) xmin = px;
+        if (px > xmax) xmax = px;
+        if (py < ymin) ymin = py;
+        if (py > ymax) ymax = py;
+    }
+    int gx0 = max(0, min(GN - 1, (int)((xmin - cx0) * inv_bx)));
+    int gx1 = max(0, min(GN - 1, (int)((xmax - cx0) * inv_bx)));
+    int gy0 = max(0, min(GN - 1, (int)((ymin - cy0) * inv_by)));
+    int gy1 = max(0, min(GN - 1, (int)((ymax - cy0) * inv_by)));
+
+    float bw = max(bx, xmax - xmin);
+    float bh = max(by, ymax - ymin);
+    float pin_w = 1.0f + 0.08f * (float)(nr.pin_cnt - 2);
+    float dem = pin_w * (bw + bh) * (bx * by) / (bw * bh);
+    if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 400) {
+        int sx = max(1, (gx1 - gx0) / 16);
+        int sy = max(1, (gy1 - gy0) / 16);
+        float scale = (float)(sx * sy);
+        for (int gy = gy0; gy <= gy1; gy += sy) {
+            for (int gx = gx0; gx <= gx1; gx += sx) {
+                atomicAdd(&rudy_grid[gy * GN + gx], dem * scale);
+            }
+        }
+    } else {
+        for (int gy = gy0; gy <= gy1; ++gy) {
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                atomicAdd(&rudy_grid[gy * GN + gx], dem);
+            }
+        }
+    }
+}
+
+__global__ void k_rudy_inflate(
+    uint32_t num_nodes,
+    const float*   __restrict__ x,
+    const float*   __restrict__ y,
+    const float*   __restrict__ w_orig,
+    float*         __restrict__ w_eff,
+    const uint8_t* __restrict__ is_fixed,
+    const float*   __restrict__ rudy_grid,
+    float rudy_thresh,
+    float cx0, float cy0, float inv_bx, float inv_by,
+    float* __restrict__ d_inflated_cnt
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_nodes || is_fixed[i]) return;
+    int gx = max(0, min(GN - 1, (int)((x[i] - cx0) * inv_bx)));
+    int gy = max(0, min(GN - 1, (int)((y[i] - cy0) * inv_by)));
+    float r = rudy_grid[gy * GN + gx] / (rudy_thresh + 1e-6f);
+    if (r > 1.0f) {
+        float mul = min(1.45f, powf(r, 0.70f));
+        float nw = min(2.8f * w_orig[i], w_eff[i] * mul);
+        if (nw > w_eff[i] + 1e-4f) {
+            w_eff[i] = nw;
+            atomicAdd(d_inflated_cnt, 1.0f);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <design.igplc> <out.igpos> [gpu_id] [min_sep_um=1200] [iters=450]\n", argv[0]);
@@ -518,40 +602,43 @@ int main(int argc, char** argv) {
     for (float& v : h_fixed_rho) v = std::min(target_bin_area, v * target_util * 1.35f);
 
     // Allocate GPU arrays
-    float *d_x, *d_y, *d_vx, *d_vy, *d_w, *d_h, *d_gx, *d_gy, *d_fxe, *d_fye;
+    float *d_x, *d_y, *d_vx, *d_vy, *d_w, *d_w_eff, *d_h, *d_gx, *d_gy, *d_fxe, *d_fye;
     uint8_t *d_fix, *d_sr;
     NetRec* d_nets; PinRec* d_pins;
-    float *d_rho, *d_fixed_rho, *d_cos, *d_sin, *d_tmp, *d_sx, *d_sy, *d_mx, *d_my, *d_Ex, *d_Ey;
-    float *d_norms, *d_hpwl, *d_ovf;
+    float *d_rho, *d_fixed_rho, *d_rudy, *d_cos, *d_sin, *d_tmp, *d_sx, *d_sy, *d_mx, *d_my, *d_Ex, *d_Ey;
+    float *d_norms, *d_hpwl, *d_ovf, *d_inf_cnt;
 
-    HIP_CHECK(hipMalloc(&d_x,   num_nodes * 4)); HIP_CHECK(hipMemcpy(d_x, h_x.data(), num_nodes * 4, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_y,   num_nodes * 4)); HIP_CHECK(hipMemcpy(d_y, h_y.data(), num_nodes * 4, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_vx,  num_nodes * 4)); HIP_CHECK(hipMemset(d_vx, 0, num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_vy,  num_nodes * 4)); HIP_CHECK(hipMemset(d_vy, 0, num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_w,   num_nodes * 4)); HIP_CHECK(hipMemcpy(d_w, h_w.data(), num_nodes * 4, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_h,   num_nodes * 4)); HIP_CHECK(hipMemcpy(d_h, h_h.data(), num_nodes * 4, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_gx,  num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_gy,  num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_fxe, num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_fye, num_nodes * 4));
-    HIP_CHECK(hipMalloc(&d_fix, num_nodes));     HIP_CHECK(hipMemcpy(d_fix, h_fix.data(), num_nodes, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_sr,  num_nodes));     HIP_CHECK(hipMemcpy(d_sr,  h_sr.data(),  num_nodes, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_nets, std::max<size_t>(1, num_nets) * sizeof(NetRec)));
-    HIP_CHECK(hipMalloc(&d_pins, std::max<size_t>(1, num_pins) * sizeof(PinRec)));
+    HIP_CHECK(hipMalloc(&d_x,     num_nodes * 4)); HIP_CHECK(hipMemcpy(d_x,     h_x.data(), num_nodes * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_y,     num_nodes * 4)); HIP_CHECK(hipMemcpy(d_y,     h_y.data(), num_nodes * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_vx,    num_nodes * 4)); HIP_CHECK(hipMemset(d_vx, 0, num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_vy,    num_nodes * 4)); HIP_CHECK(hipMemset(d_vy, 0, num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_w,     num_nodes * 4)); HIP_CHECK(hipMemcpy(d_w,     h_w.data(), num_nodes * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_w_eff, num_nodes * 4)); HIP_CHECK(hipMemcpy(d_w_eff, h_w.data(), num_nodes * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_h,     num_nodes * 4)); HIP_CHECK(hipMemcpy(d_h,     h_h.data(), num_nodes * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_gx,    num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_gy,    num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_fxe,   num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_fye,   num_nodes * 4));
+    HIP_CHECK(hipMalloc(&d_fix,   num_nodes));     HIP_CHECK(hipMemcpy(d_fix,   h_fix.data(), num_nodes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_sr,    num_nodes));     HIP_CHECK(hipMemcpy(d_sr,    h_sr.data(),  num_nodes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&d_nets,  std::max<size_t>(1, num_nets) * sizeof(NetRec)));
+    HIP_CHECK(hipMalloc(&d_pins,  std::max<size_t>(1, num_pins) * sizeof(PinRec)));
     if (num_nets) HIP_CHECK(hipMemcpy(d_nets, h_nets.data(), num_nets * sizeof(NetRec), hipMemcpyHostToDevice));
     if (num_pins) HIP_CHECK(hipMemcpy(d_pins, h_pins.data(), num_pins * sizeof(PinRec), hipMemcpyHostToDevice));
 
     size_t gbytes = (size_t)GN * GN * sizeof(float);
-    HIP_CHECK(hipMalloc(&d_rho, gbytes));
+    HIP_CHECK(hipMalloc(&d_rho,       gbytes));
     HIP_CHECK(hipMalloc(&d_fixed_rho, gbytes)); HIP_CHECK(hipMemcpy(d_fixed_rho, h_fixed_rho.data(), gbytes, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMalloc(&d_cos, gbytes)); HIP_CHECK(hipMalloc(&d_sin, gbytes));
-    HIP_CHECK(hipMalloc(&d_tmp, gbytes));
-    HIP_CHECK(hipMalloc(&d_sx,  gbytes)); HIP_CHECK(hipMalloc(&d_sy,  gbytes));
-    HIP_CHECK(hipMalloc(&d_mx,  gbytes)); HIP_CHECK(hipMalloc(&d_my,  gbytes));
-    HIP_CHECK(hipMalloc(&d_Ex,  gbytes)); HIP_CHECK(hipMalloc(&d_Ey,  gbytes));
-    HIP_CHECK(hipMalloc(&d_norms, 8));
-    HIP_CHECK(hipMalloc(&d_hpwl,  4));
-    HIP_CHECK(hipMalloc(&d_ovf,   4));
+    HIP_CHECK(hipMalloc(&d_rudy,      gbytes));
+    HIP_CHECK(hipMalloc(&d_cos,       gbytes)); HIP_CHECK(hipMalloc(&d_sin, gbytes));
+    HIP_CHECK(hipMalloc(&d_tmp,       gbytes));
+    HIP_CHECK(hipMalloc(&d_sx,        gbytes)); HIP_CHECK(hipMalloc(&d_sy,  gbytes));
+    HIP_CHECK(hipMalloc(&d_mx,        gbytes)); HIP_CHECK(hipMalloc(&d_my,  gbytes));
+    HIP_CHECK(hipMalloc(&d_Ex,        gbytes)); HIP_CHECK(hipMalloc(&d_Ey,  gbytes));
+    HIP_CHECK(hipMalloc(&d_norms,     8));
+    HIP_CHECK(hipMalloc(&d_hpwl,      4));
+    HIP_CHECK(hipMalloc(&d_ovf,       4));
+    HIP_CHECK(hipMalloc(&d_inf_cnt,   4));
 
     hipLaunchKernelGGL(k_init_trig, dim3(GN), dim3(GN), 0, 0, d_cos, d_sin);
     HIP_CHECK(hipDeviceSynchronize());
@@ -567,6 +654,9 @@ int main(int argc, char** argv) {
     float final_ovf_pct = 100.0f;
     float lam_ratio = 0.08f; // Smoothly ramps as electrostatic spreading progresses!
     int ran_iters = 0;
+    int rudy_rounds = 0;
+    float peak_rudy_before = 0.0f, peak_rudy_after = 0.0f;
+    int total_inflated_cells = 0;
 
     for (int it = 0; it < num_iters; ++it) {
         ran_iters = it + 1;
@@ -587,9 +677,9 @@ int main(int argc, char** argv) {
             hipLaunchKernelGGL(k_wa_wl_grad, dim3(blk_nets), dim3(256), 0, 0,
                                num_nets, d_nets, d_pins, d_x, d_y, inv_gamma, d_gx, d_gy, meas ? d_hpwl : nullptr);
         }
-        // 2. Exact Area-Weighted Bilinear Density Splat
+        // 2. Exact Area-Weighted Bilinear Density Splat (using RUDY-inflated d_w_eff!)
         hipLaunchKernelGGL(k_splat_density, dim3(blk_nodes), dim3(256), 0, 0,
-                           num_nodes, d_x, d_y, d_w, d_h, d_fix, cx0, cy0, inv_bx, inv_by, d_rho);
+                           num_nodes, d_x, d_y, d_w_eff, d_h, d_fix, cx0, cy0, inv_bx, inv_by, d_rho);
         // 3. Exact 2D DCT-II Neumann Poisson Electrostatics Solve (4 x 128x128 LDS kernels!)
         hipLaunchKernelGGL(k_dct_rows_fwd,     dim3(GN), dim3(GN), 0, 0, d_rho, d_fixed_rho, target_bin_area, d_cos, d_tmp);
         hipLaunchKernelGGL(k_dct_cols_poisson, dim3(GN), dim3(GN), 0, 0, d_tmp, d_cos, inv_cw, inv_ch, d_sx, d_sy);
@@ -597,7 +687,7 @@ int main(int argc, char** argv) {
         hipLaunchKernelGGL(k_idct_rows_both,   dim3(GN), dim3(GN), 0, 0, d_mx, d_my, d_cos, d_sin, d_Ex, d_Ey);
         // 4. Gather E-field & compute live WL/E norm ratio
         hipLaunchKernelGGL(k_gather_efield_and_norms, dim3(blk_nodes), dim3(256), 0, 0,
-                           num_nodes, d_x, d_y, d_w, d_h, d_fix, d_Ex, d_Ey, cx0, cy0, inv_bx, inv_by,
+                           num_nodes, d_x, d_y, d_w_eff, d_h, d_fix, d_Ex, d_Ey, cx0, cy0, inv_bx, inv_by,
                            d_gx, d_gy, d_fxe, d_fye, d_norms);
 
         float norms[2] = {1.0f, 1.0f};
@@ -626,7 +716,39 @@ int main(int argc, char** argv) {
             // Classic DREAMPlace dynamic density penalty ramp: accelerate if overflow > 10%!
             if (final_ovf_pct > 25.0f) lam_ratio = std::min(3.5f, lam_ratio * 1.32f);
             else if (final_ovf_pct > 8.0f) lam_ratio = std::min(3.5f, lam_ratio * 1.15f);
-            else if (it >= 150) break; // Converged < 8% density overflow!
+            else if (it >= 150 && rudy_rounds < 2 && num_nets > 0) {
+                // Native GPU RUDY Congestion-Aware Cell Inflation (2 rounds)!
+                HIP_CHECK(hipMemset(d_rudy, 0, gbytes));
+                HIP_CHECK(hipMemset(d_inf_cnt, 0, 4));
+                hipLaunchKernelGGL(k_rudy_splat, dim3(blk_nets), dim3(256), 0, 0,
+                                   num_nets, d_nets, d_pins, d_x, d_y, cx0, cy0, inv_bx, inv_by, bx, by, d_rudy);
+                std::vector<float> h_rudy(GN * GN);
+                HIP_CHECK(hipMemcpy(h_rudy.data(), d_rudy, gbytes, hipMemcpyDeviceToHost));
+                double r_sum = 0.0; float r_max = 0.0f; int r_nz = 0;
+                for (float v : h_rudy) { if (v > 0.0f) { r_sum += v; r_nz++; if (v > r_max) r_max = v; } }
+                float r_mean = (float)(r_sum / std::max(1, r_nz));
+                if (rudy_rounds == 0) peak_rudy_before = r_max / std::max(1e-6f, r_mean);
+                float r_thresh = r_mean * 1.65f;
+                hipLaunchKernelGGL(k_rudy_inflate, dim3(blk_nodes), dim3(256), 0, 0,
+                                   num_nodes, d_x, d_y, d_w, d_w_eff, d_fix, d_rudy, r_thresh,
+                                   cx0, cy0, inv_bx, inv_by, d_inf_cnt);
+                float inf_c = 0.0f;
+                HIP_CHECK(hipMemcpy(&inf_c, d_inf_cnt, 4, hipMemcpyDeviceToHost));
+                total_inflated_cells += (int)inf_c;
+                HIP_CHECK(hipMemset(d_vx, 0, num_nodes * 4));
+                HIP_CHECK(hipMemset(d_vy, 0, num_nodes * 4));
+                rudy_rounds++;
+            } else if (it >= 150 && rudy_rounds >= 2) {
+                HIP_CHECK(hipMemset(d_rudy, 0, gbytes));
+                hipLaunchKernelGGL(k_rudy_splat, dim3(blk_nets), dim3(256), 0, 0,
+                                   num_nets, d_nets, d_pins, d_x, d_y, cx0, cy0, inv_bx, inv_by, bx, by, d_rudy);
+                std::vector<float> h_rudy(GN * GN);
+                HIP_CHECK(hipMemcpy(h_rudy.data(), d_rudy, gbytes, hipMemcpyDeviceToHost));
+                double r_sum = 0.0; float r_max = 0.0f; int r_nz = 0;
+                for (float v : h_rudy) { if (v > 0.0f) { r_sum += v; r_nz++; if (v > r_max) r_max = v; } }
+                peak_rudy_after = r_max / std::max(1e-6f, (float)(r_sum / std::max(1, r_nz)));
+                break;
+            }
         }
     }
     HIP_CHECK(hipDeviceSynchronize());
@@ -685,6 +807,10 @@ int main(int argc, char** argv) {
            ms(t_opt0, t_opt1), ran_iters, ms(t_opt0, t_opt1) / std::max(1, ran_iters));
     printf("  Final HPWL:     %.2f m | Density Overflow: %.2f%% (target util %.0f%%)\n",
            final_hpwl_um / 1e6, final_ovf_pct, target_util * 100.0f);
+    if (rudy_rounds > 0) {
+        printf("  RUDY Inflation: %d rounds | %d cells inflated | Peak RUDY/mean: %.2fx -> %.2fx!\n",
+               rudy_rounds, total_inflated_cells, peak_rudy_before, peak_rudy_after);
+    }
     if (num_pairs) {
         printf("  Dual-Rail Sep:  %u/%u pairs | min = %.1f um | avg = %.1f um | max = %.1f um (target >= %.0f um!)\n",
                num_pairs, num_pairs, min_d, sum_d / num_pairs, max_d, min_sep_um);
@@ -693,12 +819,12 @@ int main(int argc, char** argv) {
     printf("==============================================================================\n");
 
     HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_y)); HIP_CHECK(hipFree(d_vx)); HIP_CHECK(hipFree(d_vy));
-    HIP_CHECK(hipFree(d_w)); HIP_CHECK(hipFree(d_h)); HIP_CHECK(hipFree(d_gx)); HIP_CHECK(hipFree(d_gy));
+    HIP_CHECK(hipFree(d_w)); HIP_CHECK(hipFree(d_w_eff)); HIP_CHECK(hipFree(d_h)); HIP_CHECK(hipFree(d_gx)); HIP_CHECK(hipFree(d_gy));
     HIP_CHECK(hipFree(d_fxe)); HIP_CHECK(hipFree(d_fye)); HIP_CHECK(hipFree(d_fix)); HIP_CHECK(hipFree(d_sr));
     HIP_CHECK(hipFree(d_nets)); HIP_CHECK(hipFree(d_pins));
-    HIP_CHECK(hipFree(d_rho)); HIP_CHECK(hipFree(d_fixed_rho)); HIP_CHECK(hipFree(d_cos)); HIP_CHECK(hipFree(d_sin));
+    HIP_CHECK(hipFree(d_rho)); HIP_CHECK(hipFree(d_fixed_rho)); HIP_CHECK(hipFree(d_rudy)); HIP_CHECK(hipFree(d_cos)); HIP_CHECK(hipFree(d_sin));
     HIP_CHECK(hipFree(d_tmp)); HIP_CHECK(hipFree(d_sx)); HIP_CHECK(hipFree(d_sy));
     HIP_CHECK(hipFree(d_mx)); HIP_CHECK(hipFree(d_my)); HIP_CHECK(hipFree(d_Ex)); HIP_CHECK(hipFree(d_Ey));
-    HIP_CHECK(hipFree(d_norms)); HIP_CHECK(hipFree(d_hpwl)); HIP_CHECK(hipFree(d_ovf));
+    HIP_CHECK(hipFree(d_norms)); HIP_CHECK(hipFree(d_hpwl)); HIP_CHECK(hipFree(d_ovf)); HIP_CHECK(hipFree(d_inf_cnt));
     return 0;
 }
