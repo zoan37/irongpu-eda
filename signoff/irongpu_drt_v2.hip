@@ -346,10 +346,10 @@ __global__ void k_snap_waypoints(
 // trunk-to-trunk, and local pin-to-pin task with exact short avoidance and
 // same-net zero-cost copper reuse, commits back to `d_occ`, and emits exact
 // physical wire segments & vias!
-static constexpr int MW = 64;
+static constexpr int MW = 60;
 static constexpr int MH = 48;
 static constexpr int ML = 4;              // z = 0:M2(V), 1:M3(H), 2:M4(V), 3:M5(H)
-static constexpr int MN = MW * MH * ML;   // 12,288 3D nodes -> 48 KB LDS (fits 64 KB R9700 LDS!)
+static constexpr int MN = MW * MH * ML;   // 11,520 3D nodes -> 45 KB LDS (fits BOTH 48 KB NVIDIA CUDA & 64 KB AMD R9700!)
 
 __device__ __forceinline__ int midx(int x, int y, int z) {
     return (z * MH + y) * MW + x;

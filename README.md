@@ -1,11 +1,15 @@
 # IronGPU-EDA
 
-**Open-Source Cross-Vendor GPU-Accelerated EDA Signoff & Hardware-Security Verification Suite**
+**Open-Source Cross-Vendor GPU-Accelerated ASIC & FPGA EDA Suite**
 **(AMD ROCm/HIP · NVIDIA CUDA · Apple Silicon Metal 3/4)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`IronGPU-EDA` is a standalone, zero-bloat GPU-accelerated physical-verification, signoff pre-flight, and silicon-security verification suite written in C++17 with native **AMD ROCm/HIP**, **NVIDIA CUDA**, and **Apple Silicon Metal** backends. Built while taping out the open-source **IronSE-02** cryptographic secure element (`1,327,280` MOSFETs, `139.9 MB` GDSII) on GlobalFoundries `GF180MCU` (`wafer.space` `1x0p5`).
+<p align="center">
+  <img src="docs/ironse03_die_shot.png" alt="IronSE-03 GF180MCU Post-Quantum Secure Element Die Shot" width="820">
+</p>
+
+`IronGPU-EDA` is a standalone, zero-bloat GPU-accelerated physical-implementation, signoff pre-flight, FPGA Place & Route, and silicon-security verification suite written in C++17 with native **AMD ROCm/HIP**, **NVIDIA CUDA**, and **Apple Silicon Metal** backends. Built while taping out the open-source **IronSE-02** (`1,327,280` MOSFETs, `139.9 MB` GDSII) and **IronSE-03** (`99,533` GF180MCU cells, `d=2` 3-share DOM, `38/38` formal proofs) cryptographic secure elements on GlobalFoundries `GF180MCU` (`wafer.space` `1x0p5`) and **Gowin `GW2AR-18C`** (`Tang Nano 20K`) FPGAs.
 
 > **Honest Scope Note:** `IronGPU-EDA` is engineered as an **ultra-fast pre-flight verification & security-analysis engine** for rapid iterative RTL/layout loops (milliseconds instead of hours). Always run official foundry **KLayout DRC**, **Magic**, and **Netgen LVS** as your final tapeout signoff gate.
 
@@ -55,13 +59,24 @@ Benchmarked on the real **`IronSE-03` (`188,163` routed nets, `2,005,147` metal 
 | **`irongpu_tvla_sha256_d2`** (`security/irongpu_tvla_sha256_d2.hip`) | **10,000,000-Trace 1st+2nd-Order Welch's TVLA (`d=2`, 3-Share DOM)** (Bit-exact IronSE-03 Rev 3.6 Wave 8 3-share `x=a^b^c` 9-term DOM-Indep SHA-256, 3 independent fresh masks/AND, ALL 64 rounds!) | **`2.31 s`** (1M) / **`23.35 s`** (10M, `0.43M` tr/s) | `~15 min` for `2k` traces (`iverilog` CPU) | **`>190,000×` faster**; bit-exact SHA-256 (`0` err); at **10M noise-free traces**: Control `|t| = 17,322.76` vs **1st-Order `|t₁| = 2.098 < 4.5` PASS AND 2nd-Order `|t₂| = 2.521 < 4.5` PASS!!** |
 | **`irongpu_gate_tvla`** (`security/irongpu_gate_tvla.hip` + `security/compile_gf180_netlist.py`) | **Post-Synthesis GF180MCU Mapped-Gate Glitch-Aware GPU TVLA** (supports BOTH parallel 512b & Wave 9F word-streaming `22,639`-cell / `15`-level mapped GF180MCU netlist across ALL `49,272` clock cycles!) | **`215.56 s`** (`65,536` traces = **`73.1 TRILLION` gate evals**, **`339.13B` gate-evals/s**) | Months (CPU gate-level glitch sim) | **NIST `SHA-256("abc")` bit-exact PASS**; Broken-PRNG Control `|t₁|=267.33` caught; **Wave 9F `d=2` ALL `49,272` cycles**: Transition HD **`|t₁|=4.227, |t₂|=4.421`** AND Glitch-Ext HD **`|t₁|=3.903, |t₂|=4.183 < 4.5` — 100% PASS!** |
 
+---
+
+## Standalone GPU-Accelerated FPGA Place & Route (`IronGPU-FPGA`, Gowin `GW2AR-18C` / `Tang Nano 20K`)
+
+Benchmarked on the real **`IronSE-02` Rev 2.7** cryptographic secure element (`26,479` BEL cells / `18,173` macro-clusters, `26,340` signal nets / `77,086` sinks, `6,181` global clock sinks, `~80%` LUT utilization on a `20,736`-LUT `GW2AR-LV18QN88C8/I7`):
+
+| GPU FPGA Engine | Stage Replaced | AMD Radeon AI PRO R9700 (`HIP`) | NVIDIA DGX Spark `GB10` (`CUDA 13.0`) | `nextpnr-himbaechel` CPU | Live Silicon Verification |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`irongpu_fpga_place`** (`signoff/irongpu_fpga_place.hip` + `extractors/run_irongpu_fpga_place.py`) | **64×64 2D-DCT Neumann Electrostatic FPGA Global Placer** + exact Gowin BEL/ALU carry-chain cluster & `passthrough_lut$` legalization | **`151.14 ms`** GPU (**`587×`** faster) / **`3.04 s`** legalized (`26,479` cells + `1,189` `passthrough_lut$`) | **`139.72 ms`** GPU (**`635×`** faster) | `88.7 s` CPU HeAP + SA | **`26,479 / 26,479` (`100%`, `0` failed)** legal BELs (`HPWL = 96.0k` cont. / `103.9k` legal vs `95.3k` CPU) |
+| **`irongpu_fpga_route`** (`signoff/irongpu_fpga_route.hip` + `extractors/run_irongpu_fpga_full.py` + `extractors/pack_irongpu_fpga.py`) | **Parallel GPU Compact-First PathFinder + Shallow-Light Steiner A\* FPGA PIP Router** (`525,771` wires, `8,106,671` legal PIPs, BUFG spine clock + atomic `VCC`/`GND` tie-off) | **`13.75 s`** GPU (`99.86%`) → **`231.33 s`** (`100.00%`, `26,522/26,522`, `0` shorts); **Full 100% GPU-Placed + 100% GPU-Routed E2E = `254.80 s` (`4m 15s`)!** | **`227.97 s`** (`3m 48s`, **`100.00%`**, `26,340/26,340` nets, `0` shorts, `237,637` PIPs) | `~15 min` CPU P&R | **Packed with `gowin_pack`, flashed to live `Tang Nano 20K` SRAM → `11 / 11` LIVE HARDWARE CRYPTO CHECKS PASS AT `27 MHz`!** (ZERO `nextpnr` CPU placer AND ZERO `nextpnr` CPU router!) |
+
 > **Honest Scope Notes for the Implementation Engines:** `irongpu_drt_v2` routes real OpenROAD `.odb` pins & PDN/macro obstacles into real routed `.odb`/`.def` via `dbWireEncoder` (hitting `99.85%` strict `0`-short on compact nets and `87.94%` strict `0`-short overall in `13.1 s`; pair with OpenROAD `detailed_route` RRR cleanup for final `0`-DRC mask signoff). `irongpu_drt` Stage 2B is a synthetic-pin GCell congestion/maze benchmark. `irongpu_rcx` emits a lumped 2-node R+C pre-flight summary SPEF (not full distributed `*CONN` RC-tree SPEF for final OpenSTA signoff). `irongpu_fill` generates `Metal1–Metal5` dummy metal fill (`34/4..81/4`) honoring `DM*.2b/3/8` keepouts; pair with `irongpu_density --wafer-space` and foundry FEOL `COMP`/`Poly2` fill for final mask signoff.
 
 > **Upstream CPU Deck Bugs Fixed:** During the 100% parity audit of all 41 official GF180MCU Ruby rule decks, we identified and fixed **25 grouped functional defect classes (38+ rules)** in the upstream CPU decks (9 live-verified against the official container in `tests/test_klayout_parity.py`). See [`docs/UPSTREAM_GF180_BUGS.md`](docs/UPSTREAM_GF180_BUGS.md) for the complete file/line catalog.
 
 ---
 
-## Tool Inventory (36 GPU Engines + Extractors + Orchestrator)
+## Tool Inventory (38 GPU Engines + Extractors + Orchestrator)
 
 ### Physical Verification & Signoff Pre-Flight (`signoff/`, `decks/`, `metal/`, `include/`)
 - **`irongpu_extract`** (`include/irongpu_{gds_reader,poly_bool,conn,edge_ops,gf180_extract}.h`) — **Zero-KLayout Native C++17 GF180MCU Extractor** (also built into `irongpu_metal extract` on macOS Apple Silicon). Directly flattens raw binary GDSII in parallel (`0.69 s` on `139.9 MB`), runs an exact 2D-tiled rectilinear + general-angle `K_oct` polygon boolean/sizing engine, extracts 17-layer 3D electrical connectivity (`29.6M` nodes in `2.9 s`) and 11-stage `IG3A0001` antenna graphs, and derives all `392` GF180MCU DRC/density edge layers + `24` net/well sidecars + `8` via layers with zero Python and zero KLayout.
@@ -74,7 +89,8 @@ Benchmarked on the real **`IronSE-03` (`188,163` routed nets, `2,005,147` metal 
 - **`irongpu_density`** — 7-layer exact Green's-Theorem scanline + diagonal-trapezoid CMP density with 2D integral-image `400×400 µm` sliding windows (including far-edge aligned margins and `COMP` `[25..70]%` bounds).
 - **`irongpu_antenna_v2`** — Fast routed-net GF180MCU 5LM 11K (`{0.54, 0.54, 0.54, 0.54, 1.19} µm`) cumulative sidewall plasma-charging ANT.16 verifier with race-free GPU `atomicMax`.
 - **`irongpu_lvs`** — **2-Stage Exact GPU LVS Verifier**: 16-round GPU 1-WL color refinement followed by Stage 2 Individualization-Refinement + edge-by-edge bijection verification on ambiguous color classes (catches 1-WL counterexamples such as a 6-MOSFET ring vs two 3-MOSFET rings on AMD HIP, NVIDIA CUDA, and Apple Metal 4!). Paired with `extractors/extract_lvs_mosfet.py` reading actual layout-extracted MOSFET bodies, 4-terminal `(D,G,S,B)` bulk connections, and pinned supply rails.
-- **`irongpu_grt` / `irongpu_drt` / `irongpu_rcx` / `irongpu_fill`** — End-to-end GPU physical implementation & signoff: Drop-in 3D Global Router (`irongpu_grt` + `extract_openroad_grt.py` + `scripts/irongpu_openroad_route.py` emitting OpenROAD `.guide` and driving `detailed_route` to routed `.odb`/`.def`), 1D Track Assigner + 4-Color Checkerboard `32×32×4` LDS 3D Detailed Router (`irongpu_drt`), 2.5D Interconnect RC Parasitic Extractor emitting IEEE 1481 SPEF (`irongpu_rcx` + `extract_openroad_rcx.py`, within `3.1%` of official OpenRCX at `3,915×` 3-corner speedup), and GF180MCU 5LM Dummy Metal Fill + Binary GDSII Generator (`irongpu_fill`).
+- **`irongpu_place` / `irongpu_grt` / `irongpu_drt_v2` / `irongpu_drt` / `irongpu_rcx` / `irongpu_fill`** — End-to-end GPU ASIC physical implementation & signoff: Native 2D-DCT Neumann Electrostatics Security-Aware Global Placer (`irongpu_place`, `0.91 s` GPU = `1,092×` faster than RePlAce, `34/34` dual-rail pairs `>= 1.50 mm` apart), Drop-In 3D Global Router v10 (`irongpu_grt`, `22.96 s` = `7.80×` faster & `-9.66%` shorter WL than FastRoute), Real-Pin 3D Physical-Track Detailed Router (`irongpu_drt_v2`, `40.06 s` = `129×` faster than TritonRoute, NVIDIA 48 KB LDS + AMD HIP parity), 2.5D Interconnect RC Parasitic Extractor emitting IEEE 1481 SPEF (`irongpu_rcx`, within `3.1%` of official OpenRCX at `3,915×` 3-corner speedup), and GF180MCU 5LM Dummy Metal Fill + Binary GDSII Generator (`irongpu_fill`).
+- **`irongpu_fpga_place` / `irongpu_fpga_route`** (`extractors/run_irongpu_fpga_{place,full}.py`, `extractors/extract_nextpnr_fpga.py`, `extractors/pack_irongpu_fpga.py`) — Standalone 100% GPU-Placed + 100% GPU-Routed FPGA flow for Gowin `GW2AR-18C` (`nextpnr-himbaechel` chipdb): `151 ms` AMD R9700 / `139.7 ms` NVIDIA GB10 GPU electrostatic placement (`3.04 s` legalized w/ exact Gowin `passthrough_lut$`) + `100.00%` (`0`-short) GPU PathFinder & Shallow-Light Steiner A\* routing (`254.80 s` total E2E vs `~15 min` CPU `nextpnr`), verified live on a physical **Tang Nano 20K** (`11/11` hardware crypto checks passing at `27 MHz` with zero `nextpnr` CPU placer and zero `nextpnr` CPU router).
 - **`irongpu_sta` / `irongpu_mc` / `irongpu_clock` / `irongpu_ir` / `irongpu_temp` / `irongpu_xtalk` / `irongpu_aging` / `irongpu_radiation` / `irongpu_fib` / `irongpu_route` / `irongpu_synth` / `irongpu_place.py`** — Multi-corner STA, 1M-die Monte Carlo yield, 100K-die hold-clock skew, 40K-node Red-Black SOR IR-drop PDE, 3D thermal PDE, Metal1–5 capacitive crosstalk, 100-year HCI/BTI/EM aging, cosmic-ray SEU/SET, 3D FIB cone shielding, global routing congestion, and GPU synthesis/placement.
 
 ### Silicon-Security Verification (`security/`)
