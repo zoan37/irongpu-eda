@@ -180,22 +180,29 @@ def main():
     record("11-12", "3D Plasma Antenna (11-Stage)", rc == 0, dt,
            f"GPU={m_agpu.group(1) if m_agpu else '?'} | vios={m_avio.group(1) if m_avio else '0'}")
 
-    # Stages 13-14: GPU Magic.DRC Companion Deck (160 GF180MCU Magic rules)
+    # Stages 13-16: Single-Pass Multi-Deck GPU DRC (Magic 160 Rules + KLayout 486 Rules = 646 Rules, 16-Thread Prefetch!)
     mag_deck = os.path.join(decks_dir, "gf180mcuD_magic.deck")
-    mag_cmd = [os.path.join(gdir, "irongpu_drc_engine"), mag_deck, layers_dir, "--require-nets"]
-    rc, dt, out, _ = run_step("13-14", "GPU Magic.DRC (160 Rules)", mag_cmd, env, args.verbose)
-    m_mg = re.search(r"RULES EXECUTED:\s*(\d+ / \d+).*?TOTAL VIOS:\s*(\d+).*?GPU:\s*([0-9.]+ ms)", out)
-    mag_ok = (rc == 0) or (not args.error_on_magic_drc)
-    record("13-14", "Magic.DRC Deck (160 Rules)", mag_ok, dt,
-           f"{m_mg.group(1) if m_mg else '?'} | vios={m_mg.group(2) if m_mg else '?'} | GPU={m_mg.group(3) if m_mg else '?'}")
-
-    # Stages 15-16: GPU Full 486-Rule KLayout.DRC Deck
     kl_deck = os.path.join(decks_dir, "gf180mcuD_5lm_11k.deck")
-    kl_cmd = [os.path.join(gdir, "irongpu_drc_engine"), kl_deck, layers_dir, "--require-nets"]
-    rc, dt, out, _ = run_step("15-16", "GPU KLayout.DRC (486 Rules)", kl_cmd, env, args.verbose)
-    m_kg = re.search(r"RULES EXECUTED:\s*(\d+ / \d+).*?TOTAL VIOS:\s*(\d+).*?GPU:\s*([0-9.]+ ms)", out)
-    record("15-16", "KLayout.DRC Deck (486 Rules)", rc == 0, dt,
-           f"{m_kg.group(1) if m_kg else '?'} | vios={m_kg.group(2) if m_kg else '?'} | GPU={m_kg.group(3) if m_kg else '?'}")
+    drc_cmd = [
+        os.path.join(gdir, "irongpu_drc_engine"),
+        kl_deck, layers_dir,
+        "--extra-deck", mag_deck,
+        "--threads", str(args.threads),
+        "--require-nets",
+    ]
+    rc, dt, out, _ = run_step("13-16", "GPU Multi-Deck DRC (646 Rules)", drc_cmd, env, args.verbose)
+    m_pref = re.search(r"Prefetch\] Parsed & gridded (\d+) unique edge layers across (\d+) threads in ([0-9.]+ ms)", out)
+    pref_str = f" | prefetch={m_pref.group(3)}" if m_pref else ""
+    kl_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_5lm_11k\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
+    mg_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_magic\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
+    mg_vios = int(mg_sum.group(4)) if mg_sum else -1
+    kl_vios = int(kl_sum.group(4)) if kl_sum else -1
+    mag_ok = (mg_vios == 0) or (not args.error_on_magic_drc)
+    kl_ok = (rc == 0 and kl_vios == 0)
+    record("13-14", "Magic.DRC Deck (160 Rules)", mag_ok, 0.0,
+           f"{mg_sum.group(1) if mg_sum else '?'} | vios={mg_vios} | GPU={mg_sum.group(5) if mg_sum else '?'} (shared VRAM!)")
+    record("15-16", "KLayout.DRC Deck (486 Rules)", kl_ok, dt,
+           f"{kl_sum.group(1) if kl_sum else '?'} | vios={kl_vios} | GPU={kl_sum.group(5) if kl_sum else '?'}{pref_str}")
 
     total_s = time.perf_counter() - t_start
     print("================================================================================")

@@ -27,9 +27,12 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <cerrno>
 #include <chrono>
 #include <algorithm>
+#include <thread>
+#include <atomic>
 
 struct Edge {
     int32_t x0, y0, x1, y1;
@@ -62,6 +65,8 @@ struct GpuEdgeLayer {
     std::vector<uint32_t> h_edge_hole_id;
     std::vector<PolyBBox> h_pbbox;
     std::vector<uint32_t> h_poly_net;
+    std::vector<uint32_t> h_off;
+    std::vector<uint32_t> h_ce;
     uint32_t n_edges = 0, n_polys = 0, n_hole_loops = 0;
     int32_t dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
     int32_t gx = 0, gy = 0, cell_nm = 4000;
@@ -72,6 +77,7 @@ struct GpuEdgeLayer {
     PolyBBox* d_pbbox = nullptr;
     uint32_t* d_poly_net = nullptr;
     bool loaded = false;
+    bool gpu_uploaded = false;
     bool corrupt = false;
     bool has_nets_sidecar = false;
 
@@ -2281,20 +2287,13 @@ __global__ void k_max_edge_len(
 // ============================================================================
 // Host Loader & Deck Runner
 // ============================================================================
-static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLayer>& cache,
-                                     const std::string& dir, const std::string& name, bool& io_corrupt) {
-    auto it = cache.find(name);
-    if (it != cache.end()) {
-        if (it->second.corrupt) io_corrupt = true;
-        return it->second.loaded ? &it->second : nullptr;
-    }
-
-    GpuEdgeLayer& L = cache[name];
+// Thread-safe CPU-only edge layer parser & 2-pass spatial grid binner (zero HIP calls!)
+static void load_edge_layer_cpu(GpuEdgeLayer& L, const std::string& dir, const std::string& name) {
     std::string path = dir + "/" + name + "_edges.bin";
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
-        if (errno != ENOENT) { L.corrupt = true; io_corrupt = true; }
-        return nullptr;
+        if (errno != ENOENT) L.corrupt = true;
+        return;
     }
     char mag[8];
     if (fread(mag, 1, 8, f) != 8 || memcmp(mag, "IGED0001", 8) != 0 ||
@@ -2302,20 +2301,18 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
         fread(&L.dx0, 4, 1, f) != 1 || fread(&L.dy0, 4, 1, f) != 1 ||
         fread(&L.dx1, 4, 1, f) != 1 || fread(&L.dy1, 4, 1, f) != 1) {
         fprintf(stderr, "ERROR: Corrupt IGED0001 header in %s\n", path.c_str());
-        fclose(f); L.corrupt = true; io_corrupt = true; return nullptr;
+        fclose(f); L.corrupt = true; return;
     }
     L.h_edges.resize(L.n_edges);
     if (L.n_edges > 0 && fread(L.h_edges.data(), sizeof(Edge), L.n_edges, f) != L.n_edges) {
         fprintf(stderr, "ERROR: Truncated IGED0001 body in %s\n", path.c_str());
-        fclose(f); L.corrupt = true; io_corrupt = true; return nullptr;
+        fclose(f); L.corrupt = true; return;
     }
     fclose(f);
-    // Fail-closed: n_edges > 0 with n_polys == 0 is corrupt!
     if (L.n_edges > 0 && L.n_polys == 0) {
         fprintf(stderr, "ERROR: Corrupt IGED0001 (n_edges=%u but n_polys=0) in %s\n", L.n_edges, path.c_str());
-        L.corrupt = true; io_corrupt = true; return nullptr;
+        L.corrupt = true; return;
     }
-    // Validate e.poly_id < n_polys, trace per-hole loop IDs, and build per-polygon bounding boxes!
     L.h_edge_hole_id.assign(L.n_edges, 0xFFFFFFFFu);
     L.h_pbbox.assign(L.n_polys, PolyBBox{INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN});
     uint32_t cur_hole_id = 0xFFFFFFFFu;
@@ -2326,7 +2323,7 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
         const Edge& e = L.h_edges[i];
         if (e.poly_id >= L.n_polys) {
             fprintf(stderr, "ERROR: Out-of-bounds poly_id=%u >= n_polys=%u in %s\n", e.poly_id, L.n_polys, path.c_str());
-            L.corrupt = true; io_corrupt = true; return nullptr;
+            L.corrupt = true; return;
         }
         PolyBBox& pb = L.h_pbbox[e.poly_id];
         pb.x0 = std::min(pb.x0, std::min(e.x0, e.x1));
@@ -2341,12 +2338,11 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
             }
             L.h_edge_hole_id[i] = cur_hole_id;
             prev_pid = e.poly_id; prev_ex = e.x1; prev_ey = e.y1;
-            if (e.x1 == loop_sx && e.y1 == loop_sy) in_hole = false; // closed loop complete!
+            if (e.x1 == loop_sx && e.y1 == loop_sy) in_hole = false;
         } else {
             in_hole = false;
         }
     }
-    // Populate 32-bit per-polygon electrical net_id from optional <name>_nets.bin sidecar (fallback: edge.flags >> 1)
     L.h_poly_net.assign(L.n_polys, 0u);
     for (uint32_t i = 0; i < L.n_edges; ++i) {
         uint32_t nid = (uint32_t)(L.h_edges[i].flags >> 1);
@@ -2363,13 +2359,13 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
                 L.has_nets_sidecar = true;
             } else {
                 fprintf(stderr, "ERROR: Corrupt IGNT0001 sidecar %s\n", npath.c_str());
-                fclose(nf); L.corrupt = true; io_corrupt = true; return nullptr;
+                fclose(nf); L.corrupt = true; return;
             }
             fclose(nf);
         }
     }
     L.loaded = true;
-    if (L.n_edges == 0) return &L;
+    if (L.n_edges == 0) { L.gpu_uploaded = true; return; }
 
     L.cell_nm = (name.find("Nwell") != std::string::npos || name.find("DNwell") != std::string::npos) ? 8000 : 4000;
     L.gx = std::max<int32_t>(1, (int32_t)(((int64_t)L.dx1 - L.dx0) / L.cell_nm + 2));
@@ -2385,10 +2381,10 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
         for (int32_t cy = cy0; cy <= cy1; ++cy)
             for (int32_t cx = cx0; cx <= cx1; ++cx) cnt[(size_t)cy * L.gx + cx]++;
     }
-    std::vector<uint32_t> off(nc + 1, 0);
-    for (size_t c = 0; c < nc; ++c) off[c + 1] = off[c] + cnt[c];
-    std::vector<uint32_t> ce(std::max<size_t>(1, off[nc]), 0);
-    auto cur = off;
+    L.h_off.assign(nc + 1, 0);
+    for (size_t c = 0; c < nc; ++c) L.h_off[c + 1] = L.h_off[c] + cnt[c];
+    L.h_ce.assign(std::max<size_t>(1, L.h_off[nc]), 0);
+    auto cur = L.h_off;
     for (uint32_t i = 0; i < L.n_edges; ++i) {
         const Edge& e = L.h_edges[i];
         int32_t cx0 = std::max(0, std::min(L.gx - 1, gpu_floor_div((int64_t)std::min(e.x0, e.x1) - L.dx0, L.cell_nm)));
@@ -2396,20 +2392,44 @@ static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLaye
         int32_t cy0 = std::max(0, std::min(L.gy - 1, gpu_floor_div((int64_t)std::min(e.y0, e.y1) - L.dy0, L.cell_nm)));
         int32_t cy1 = std::max(0, std::min(L.gy - 1, gpu_floor_div((int64_t)std::max(e.y0, e.y1) - L.dy0, L.cell_nm)));
         for (int32_t cy = cy0; cy <= cy1; ++cy)
-            for (int32_t cx = cx0; cx <= cx1; ++cx) ce[cur[(size_t)cy * L.gx + cx]++] = i;
+            for (int32_t cx = cx0; cx <= cx1; ++cx) L.h_ce[cur[(size_t)cy * L.gx + cx]++] = i;
     }
+}
+
+static void upload_edge_layer_gpu(GpuEdgeLayer& L) {
+    if (L.gpu_uploaded || !L.loaded || L.n_edges == 0) { L.gpu_uploaded = true; return; }
     HIP_CHECK(hipMalloc(&L.d_edges, L.h_edges.size() * sizeof(Edge)));
-    HIP_CHECK(hipMalloc(&L.d_off, off.size() * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&L.d_ce, ce.size() * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&L.d_off, L.h_off.size() * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&L.d_ce, L.h_ce.size() * sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&L.d_hole_id, L.h_edge_hole_id.size() * sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&L.d_pbbox, std::max<size_t>(1, L.h_pbbox.size()) * sizeof(PolyBBox)));
     HIP_CHECK(hipMalloc(&L.d_poly_net, std::max<size_t>(1, L.h_poly_net.size()) * sizeof(uint32_t)));
     HIP_CHECK(hipMemcpy(L.d_edges, L.h_edges.data(), L.h_edges.size() * sizeof(Edge), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(L.d_off, off.data(), off.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(L.d_ce, ce.data(), ce.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(L.d_off, L.h_off.data(), L.h_off.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(L.d_ce, L.h_ce.data(), L.h_ce.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(L.d_hole_id, L.h_edge_hole_id.data(), L.h_edge_hole_id.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
     if (!L.h_pbbox.empty()) HIP_CHECK(hipMemcpy(L.d_pbbox, L.h_pbbox.data(), L.h_pbbox.size() * sizeof(PolyBBox), hipMemcpyHostToDevice));
     if (!L.h_poly_net.empty()) HIP_CHECK(hipMemcpy(L.d_poly_net, L.h_poly_net.data(), L.h_poly_net.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+    // Release host staging memory right after upload to keep RAM tight
+    std::vector<uint32_t>().swap(L.h_off);
+    std::vector<uint32_t>().swap(L.h_ce);
+    L.gpu_uploaded = true;
+}
+
+static GpuEdgeLayer* load_edge_layer(std::unordered_map<std::string, GpuEdgeLayer>& cache,
+                                     const std::string& dir, const std::string& name, bool& io_corrupt) {
+    auto it = cache.find(name);
+    if (it != cache.end()) {
+        if (it->second.corrupt) { io_corrupt = true; return nullptr; }
+        if (!it->second.loaded) return nullptr;
+        if (!it->second.gpu_uploaded) upload_edge_layer_gpu(it->second);
+        return &it->second;
+    }
+    GpuEdgeLayer& L = cache[name];
+    load_edge_layer_cpu(L, dir, name);
+    if (L.corrupt) { io_corrupt = true; return nullptr; }
+    if (!L.loaded) return nullptr;
+    upload_edge_layer_gpu(L);
     return &L;
 }
 
@@ -2541,12 +2561,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string deck_path = argv[1], dir = argv[2], vias_dir = dir;
+    std::vector<std::string> extra_decks;
     int req_gpu = 0;
+    int load_threads = 16;
     bool allow_missing = false;
     bool require_nets = false;
     for (int a = 3; a < argc; ++a) {
         std::string s = argv[a];
         if (s == "--vias-dir" && a + 1 < argc) vias_dir = argv[++a];
+        else if (s == "--extra-deck" && a + 1 < argc) extra_decks.push_back(argv[++a]);
+        else if (s == "--threads" && a + 1 < argc) load_threads = std::max(1, atoi(argv[++a]));
         else if (s == "--allow-missing-layers") allow_missing = true;
         else if (s == "--require-nets") require_nets = true;
         else if (s == "--gpu" && a + 1 < argc) req_gpu = atoi(argv[++a]);
@@ -2556,11 +2580,22 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
-    auto rules = parse_deck(deck_path);
-    if (rules.empty()) { fprintf(stderr, "ERROR: 0 rules in deck %s\n", deck_path.c_str()); return 1; }
+    std::vector<std::string> all_deck_paths;
+    all_deck_paths.push_back(deck_path);
+    for (const auto& ed : extra_decks) all_deck_paths.push_back(ed);
+
+    std::vector<std::vector<Rule>> all_decks;
+    size_t total_rules_all = 0;
+    for (const auto& dp : all_deck_paths) {
+        auto dr = parse_deck(dp);
+        if (dr.empty()) { fprintf(stderr, "ERROR: 0 rules in deck %s\n", dp.c_str()); return 1; }
+        total_rules_all += dr.size();
+        all_decks.push_back(std::move(dr));
+    }
 
     printf("==============================================================================\n");
-    printf("  IronGPU-DRCEngine: FOUNDRY-AGNOSTIC MULTI-PRIMITIVE GPU DRC (%zu RULES)\n", rules.size());
+    printf("  IronGPU-DRCEngine: FOUNDRY-AGNOSTIC MULTI-PRIMITIVE GPU DRC (%zu RULES, %zu DECK%s)\n",
+           total_rules_all, all_decks.size(), all_decks.size() == 1 ? "" : "S");
     printf("  Deck: %s | GPU %d: %s\n", deck_path.c_str(), gpu_id, prop.name);
     printf("==============================================================================\n");
 
@@ -2568,6 +2603,49 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, GpuViaLayer> vcache;
     uint32_t* d_vios = nullptr;
     HIP_CHECK(hipMalloc(&d_vios, 2 * sizeof(uint32_t)));
+
+    // Multi-threaded parallel CPU prefetch & spatial grid binning across ALL unique edge layers!
+    {
+        auto tp0 = std::chrono::high_resolution_clock::now();
+        std::vector<std::string> uniq_edge_names;
+        std::unordered_set<std::string> seen;
+        auto add_edge = [&](const std::string& nm) {
+            if (!nm.empty() && nm != "-" && seen.insert(nm).second) uniq_edge_names.push_back(nm);
+        };
+        for (const auto& dr : all_decks) {
+            for (const auto& R : dr) {
+                if (R.op == "VIA_ARRAY") continue;
+                add_edge(R.layer_a);
+                if (R.op != "ENCLOSING_VIA") add_edge(R.layer_b);
+            }
+        }
+        // Pre-create slots on main thread so workers touch disjoint GpuEdgeLayer structs lock-free!
+        std::vector<GpuEdgeLayer*> slot_ptrs;
+        slot_ptrs.reserve(uniq_edge_names.size());
+        for (const auto& nm : uniq_edge_names) slot_ptrs.push_back(&ecache[nm]);
+
+        int nthr = std::min<int>(load_threads, std::max<int>(1, (int)std::thread::hardware_concurrency()));
+        nthr = std::min<int>(nthr, std::max<int>(1, (int)uniq_edge_names.size()));
+        std::atomic<size_t> next_idx{0};
+        auto worker = [&]() {
+            while (true) {
+                size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (k >= uniq_edge_names.size()) break;
+                load_edge_layer_cpu(*slot_ptrs[k], dir, uniq_edge_names[k]);
+            }
+        };
+        if (nthr <= 1) {
+            worker();
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(nthr);
+            for (int t = 0; t < nthr; ++t) ths.emplace_back(worker);
+            for (auto& th : ths) th.join();
+        }
+        double pref_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
+        printf("  [Prefetch] Parsed & gridded %zu unique edge layers across %d threads in %.1f ms!\n",
+               uniq_edge_names.size(), nthr, pref_ms);
+    }
 
     double total_gpu_ms = 0.0;
     uint32_t total_vios = 0, executed = 0, skipped = 0, failed_rules = 0;
@@ -2583,7 +2661,11 @@ int main(int argc, char** argv) {
         }
     };
 
-    for (const auto& R : rules) {
+    for (size_t di = 0; di < all_decks.size(); ++di) {
+        const auto& rules = all_decks[di];
+        double deck_gpu_ms = 0.0;
+        uint32_t deck_vios = 0, deck_exec = 0, deck_skip = 0, deck_fail = 0;
+        for (const auto& R : rules) {
         uint32_t hv = 0;
         double ms = 0.0;
 
@@ -3030,11 +3112,18 @@ int main(int argc, char** argv) {
 
         total_gpu_ms += ms;
         total_vios += hv;
-        if (hv > 0) failed_rules++;
+        deck_gpu_ms += ms;
+        deck_vios += hv;
+        deck_exec++;
+        if (hv > 0) { failed_rules++; deck_fail++; }
         if (hv > 0 || ms >= 0.5) {
             printf("  %-12s | %-17s | %-14s %-15s | vios=%6u | %6.2f ms\n",
                    R.id.c_str(), R.op.c_str(), R.layer_a.c_str(), R.layer_b.c_str(), hv, ms);
         }
+    }
+    deck_skip = (uint32_t)rules.size() - deck_exec;
+    printf("  DECK_SUMMARY: %s | RULES=%u/%zu | SKIPPED=%u | FAILED=%u | VIOS=%u | GPU=%.2f ms\n",
+           all_deck_paths[di].c_str(), deck_exec, rules.size(), deck_skip, deck_fail, deck_vios, deck_gpu_ms);
     }
 
     for (auto& kv : ecache) kv.second.free_gpu();
@@ -3052,7 +3141,7 @@ int main(int argc, char** argv) {
     }
     if (skipped > 0 && !allow_missing) {
         fprintf(stderr, "ERROR: Incomplete rule execution (%u/%zu rules skipped due to missing layers; pass --allow-missing-layers to permit partial runs):\n",
-                skipped, rules.size());
+                skipped, total_rules_all);
         for (size_t i = 0; i < std::min<size_t>(skipped_ids.size(), 12); ++i)
             fprintf(stderr, "  missing: %s\n", skipped_ids[i].c_str());
         if (skipped_ids.size() > 12) fprintf(stderr, "  ... and %zu more\n", skipped_ids.size() - 12);
@@ -3061,7 +3150,7 @@ int main(int argc, char** argv) {
 
     printf("==============================================================================\n");
     printf("  RULES EXECUTED: %u / %zu (SKIPPED: %u) | FAILED RULES: %u | TOTAL VIOS: %u | GPU: %.2f ms!\n",
-           executed, rules.size(), skipped, failed_rules, total_vios, total_gpu_ms);
+           executed, total_rules_all, skipped, failed_rules, total_vios, total_gpu_ms);
     printf("  VERDICT: %s\n", (total_vios == 0) ? "CLEAN (0 VIOLATIONS ACROSS ALL EXECUTED RULES!)" : "VIOLATIONS FOUND!");
     printf("==============================================================================\n");
     return (total_vios == 0) ? 0 : 2;
