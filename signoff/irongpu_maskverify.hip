@@ -182,6 +182,116 @@ __global__ void k_verify_keccak_chi_dom2(
     }
 }
 
+// Kernel 3: IronSE-03 REAL Silicon Masked SHA-256 `Maj(a, b, c) = (a & b) ^ (c & (a ^ b))`
+// Exact bit-for-bit match to `silicon/ironse03/rtl/ironse03_sha256_masked.v` ST_MAJ0/ST_MAJ1/ST_MAJ2!
+// State space: 8 secrets (a,b,c) × 2^12 = 4,096 (6 share bits + 6 fresh DOM bits z0, z1) = 32,768 exact states!
+// Checks ALL 36 2nd-order probing pairs across the 9 registered stage shares [t0_0..2, t1_0..2, maj_0..2]!
+__global__ void k_verify_ironse03_sha256_maj(
+    uint32_t* out_hist,     // [8 secrets][36 pairs][4 obs]
+    uint32_t* out_alg_err)
+{
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t secret = gid >> 12;        // 0..7 = (a, b, c)
+    uint32_t bits   = gid & 0xfffu;     // 12 uniform bits
+    if (secret >= 8) return;
+
+    uint32_t sa = (secret >> 0) & 1u, sb = (secret >> 1) & 1u, sc = (secret >> 2) & 1u;
+    uint32_t a0 = (bits >> 0) & 1u, a1 = (bits >> 1) & 1u, a2 = sa ^ a0 ^ a1;
+    uint32_t b0 = (bits >> 2) & 1u, b1 = (bits >> 3) & 1u, b2 = sb ^ b0 ^ b1;
+    uint32_t c0 = (bits >> 4) & 1u, c1 = (bits >> 5) & 1u, c2 = sc ^ c0 ^ c1;
+
+    uint32_t t0_0, t0_1, t0_2, t1_0, t1_1, t1_2;
+    // ST_MAJ0: DOM_AND(a, b, z0)
+    dom_and3(a0, a1, a2, b0, b1, b2, (bits>>6)&1u, (bits>>7)&1u, (bits>>8)&1u, t0_0, t0_1, t0_2);
+    // ST_MAJ1: DOM_AND(c, a ^ b, z1)
+    dom_and3(c0, c1, c2, a0 ^ b0, a1 ^ b1, a2 ^ b2, (bits>>9)&1u, (bits>>10)&1u, (bits>>11)&1u, t1_0, t1_1, t1_2);
+    // ST_MAJ2: Maj = t0 ^ t1
+    uint32_t m0 = t0_0 ^ t1_0, m1 = t0_1 ^ t1_1, m2 = t0_2 ^ t1_2;
+
+    uint32_t exp_maj = (sa & sb) ^ (sa & sc) ^ (sb & sc);
+    if ((m0 ^ m1 ^ m2) != exp_maj) atomicAdd(out_alg_err, 1u);
+
+    uint32_t w[9] = { t0_0, t0_1, t0_2, t1_0, t1_1, t1_2, m0, m1, m2 };
+    int pidx = 0;
+    for (int i = 0; i < 9; i++) {
+        for (int j = i + 1; j < 9; j++) {
+            uint32_t obs = (w[i] << 1) | w[j];
+            atomicAdd(&out_hist[(secret * 36 + pidx) * 4 + obs], 1u);
+            pidx++;
+        }
+    }
+}
+
+// Kernel 4: IronSE-03 REAL Silicon 2-Bit 2-Stage DOM Kogge-Stone `SecAdd` (d=2, 3 shares!)
+// Exact bit-for-bit match to `silicon/ironse03/rtl/ironse03_sha256_masked.v` lines 509-561:
+//   Stage 0/1: P0 = x ^ y,  G0[0] = DOM_AND(x0, y0, z0),  G0[1] = DOM_AND(x1, y1, z0')
+//   Stage 2/3 (d=1): G1[1] = G0[1] ^ DOM_AND(P0[1], G0[0], z1),  sum1 = P0[1] ^ G0[0],  cout = G1[1]
+// State space: 16 secrets (x[1:0], y[1:0]) × 2^17 = 131,072 uniform share+random bits = 2,097,152 EXACT STATES!
+// Checks ALL 36 2nd-order probing pairs across [g0_0..2, sum1_0..2, cout_0..2] (cross-stage & output)!
+__global__ void k_verify_ironse03_kogge_stone_secadd(
+    uint32_t* out_hist,     // [16 secrets][36 pairs][4 obs]
+    uint32_t* out_alg_err)
+{
+    // 16 secrets * 2^13 = 131,072 threads, 16 inner states per thread = 2,097,152 total states!
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t secret = gid >> 13; // 0..15
+    uint32_t base   = (gid & 0x1fffu) << 4;
+    if (secret >= 16) return;
+
+    uint32_t x0 = (secret >> 0) & 1u, y0 = (secret >> 1) & 1u;
+    uint32_t x1 = (secret >> 2) & 1u, y1 = (secret >> 3) & 1u;
+    uint32_t exp_sum  = (x0 + y0) + 2u * (x1 + y1);
+    uint32_t exp_s1   = (exp_sum >> 1) & 1u;
+    uint32_t exp_cout = (exp_sum >> 2) & 1u;
+
+    uint32_t local_hist[36][4];
+    #pragma unroll
+    for (int p = 0; p < 36; p++) for (int o = 0; o < 4; o++) local_hist[p][o] = 0;
+
+    for (uint32_t sub = 0; sub < 16; sub++) {
+        uint32_t bits = base | sub; // 17 uniform bits!
+        uint32_t x0_a = (bits>>0)&1u, x0_b = (bits>>1)&1u, x0_c = x0 ^ x0_a ^ x0_b;
+        uint32_t y0_a = (bits>>2)&1u, y0_b = (bits>>3)&1u, y0_c = y0 ^ y0_a ^ y0_b;
+        uint32_t x1_a = (bits>>4)&1u, x1_b = (bits>>5)&1u, x1_c = x1 ^ x1_a ^ x1_b;
+        uint32_t y1_a = (bits>>6)&1u, y1_b = (bits>>7)&1u, y1_c = y1 ^ y1_a ^ y1_b;
+
+        // Stage 0/1: registered G0[0], G0[1], P0[1]
+        uint32_t p1_a = x1_a ^ y1_a, p1_b = x1_b ^ y1_b, p1_c = x1_c ^ y1_c;
+        uint32_t g0_a, g0_b, g0_c, g1init_a, g1init_b, g1init_c;
+        dom_and3(x0_a, x0_b, x0_c, y0_a, y0_b, y0_c, (bits>>8)&1u,  (bits>>9)&1u,  (bits>>10)&1u, g0_a, g0_b, g0_c);
+        dom_and3(x1_a, x1_b, x1_c, y1_a, y1_b, y1_c, (bits>>11)&1u, (bits>>12)&1u, (bits>>13)&1u, g1init_a, g1init_b, g1init_c);
+
+        // Stage 2/3 (d=1): DOM_AND(P0[1], G0[0], z1)
+        uint32_t pg_a, pg_b, pg_c;
+        dom_and3(p1_a, p1_b, p1_c, g0_a, g0_b, g0_c, (bits>>14)&1u, (bits>>15)&1u, (bits>>16)&1u, pg_a, pg_b, pg_c);
+
+        uint32_t s1_a   = p1_a ^ g0_a,       s1_b   = p1_b ^ g0_b,       s1_c   = p1_c ^ g0_c;
+        uint32_t cout_a = g1init_a ^ pg_a,   cout_b = g1init_b ^ pg_b,   cout_c = g1init_c ^ pg_c;
+
+        if (((s1_a ^ s1_b ^ s1_c) != exp_s1) || ((cout_a ^ cout_b ^ cout_c) != exp_cout))
+            atomicAdd(out_alg_err, 1u);
+
+        uint32_t w[9] = { g0_a, g0_b, g0_c, s1_a, s1_b, s1_c, cout_a, cout_b, cout_c };
+        int pidx = 0;
+        #pragma unroll
+        for (int i = 0; i < 9; i++) {
+            for (int j = i + 1; j < 9; j++) {
+                uint32_t obs = (w[i] << 1) | w[j];
+                local_hist[pidx][obs]++;
+                pidx++;
+            }
+        }
+    }
+
+    for (int p = 0; p < 36; p++) {
+        for (int o = 0; o < 4; o++) {
+            if (local_hist[p][o]) {
+                atomicAdd(&out_hist[(secret * 36 + p) * 4 + o], local_hist[p][o]);
+            }
+        }
+    }
+}
+
 static void check_hist(const char* title, const uint32_t* h, int n_secrets, int n_pairs,
                        uint32_t alg_err, float ms, uint64_t total_states, bool expect_leak) {
     int leaking_pairs = 0;
@@ -223,11 +333,12 @@ int main() {
                dev, prop.name, prop.gcnArchName);
         printf("==============================================================================================================\n");
 
-        uint32_t *d_h15, *d_h36, *d_err;
+        uint32_t *d_h15, *d_h36, *d_h36_16, *d_err;
         (void)hipMalloc(&d_h15, 8 * 15 * 4 * 4);
         (void)hipMalloc(&d_h36, 8 * 36 * 4 * 4);
+        (void)hipMalloc(&d_h36_16, 16 * 36 * 4 * 4);
         (void)hipMalloc(&d_err, 4);
-        uint32_t h15[8 * 15 * 4], h36[8 * 36 * 4], h_err = 0;
+        uint32_t h15[8 * 15 * 4], h36[8 * 36 * 4], h36_16[16 * 36 * 4], h_err = 0;
         hipEvent_t t0, t1; (void)hipEventCreate(&t0); (void)hipEventCreate(&t1);
         float ms = 0;
 
@@ -257,10 +368,28 @@ int main() {
         (void)hipMemcpy(h36, d_h36, sizeof(h36), hipMemcpyDeviceToHost);
         (void)hipMemcpy(&h_err, d_err, 4, hipMemcpyDeviceToHost);
         check_hist("IronSE-03 Masked Keccak chi (9 shares)", h36, 8, 36, h_err, ms, 262144ULL, false);
+
+        // [4] IronSE-03 REAL Silicon Masked SHA-256 `Maj(a,b,c)` (32,768 exact states, 36 cross-stage pairs!)
+        (void)hipMemset(d_h36, 0, sizeof(h36)); (void)hipMemset(d_err, 0, 4);
+        (void)hipEventRecord(t0);
+        hipLaunchKernelGGL(k_verify_ironse03_sha256_maj, dim3(128), dim3(256), 0, 0, d_h36, d_err);
+        (void)hipEventRecord(t1); (void)hipEventSynchronize(t1); (void)hipEventElapsedTime(&ms, t0, t1);
+        (void)hipMemcpy(h36, d_h36, sizeof(h36), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(&h_err, d_err, 4, hipMemcpyDeviceToHost);
+        check_hist("IronSE-03 SHA-256 Maj(a,b,c) [RTL]", h36, 8, 36, h_err, ms, 32768ULL, false);
+
+        // [5] IronSE-03 REAL Silicon 2-Stage DOM Kogge-Stone SecAdd (2,097,152 exact states, 36 cross-stage pairs!)
+        (void)hipMemset(d_h36_16, 0, sizeof(h36_16)); (void)hipMemset(d_err, 0, 4);
+        (void)hipEventRecord(t0);
+        hipLaunchKernelGGL(k_verify_ironse03_kogge_stone_secadd, dim3(512), dim3(256), 0, 0, d_h36_16, d_err);
+        (void)hipEventRecord(t1); (void)hipEventSynchronize(t1); (void)hipEventElapsedTime(&ms, t0, t1);
+        (void)hipMemcpy(h36_16, d_h36_16, sizeof(h36_16), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(&h_err, d_err, 4, hipMemcpyDeviceToHost);
+        check_hist("IronSE-03 DOM Kogge-Stone SecAdd [RTL]", h36_16, 16, 36, h_err, ms, 2097152ULL, false);
         printf("\n");
 
         (void)hipEventDestroy(t0); (void)hipEventDestroy(t1);
-        (void)hipFree(d_h15); (void)hipFree(d_h36); (void)hipFree(d_err);
+        (void)hipFree(d_h15); (void)hipFree(d_h36); (void)hipFree(d_h36_16); (void)hipFree(d_err);
     }
     return 0;
 }
