@@ -337,6 +337,33 @@ def parse_spef_net_rc(spef_path):
     return net_c, net_r
 
 
+def _eval_nldm_py(cd, slew_in, cap_load, field="dmax"):
+    idx1 = cd["idx1"]
+    idx2 = cd["idx2"]
+    vals = cd[field]
+    s = max(slew_in, idx1[0])
+    c = max(cap_load, idx2[0])
+    i = 0
+    for k in range(N_LUT - 2):
+        if s >= idx1[k + 1]:
+            i = k + 1
+    j = 0
+    for k in range(N_LUT - 2):
+        if c >= idx2[k + 1]:
+            j = k + 1
+    ds = idx1[i + 1] - idx1[i]
+    dc = idx2[j + 1] - idx2[j]
+    ts = max(0.0, min(4.0, (s - idx1[i]) / ds if ds > 1e-9 else 0.0))
+    tc = max(0.0, min(6.0, (c - idx2[j]) / dc if dc > 1e-9 else 0.0))
+    v00 = vals[i * N_LUT + j]
+    v01 = vals[i * N_LUT + j + 1]
+    v10 = vals[(i + 1) * N_LUT + j]
+    v11 = vals[(i + 1) * N_LUT + j + 1]
+    v0 = v00 + tc * (v01 - v00)
+    v1 = v10 + tc * (v11 - v10)
+    return max(0.005, v0 + ts * (v1 - v0))
+
+
 def cell_family_and_drive(mname):
     if "__" not in mname:
         return None, 0
@@ -428,9 +455,12 @@ def main():
     block = db.getChip().getBlock()
     dt_re = re.compile(args.dont_touch_rx) if args.dont_touch_rx else None
 
-    # Classify instances: FFs vs Comb gates vs IO/Clock/Passive
+    # Classify instances: FFs vs Comb gates vs Clock Tree vs IO Pads
     ff_insts = []
+    pi_insts = []
+    po_insts = []
     comb_insts = []
+    clk_tree_insts = {}  # out_net -> (inst, master, in_net)
     inst_info = {}  # inst_name -> dict
     net_driver = {}  # net_name -> inst_name
 
@@ -459,20 +489,65 @@ def main():
                                 clk_nets.add(nn)
                                 changed = True
 
+    buf4_vid = var_id.get("gf180mcu_fd_sc_mcu7t5v0__buf_4", 0)
     for inst in block.getInsts():
         mname = inst.getMaster().getName()
+        iname = inst.getName()
+        # Capture IO pads as PI launch / PO capture pseudo-FFs (skip clk_pad & rst_pad)
+        if "gf180mcu_fd_io__" in mname and ("__in_" in mname or "__bi_" in mname):
+            if "clk" in iname.lower():
+                continue
+            y_net = None
+            po_pins = []
+            for it in inst.getITerms():
+                net = it.getNet()
+                if not net or net.isSpecial():
+                    continue
+                pn = it.getMTerm().getName()
+                if pn == "Y":
+                    y_net = net.getName()
+                elif pn in ("A", "OE"):
+                    po_pins.append((pn, net.getName()))
+            if y_net and y_net not in clk_nets:
+                pi_name = f"__PI__{iname}"
+                inst_info[pi_name] = {
+                    "inst": inst, "name": pi_name, "master": all_masters[buf4_vid], "vid": buf4_vid,
+                    "is_ff": True, "is_pi": True, "is_po": False,
+                    "out_net": y_net, "in_nets": {}, "dont_touch": 1,
+                }
+                net_driver[y_net] = pi_name
+                pi_insts.append(pi_name)
+            for pn, pnet in po_pins:
+                po_name = f"__PO__{iname}__{pn}"
+                inst_info[po_name] = {
+                    "inst": inst, "name": po_name, "master": all_masters[buf4_vid], "vid": buf4_vid,
+                    "is_ff": True, "is_pi": False, "is_po": True,
+                    "out_net": None, "in_nets": {"D": pnet}, "dont_touch": 1,
+                }
+                po_insts.append(po_name)
+            continue
+
         if any(k in mname for k in PASSIVE_KEYS):
             continue
         if mname not in var_id:
             continue
-        iname = inst.getName()
         base, _ = cell_family_and_drive(mname)
         is_ff = base in FF_PREFIXES if base else False
-        # Skip ONLY actual clock-tree buffers/inverters (driving clk_nets!), NEVER data-path clkbuf/clkinv!
+        # Record actual clock-tree buffers/inverters for exact 6-corner CTS arrival tracing!
         if not is_ff and any(
             it.getMTerm().getIoType() == "OUTPUT" and it.getNet() and it.getNet().getName() in clk_nets
             for it in inst.getITerms()
         ):
+            out_n, in_n = None, None
+            for it in inst.getITerms():
+                if not it.getNet() or it.getNet().isSpecial():
+                    continue
+                if it.getMTerm().getIoType() == "OUTPUT":
+                    out_n = it.getNet().getName()
+                elif it.getMTerm().getIoType() == "INPUT":
+                    in_n = it.getNet().getName()
+            if out_n and in_n:
+                clk_tree_insts[out_n] = (inst, mname, in_n)
             continue
 
         out_net = None
@@ -557,10 +632,12 @@ def main():
         levels.append(rem_cyc)
 
     ordered_comb = [g for lv in levels for g in lv]
-    n_ff = len(ff_insts)
+    n_real_ff = len(ff_insts)
+    all_ff_nodes = ff_insts + pi_insts + po_insts
+    n_ff = len(all_ff_nodes)
     n_gate = len(ordered_comb)
     n_node = n_ff + n_gate
-    node_names = ff_insts + ordered_comb
+    node_names = all_ff_nodes + ordered_comb
     name_to_node = {nm: i for i, nm in enumerate(node_names)}
 
     level_off = [0]
@@ -652,7 +729,7 @@ def main():
                 break
         node_n_in[ni] = slot
 
-    for fi, fname in enumerate(ff_insts):
+    for fi, fname in enumerate(all_ff_nodes):
         rec = inst_info[fname]
         plist = master_in_pins[rec["master"]]
         d_slot = plist.index("D") if "D" in plist else 0
@@ -675,20 +752,95 @@ def main():
         fo_off.append(len(fo_dst))
     n_fo_edges = len(fo_dst)
 
-    # Clock arrivals (balanced CTS ~0 skew nominal + 0.15 ns uncertainty) & FF setup/hold per corner
+    # Exact 6-corner CTS clock-tree arrival tracer + PI/PO pad timing!
     n_corners = len(CORNERS)
+    # Precompute clock net loads & wire RC once
+    clk_net_cap = {}
+    clk_net_res = {}
+    for cn in clk_nets:
+        norm_cn = cn.replace("\\[", "[").replace("\\]", "]")
+        wc = net_c_spef.get(norm_cn, net_c_spef.get(cn, 0.0))
+        wr = net_r_spef.get(norm_cn, net_r_spef.get(cn, 0.0)) * 0.35
+        dbn = odb_nets.get(cn)
+        pc = 0.0
+        if dbn:
+            if wc == 0.0:
+                xs, ys = [], []
+                for it in dbn.getITerms():
+                    bb = it.getInst().getBBox()
+                    xs.append(0.5 * (bb.xMin() + bb.xMax()) / dbu)
+                    ys.append(0.5 * (bb.yMin() + bb.yMax()) / dbu)
+                if xs:
+                    hpwl = (max(xs) - min(xs)) + (max(ys) - min(ys))
+                    wl = hpwl * (1.0 + 0.10 * math.sqrt(max(1, len(xs) - 1)))
+                    wc = wl * 0.00018
+                    wr = wl * 0.00010
+            for it in dbn.getITerms():
+                if it.getMTerm().getIoType() == "INPUT":
+                    sm = it.getInst().getMaster().getName()
+                    if sm in corner_libs[0]:
+                        pc += corner_libs[0][sm]["in_pins"].get(it.getMTerm().getName(), 0.008)
+        clk_net_cap[cn] = wc + pc
+        clk_net_res[cn] = wr
+
+    # Pad input/output delays per corner (GF180MCU in_s / bi_24t typical across 3.0V-5.5V)
+    # Corners: [tt_3v3, ss_3v0, ff_3v6, tt_5v0, ss_4v5, ff_5v5]
+    pad_in_max = [2.2, 4.7, 1.3, 1.6, 3.0, 0.9]
+    pad_in_min = [1.5, 2.8, 0.9, 1.1, 2.0, 0.6]
+    pad_out_max = [8.5, 16.5, 5.2, 6.2, 11.2, 3.9]
+    io_ext_delay = 0.20 * args.clk_ns  # 16.0 ns @ 80 ns period (matches chip_top.sdc!)
+
     ff_clk_min = [0.0] * (n_corners * n_ff)
     ff_clk_max = [0.0] * (n_corners * n_ff)
     ff_setup = [0.0] * (n_corners * n_ff)
     ff_hold = [0.0] * (n_corners * n_ff)
     for c in range(n_corners):
         clib = corner_libs[c]
-        for fi, fname in enumerate(ff_insts):
-            m = inst_info[fname]["master"]
-            ff_clk_min[c * n_ff + fi] = 0.0
-            ff_clk_max[c * n_ff + fi] = 0.15
-            ff_setup[c * n_ff + fi] = clib[m]["setup"] + 0.15
-            ff_hold[c * n_ff + fi] = clib[m]["hold"] + 0.15
+        memo_clk = {}
+
+        def trace_clk(cn, depth=0):
+            if cn in memo_clk:
+                return memo_clk[cn]
+            if depth > 40 or cn not in clk_tree_insts:
+                return (0.0, 0.0, 0.25)
+            _, cm, in_n = clk_tree_insts[cn]
+            pmin, pmax, pslew = trace_clk(in_n, depth + 1)
+            cd = clib[cm]
+            cl = clk_net_cap.get(cn, 0.02)
+            el = clk_net_res.get(cn, 0.0) * cl
+            dmx = _eval_nldm_py(cd, pslew, cl, "dmax") + el
+            dmn = _eval_nldm_py(cd, pslew, cl, "dmin") + 0.5 * el
+            smx = _eval_nldm_py(cd, pslew, cl, "smax")
+            res = (pmin + dmn, pmax + dmx, smx)
+            memo_clk[cn] = res
+            return res
+
+        buf4_d = _eval_nldm_py(clib[all_masters[buf4_vid]], 0.25, 0.05, "dmax")
+        for fi, fname in enumerate(all_ff_nodes):
+            rec = inst_info[fname]
+            if rec.get("is_pi"):
+                # PI launch: AT_max = io_ext_delay + pad_in_max, AT_min = 0.0 + pad_in_min
+                ff_clk_max[c * n_ff + fi] = io_ext_delay + pad_in_max[c] - buf4_d
+                ff_clk_min[c * n_ff + fi] = pad_in_min[c] - buf4_d
+                ff_setup[c * n_ff + fi] = 0.0
+                ff_hold[c * n_ff + fi] = -1000.0
+            elif rec.get("is_po"):
+                # PO capture: RT = clk_ns - io_ext_delay - pad_out_max (never triggers hold!)
+                ff_clk_min[c * n_ff + fi] = -(io_ext_delay + pad_out_max[c])
+                ff_clk_max[c * n_ff + fi] = 0.0
+                ff_setup[c * n_ff + fi] = 0.25
+                ff_hold[c * n_ff + fi] = -1000.0
+            else:
+                m = rec["master"]
+                cnet = rec["in_nets"].get("CLK") or rec["in_nets"].get("CLKN")
+                cmin, cmax, _ = trace_clk(cnet) if cnet else (0.0, 0.0, 0.25)
+                # CRPR (Clock Reconvergence Pessimism Removal): shared clock spine has common latency c_nom;
+                # only actual inter-FF skew + 0.15 ns clock uncertainty separates launch and capture!
+                c_nom = 0.5 * (cmin + cmax)
+                ff_clk_min[c * n_ff + fi] = c_nom
+                ff_clk_max[c * n_ff + fi] = c_nom + 0.15
+                ff_setup[c * n_ff + fi] = clib[m]["setup"] + 0.25
+                ff_hold[c * n_ff + fi] = clib[m]["hold"] + 0.15
 
     # Pack variant tables
     var_area = [corner_libs[0][m]["area"] for m in all_masters]
@@ -712,6 +864,18 @@ def main():
             lut_dmin.extend(cd["dmin"])
             lut_smax.extend(cd["smax"])
 
+    # Pack 5 GF180MCU hold-delay variant IDs into hdr[14..15] for IronGPU-HoldFix!
+    dly_names = [
+        "gf180mcu_fd_sc_mcu7t5v0__buf_1",
+        "gf180mcu_fd_sc_mcu7t5v0__dlya_1",
+        "gf180mcu_fd_sc_mcu7t5v0__dlyb_1",
+        "gf180mcu_fd_sc_mcu7t5v0__dlyc_1",
+        "gf180mcu_fd_sc_mcu7t5v0__dlyd_1",
+    ]
+    dvids = [var_id.get(nm, 0) & 0xFF for nm in dly_names]
+    pack_dly0 = dvids[0] | (dvids[1] << 8) | (dvids[2] << 16) | (dvids[3] << 24)
+    pack_dly1 = dvids[4]
+
     # Write binary IGSZ0001
     with open(args.out_igsz, "wb") as f:
         f.write(b"IGSZ0001")
@@ -721,7 +885,7 @@ def main():
             MAX_FANIN, n_fo_edges, N_LUT,
             int(round(args.clk_ns * 1000.0)),
             int(round(args.max_slew * 1000.0)),
-            0, 0, 0,
+            n_real_ff, pack_dly0, pack_dly1,
         ]
         f.write(struct.pack("<16I", *hdr))
         f.write(struct.pack(f"<{n_families + 1}I", *fam_off))
@@ -756,21 +920,30 @@ def main():
         f.write(struct.pack(f"<{n_fo_edges}i", *fo_dst))
         f.write(bytes(fo_pin))
 
+    ff_xy = []
+    for fname in all_ff_nodes:
+        bb = inst_info[fname]["inst"].getBBox()
+        ff_xy.append([round(0.5 * (bb.xMin() + bb.xMax()) / dbu, 2), round(0.5 * (bb.yMin() + bb.yMax()) / dbu, 2)])
+
     meta_path = args.out_igsz + ".json"
     with open(meta_path, "w") as jf:
         json.dump({
+            "dbu": dbu,
             "masters": all_masters,
             "nodes": node_names,
+            "n_real_ff": n_real_ff,
             "n_ff": n_ff,
             "n_gate": n_gate,
+            "ff_xy": ff_xy,
+            "dly_masters": dly_names,
             "corners": [c[0] for c in CORNERS],
             "clk_ns": args.clk_ns,
         }, jf)
 
     dt_cnt = sum(node_dt)
     print(f"[IronGPU-Sizer Extract] Done in {time.time() - t0:.2f}s -> {args.out_igsz}")
-    print(f"  Nodes: {n_ff} FFs + {n_gate} Comb = {n_node} ({n_node - dt_cnt} resizable, {dt_cnt} dont_touch)")
-    print(f"  Levels: {n_levels} | Fanout edges: {n_fo_edges} | SPEF hits: {spef_hits}/{n_node}")
+    print(f"  Nodes: {n_real_ff} FFs + {len(pi_insts)} PIs + {len(po_insts)} POs + {n_gate} Comb = {n_node} ({n_node - dt_cnt} resizable, {dt_cnt} dont_touch)")
+    print(f"  CTS buffers traced: {len(clk_tree_insts)} | Levels: {n_levels} | Fanout edges: {n_fo_edges} | SPEF hits: {spef_hits}/{n_node}")
 
 
 if __name__ == "__main__":
