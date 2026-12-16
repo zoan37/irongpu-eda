@@ -1723,6 +1723,106 @@ def main():
                       rc_eq400 == 0 and rc_badmt == 1 and rc_badfl == 1,
                       f"(eq400={rc_eq400}, badmt={rc_badmt}, badfl={rc_badfl})")
 
+            # ---- [42-48] 100% GPU wafer.space Precheck Extensions (irongpu_gds_id, irongpu_render, Magic Deck, Multi-Deck) ----
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            gds_id_bin = os.path.join(args.build_dir, "irongpu_gds_id")
+            render_bin = os.path.join(args.build_dir, "irongpu_render")
+            ext_bin    = os.path.join(args.build_dir, "irongpu_extract")
+            if backend != "metal" and os.path.isfile(gds_id_bin) and os.path.isfile(ext_bin):
+                def _gds_rec(rtype, payload=b""):
+                    return struct.pack(">HH", 4 + len(payload), rtype) + payload
+                def _gds_str(rtype, s):
+                    b = s.encode("ascii")
+                    if len(b) % 2: b += b"\x00"
+                    return _gds_rec(rtype, b)
+                def _gds_box(layer, dtype, x0, y0, x1, y1):
+                    xy = struct.pack(">10i", x0, y0, x1, y0, x1, y1, x0, y1, x0, y0)
+                    return (_gds_rec(0x0800) + _gds_rec(0x0D02, struct.pack(">h", layer)) +
+                            _gds_rec(0x0E02, struct.pack(">h", dtype)) + _gds_rec(0x1003, xy) + _gds_rec(0x1100))
+                def _make_cob_gds(path, include_all_cob=True):
+                    ts = struct.pack(">12h", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0)
+                    # IEEE-to-GDS real8 for 1e-3 (user units) and 1e-9 (1 nm DBU)
+                    units = bytes.fromhex("3e4189374bc6a7ef3944b82fa09b5a52")
+                    out = bytearray()
+                    out += _gds_rec(0x0002, struct.pack(">h", 600))
+                    out += _gds_rec(0x0102, ts)
+                    out += _gds_str(0x0206, "TESTLIB")
+                    out += _gds_rec(0x0305, units)
+                    cob_cells = [
+                        ("gf180mcu_ws_ip__qrcode_id",  142800, 142800,  26000,  26000),
+                        ("gf180mcu_ws_ip__shuttle_id", 195500,  59500,  26000, 175600),
+                        ("gf180mcu_ws_ip__project_id", 195500,  59500, 175600,  26000),
+                        ("gf180mcu_ws_ip__marker",     245000, 245000, 400000, 400000),
+                    ]
+                    if not include_all_cob:
+                        cob_cells = cob_cells[:2]
+                    for cn, cw, ch, _, _ in cob_cells:
+                        out += _gds_rec(0x0502, ts) + _gds_str(0x0606, cn) + _gds_box(0, 0, 0, 0, cw, ch) + _gds_rec(0x0700)
+                    out += _gds_rec(0x0502, ts) + _gds_str(0x0606, "chip_top")
+                    out += _gds_box(0, 0, 0, 0, 700000, 700000)
+                    for cn, _, _, ox, oy in cob_cells:
+                        out += _gds_rec(0x0A00) + _gds_str(0x1206, cn) + _gds_rec(0x1003, struct.pack(">2i", ox, oy)) + _gds_rec(0x1100)
+                    out += _gds_rec(0x0700) + _gds_rec(0x0400)
+                    open(path, "wb").write(out)
+
+                cob_in  = os.path.join(tmp, "cob_in.gds")
+                cob_out = os.path.join(tmp, "cob_out.gds")
+                cob_inc = os.path.join(tmp, "cob_incomplete.gds")
+                _make_cob_gds(cob_in, True)
+                _make_cob_gds(cob_inc, False)
+
+                # ID-1: Stamp 4/4 CoB ID/marker cells -> zero-error GDS audit + 486/486 DRC clean!
+                p_id = subprocess.run([gds_id_bin, cob_in, cob_out, "--id", "1A2B3C4D", "--cob"], capture_output=True, text=True, timeout=30)
+                cob_ldir = os.path.join(tmp, "cob_layers"); os.makedirs(cob_ldir)
+                p_cext = subprocess.run([ext_bin, cob_out, cob_ldir, "--threads", "4", "--quiet"], capture_output=True, text=True, timeout=60)
+                full_deck = os.path.join(repo_root, "decks", "gf180mcuD_5lm_11k.deck")
+                p_cdrc = subprocess.run([eng_bin, full_deck, cob_ldir, str(args.gpu), "--require-nets"], capture_output=True, text=True, timeout=60)
+                check("ID-1: irongpu_gds_id CoB 4/4 + 486 DRC",
+                      p_id.returncode == 0 and "Cells Stamped=4/4" in p_id.stdout and p_cext.returncode == 0 and p_cdrc.returncode == 0,
+                      f"(id={p_id.returncode}, ext={p_cext.returncode}, drc486={p_cdrc.returncode})")
+
+                # ID-2: Fail-closed on invalid 7-char ID & missing CoB cells!
+                p_badlen = subprocess.run([gds_id_bin, cob_in, os.path.join(tmp, "x1.gds"), "--id", "1234567"], capture_output=True, text=True, timeout=30)
+                p_badcob = subprocess.run([gds_id_bin, cob_inc, os.path.join(tmp, "x2.gds"), "--id", "1A2B3C4D", "--cob"], capture_output=True, text=True, timeout=30)
+                check("ID-2: irongpu_gds_id Fail-Closed ID/CoB",
+                      p_badlen.returncode != 0 and p_badcob.returncode == 2,
+                      f"(badlen={p_badlen.returncode}, badcob={p_badcob.returncode})")
+
+                # REN-1 & REN-2: GPU SSAA Renderer (wafer-space + falsecolor PNG validity & distinct palettes)
+                if os.path.isfile(render_bin):
+                    png_ws = os.path.join(tmp, "ren_ws.png")
+                    png_fc = os.path.join(tmp, "ren_fc.png")
+                    p_r1 = subprocess.run([render_bin, cob_out, png_ws, "--res", "256", "--ssaa", "2", "--mode", "wafer-space", "--gpu", str(args.gpu)], capture_output=True, text=True, timeout=60)
+                    p_r2 = subprocess.run([render_bin, cob_out, png_fc, "--res", "256", "--ssaa", "2", "--mode", "falsecolor", "--gpu", str(args.gpu)], capture_output=True, text=True, timeout=60)
+                    b1 = open(png_ws, "rb").read() if os.path.isfile(png_ws) else b""
+                    b2 = open(png_fc, "rb").read() if os.path.isfile(png_fc) else b""
+                    ihdr1 = struct.unpack(">II", b1[16:24]) if len(b1) >= 24 else (0, 0)
+                    ihdr2 = struct.unpack(">II", b2[16:24]) if len(b2) >= 24 else (0, 0)
+                    check("REN-1: GPU Render wafer-space PNG",
+                          p_r1.returncode == 0 and b1[:8] == b"\x89PNG\r\n\x1a\n" and ihdr1 == (256, 256),
+                          f"(rc={p_r1.returncode}, dim={ihdr1}, bytes={len(b1)})")
+                    check("REN-2: GPU Render falsecolor PNG",
+                          p_r2.returncode == 0 and b2[:8] == b"\x89PNG\r\n\x1a\n" and ihdr2 == (256, 256) and b1 != b2,
+                          f"(rc={p_r2.returncode}, dim={ihdr2}, diff={b1 != b2})")
+
+                # MAG-1, MAG-2, MDECK-1: Magic 160-rule GPU deck + single-pass --extra-deck VRAM sharing
+                mag_deck = os.path.join(repo_root, "decks", "gf180mcuD_magic.deck")
+                if os.path.isfile(mag_deck):
+                    p_m1 = subprocess.run([eng_bin, mag_deck, cob_ldir, str(args.gpu), "--require-nets"], capture_output=True, text=True, timeout=60)
+                    check("MAG-1: Magic 160-Rule Deck Clean Pass", p_m1.returncode == 0 and "160 / 160" in p_m1.stdout, f"(rc={p_m1.returncode})")
+
+                    # Mutate Metal1_noSR_LV width < 230nm -> Magic deck MUST catch M1.1 (rc=2)!
+                    mag_bad = os.path.join(tmp, "mag_bad_m1"); os.makedirs(mag_bad)
+                    write_edges_bin(os.path.join(mag_bad, "Metal1_noSR_LV_edges.bin"), rect_ccw_edges(0, 0, 150, 2000, 0), 1, 0, 0, 5000, 5000)
+                    p_m2 = subprocess.run([eng_bin, mag_deck, mag_bad, str(args.gpu), "--allow-missing-layers"], capture_output=True, text=True, timeout=60)
+                    check("MAG-2: Magic Deck Catches M1.1 Violation", p_m2.returncode == 2 and "M1.1" in p_m2.stdout, f"(rc={p_m2.returncode})")
+
+                    # MDECK-1: Single-pass --extra-deck runs BOTH 486 + 160 = 646 rules with 2 DECK_SUMMARY lines!
+                    p_md = subprocess.run([eng_bin, full_deck, cob_ldir, str(args.gpu), "--extra-deck", mag_deck, "--threads", "4", "--require-nets"], capture_output=True, text=True, timeout=60)
+                    check("MDECK-1: Multi-Deck Shared-VRAM (646 Rules)",
+                          p_md.returncode == 0 and "646 / 646" in p_md.stdout and p_md.stdout.count("DECK_SUMMARY:") == 2,
+                          f"(rc={p_md.returncode}, summaries={p_md.stdout.count('DECK_SUMMARY:')})")
+
     print("=" * 78)
     print(f"  RESULT: {passed}/{passed + failed} ADVERSARIAL TESTS PASSED ({backend.upper()})!")
     print("=" * 78)
