@@ -462,32 +462,29 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         return std::make_pair(std::move(res), ms_from(tc0));
     });
 
-    // Optional: Direct 11-Stage 3D Antenna IG3A0001 export in the SAME pass!
+    // Optional: Direct 11-Stage 3D Antenna IG3A0001 export — ASYNC, overlaps 100% with Step 5 derive & Step 8 export!
+    int ant_thr = std::max(1, nthr / 2);
+    std::future<std::tuple<bool, uint32_t, uint32_t, double>> ant_fut;
     if (!opt.antenna3d_path.empty()) {
-        auto ta0 = std::chrono::steady_clock::now();
-        Region nom_gate   = sub_fast(tgate, dualgate, nthr);
-        Region thick_gate = and_fast(tgate, dualgate, nthr);
-        Region n_diode    = sub_fast(ncomp_con, nwell, nthr);
-        Region p_diode    = and_fast(pcomp_con, nwell, nthr);
-        conn::GF180AntennaInput ai;
-        ai.nom_gate = &nom_gate; ai.thick_gate = &thick_gate;
-        ai.n_diode = &n_diode; ai.p_diode = &p_diode;
-        ai.nwell = &nwell; ai.ntap = &ntap; ai.poly2 = &poly2_drawn;
-        ai.contact = &contact; ai.m1 = &m1_drawn; ai.v1 = &via1;
-        ai.m2 = &m2_drawn; ai.v2 = &via2; ai.m3 = &m3_drawn; ai.v3 = &via3;
-        ai.m4 = &m4_drawn; ai.fusetop = &fusetop; ai.v4_no_mim = &v4_no_mim; ai.v4_mim = &v4_mim; ai.m5 = &m5_drawn;
-        ai.dbu_um = 0.001; // flat coordinates are already in exact nm!
-        ai.metal_top = opt.metal_top;
-        if (!conn::write_gf180_antenna_3d_bin(ai, opt.antenna3d_path, &st.ant_nodes, &st.ant_links, nthr)) {
-            st.error = "Failed writing Antenna3D binary: " + opt.antenna3d_path;
-            return st;
-        }
-        st.antenna_ms = ms_from(ta0);
-        if (!opt.quiet) {
-            printf("[IronGPU-Extract] Antenna3D IG3A0001: %u islands, %u links -> %s in %.1f ms\n",
-                   st.ant_nodes, st.ant_links, opt.antenna3d_path.c_str(), st.antenna_ms);
-            fflush(stdout);
-        }
+        ant_fut = std::async(std::launch::async, [&, ant_thr]() -> std::tuple<bool, uint32_t, uint32_t, double> {
+            auto ta0 = std::chrono::steady_clock::now();
+            Region nom_gate   = sub_fast(tgate, dualgate, ant_thr);
+            Region thick_gate = and_fast(tgate, dualgate, ant_thr);
+            Region n_diode    = sub_fast(ncomp_con, nwell, ant_thr);
+            Region p_diode    = and_fast(pcomp_con, nwell, ant_thr);
+            conn::GF180AntennaInput ai;
+            ai.nom_gate = &nom_gate; ai.thick_gate = &thick_gate;
+            ai.n_diode = &n_diode; ai.p_diode = &p_diode;
+            ai.nwell = &nwell; ai.ntap = &ntap; ai.poly2 = &poly2_drawn;
+            ai.contact = &contact; ai.m1 = &m1_drawn; ai.v1 = &via1;
+            ai.m2 = &m2_drawn; ai.v2 = &via2; ai.m3 = &m3_drawn; ai.v3 = &via3;
+            ai.m4 = &m4_drawn; ai.fusetop = &fusetop; ai.v4_no_mim = &v4_no_mim; ai.v4_mim = &v4_mim; ai.m5 = &m5_drawn;
+            ai.dbu_um = 0.001; // flat coordinates are already in exact nm!
+            ai.metal_top = opt.metal_top;
+            uint32_t an = 0, al = 0;
+            bool ok = conn::write_gf180_antenna_3d_bin(ai, opt.antenna3d_path, &an, &al, ant_thr);
+            return std::make_tuple(ok, an, al, ms_from(ta0));
+        });
     }
 
     // =========================================================================
@@ -1738,6 +1735,21 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
     }
 
     st.write_ms = ms_from(t3);
+    if (ant_fut.valid()) {
+        auto [aok, an, al, ams] = ant_fut.get();
+        st.ant_nodes = an;
+        st.ant_links = al;
+        st.antenna_ms = ams;
+        if (!aok) {
+            st.error = "Failed writing Antenna3D binary: " + opt.antenna3d_path;
+            return st;
+        }
+        if (!opt.quiet) {
+            printf("[IronGPU-Extract] Antenna3D IG3A0001 (overlapped!): %u islands, %u links -> %s in %.1f ms\n",
+                   st.ant_nodes, st.ant_links, opt.antenna3d_path.c_str(), st.antenna_ms);
+            fflush(stdout);
+        }
+    }
     st.total_ms = ms_from(t_total0);
     st.edge_layers_total = (uint32_t)specs.size();
     st.edge_layers_populated = populated.load();
