@@ -355,7 +355,7 @@ theorem pigeonhole_tile_run_13
   refine ⟨tx, fun k hk0 hk13 => ?_⟩
   have hmod_lo : 0 ≤ (a - ox + C - 1) % C := Int.emod_nonneg _ (by omega)
   have hmod_hi : (a - ox + C - 1) % C < C := Int.emod_lt_of_pos _ hC
-  have hdiv : C * tx + (a - ox + C - 1) % C = a - ox + C - 1 := Int.mul_ediv_add_emod _ _
+  have hdiv : (a - ox + C - 1) % C = (a - ox + C - 1) - C * tx := Int.emod_def _ _
   have htx_lo : a ≤ ox + tx * C := by
     have : C * tx = tx * C := Int.mul_comm C tx
     omega
