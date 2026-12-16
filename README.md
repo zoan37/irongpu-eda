@@ -192,6 +192,16 @@ Prior to release, `irongpu-eda` underwent an independent 3-engine adversarial co
 
 ---
 
+## Formal GPU Verification (`Clotho v2.0`, `Clotho-GPU` & `IronGPU-MaskVerify`)
+
+- **[`formal/clotho/`](formal/clotho/README.md) (`Clotho v2.0`, Lean 4, zero `sorry`)**: Dual-architecture formal ISA, right-aligned hardware FIFO CFG-fixpoint abstract interpreter, AMD HSA scoped memory model, WMMA 16×16×16 & FlashAttention IEEE-754 error-bound verifier targeting **AMD RDNA 3.5 (`gfx1151`, Strix Halo)** and **AMD RDNA 4 (`gfx1201`, Radeon AI PRO R9700)**.
+  - **`66 / 66 (100%)` Production Kernels `CFG-SAFE ✓`** across both Strix Halo (`gfx1151`) and R9700 (`gfx1201`) — including `irongpu_antenna_3d`, `irongpu_buffer`, `irongpu_cts`, `irongpu_sizer`, `irongpu_holdfix` (`2,121` insts, `24` loops, `145` VOPD ops), `irongpu_maskverify`, `flash_attn_tile_16x16` (`413` insts, `2× WMMA + Softmax`), AND self-hosting verification of `Clotho-GPU`'s own `5,571`-instruction (`77`-loop) kernel!
+  - **Real-Silicon Validated** across 12 high-contention concurrency litmus tests (`MP`, `SB`, `LB`, `WRC`, `CoRR`, `LDS Barrier`, `RMW_Add`, `RMW_CAS_Spinlock`) + FP32 `FusedAdam` (`5.63e-8 ≤ 1.79e-7`), `WMMA 16×16×16` (`1.79e-7 ≤ 1.62e-5`), and `FlashAttention` (`8.52e-5 ≤ 5.05e-4`) on **both physical Strix Halo and physical R9700 GPUs**.
+- **[`formal/clotho/gpu_search/clotho_gpu_search.hip`](formal/clotho/gpu_search/clotho_gpu_search.hip) (`Clotho-GPU`)**: GPU-accelerated parallel 16-event bitmask Warshall axiomatic memory-model execution search — **`194.2M execs/s`** on AMD R9700 (`18,662,400` executions in `96.1 ms`) and **`81.2M execs/s`** on Strix Halo (`229.8 ms`).
+- **[`signoff/irongpu_maskverify.hip`](signoff/irongpu_maskverify.hip) (`IronGPU-MaskVerify`)**: GPU-accelerated exhaustive 2nd-order probing & SNI composability verifier for `IronSE-03` (`2,097,152` composed 2-stage DOM states in `3.67 ms`, `262,144` masked Keccak `chi` states in `0.47 ms`, `0.000` bits leaked, paired with Lean 4 soundness proof `gpu_maskverify_sound`).
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).

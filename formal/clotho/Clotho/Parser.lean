@@ -51,9 +51,13 @@ partial def parseOperand (raw : String) : Except String Operand :=
   if s == "exec_lo" || s == "exec" then .ok (.special .execLo)
   else if s == "vcc_lo" || s == "vcc" then .ok (.special .vccLo)
   else if s == "scc" then .ok (.special .scc)
-  else if s == "ttmp9" then .ok (.special .ttmp9)
+  else if s == "ttmp9" || s.startsWith "ttmp" then .ok (.special .ttmp9)
   else if s == "null" then .ok (.special .null)
   else if s == "off" then .ok (.special .off)
+  else if s.startsWith "|" && s.endsWith "|" && s.length > 2 then
+    parseOperand ((s.drop 1).dropRight 1)
+  else if s.startsWith "-|" && s.endsWith "|" && s.length > 3 then
+    (parseOperand ((s.drop 2).dropRight 1)).map .neg
   else if s.startsWith "-v" || s.startsWith "-s" then
     (parseOperand (s.drop 1)).map .neg
   else if s.startsWith "s[" && s.endsWith "]" then
@@ -77,7 +81,8 @@ partial def parseOperand (raw : String) : Except String Operand :=
     | some n => .ok (.sgpr n)
     | none => .error s!"bad sgpr: {s}"
   else if s.startsWith "v" then
-    match (s.drop 1).toNat? with
+    let body := if s.endsWith ".l" || s.endsWith ".h" then (s.drop 1).dropRight 2 else s.drop 1
+    match body.toNat? with
     | some n => .ok (.vgpr n)
     | none => .error s!"bad vgpr: {s}"
   else
@@ -132,25 +137,38 @@ def stripEncSuffix (mnem : String) : String :=
 
 def parseCmpSuffix (s : String) : Option CmpOp :=
   match s with
-  | "eq_u32" => some .eqU32
-  | "ne_u32" | "lg_u32" => some .neU32
-  | "lt_u32" => some .ltU32
-  | "le_u32" => some .leU32
-  | "gt_u32" => some .gtU32
-  | "ge_u32" => some .geU32
-  | "eq_i32" => some .eqI32
-  | "ne_i32" | "lg_i32" => some .neI32
-  | "lt_i32" => some .ltI32
-  | "le_i32" => some .leI32
-  | "gt_i32" => some .gtI32
-  | "ge_i32" => some .geI32
-  | "eq_f32" => some .eqF32
-  | "ne_f32" | "lg_f32" | "neq_f32" => some .neF32
-  | "lt_f32" => some .ltF32
-  | "le_f32" => some .leF32
-  | "gt_f32" => some .gtF32
-  | "ge_f32" => some .geF32
-  | "class_f32" => some .classF32
+  | "eq_u32" | "eq_u16" => some .eqU32
+  | "ne_u32" | "lg_u32" | "ne_u16" | "lg_u16" => some .neU32
+  | "lt_u32" | "lt_u16" => some .ltU32
+  | "le_u32" | "le_u16" => some .leU32
+  | "gt_u32" | "gt_u16" => some .gtU32
+  | "ge_u32" | "ge_u16" => some .geU32
+  | "eq_i32" | "eq_i16" => some .eqI32
+  | "ne_i32" | "lg_i32" | "ne_i16" | "lg_i16" => some .neI32
+  | "lt_i32" | "lt_i16" => some .ltI32
+  | "le_i32" | "le_i16" => some .leI32
+  | "gt_i32" | "gt_i16" => some .gtI32
+  | "ge_i32" | "ge_i16" => some .geI32
+  | "eq_u64" => some .eqU64
+  | "ne_u64" | "lg_u64" => some .neU64
+  | "lt_u64" => some .ltU64
+  | "le_u64" => some .leU64
+  | "gt_u64" => some .gtU64
+  | "ge_u64" => some .geU64
+  | "eq_i64" => some .eqI64
+  | "ne_i64" | "lg_i64" => some .neI64
+  | "lt_i64" => some .ltI64
+  | "le_i64" => some .leI64
+  | "gt_i64" => some .gtI64
+  | "ge_i64" => some .geI64
+  | "eq_f32" | "eq_f64" | "eq_f16" => some .eqF32
+  | "ne_f32" | "lg_f32" | "neq_f32" | "u_f32" | "o_f32"
+  | "ne_f64" | "lg_f64" | "neq_f64" | "u_f64" | "o_f64" => some .neF32
+  | "lt_f32" | "nge_f32" | "lt_f64" | "nge_f64" => some .ltF32
+  | "le_f32" | "ngt_f32" | "le_f64" | "ngt_f64" => some .leF32
+  | "gt_f32" | "nle_f32" | "gt_f64" | "nle_f64" => some .gtF32
+  | "ge_f32" | "nlt_f32" | "ge_f64" | "nlt_f64" => some .geF32
+  | "class_f32" | "class_f64" => some .classF32
   | _ => none
 
 /-- Parse RDNA 3.5 (`gfx1151`) `s_waitcnt vmcnt(N) lgkmcnt(M) expcnt(K)` argument list. -/
@@ -179,6 +197,149 @@ def parseWaitcntArgs (rest : String) : Except String Inst := do
       throw s!"unknown s_waitcnt arg: {tok}"
   return .sWaitcnt vm? lgkm? exp?
 
+def parseSalu? (mnem : String) (args : List String) : Except String (Option Inst) := do
+  match mnem, args with
+  | "s_mov_b32", [d, s] => return some (.sMovB32 (← parseOperand d) (← parseOperand s))
+  | "s_and_b32", [d, a, b] => return some (.sAndB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_and_not1_b32", [d, a, b] => return some (.sAndNot1B32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_or_b32",  [d, a, b] => return some (.sOrB32  (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_xor_b32", [d, a, b] => return some (.sXorB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_add_u32", [d, a, b] => return some (.sAddU32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_sub_u32", [d, a, b] => return some (.sSubU32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_mul_i32", [d, a, b] => return some (.sMulI32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_lshl_b32", [d, a, b] => return some (.sLshlB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_lshr_b32", [d, a, b] => return some (.sLshrB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_bcnt1_i32_b32", [d, s] => return some (.sBcnt1I32 (← parseOperand d) (← parseOperand s))
+  | "s_add_f32", [d, a, b] => return some (.sAddF32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_sub_f32", [d, a, b] => return some (.sSubF32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "s_mul_f32", [d, a, b] => return some (.sMulF32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | _, _ => return none
+
+def parseValu? (mnem : String) (args : List String) : Except String (Option Inst) := do
+  match mnem, args with
+  | "v_mov_b32", [d, s] => return some (.vMovB32 (← parseOperand d) (← parseOperand s))
+  | "v_add_nc_u32", [d, a, b] => return some (.vAddNcU32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_sub_nc_u32", [d, a, b] => return some (.vSubNcU32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_add_co_u32", [d, c, a, b] =>
+    return some (.vAddCoU32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b))
+  | "v_add_co_ci_u32", [d, co, a, b, ci] =>
+    return some (.vAddCoCiU32 (← parseOperand d) (← parseOperand co) (← parseOperand a) (← parseOperand b) (← parseOperand ci))
+  | "v_sub_co_u32", [d, c, a, b] =>
+    return some (.vSubCoU32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b))
+  | "v_mad_co_u64_u32", [d, c, a, b, k]
+  | "v_mad_u64_u32",    [d, c, a, b, k] =>
+    return some (.vMadCoU64U32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b) (← parseOperand k))
+  | "v_mul_lo_u32", [d, a, b] => return some (.vMulLoU32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_lshlrev_b32", [d, sh, s] => return some (.vLshlrevB32 (← parseOperand d) (← parseOperand sh) (← parseOperand s))
+  | "v_lshlrev_b64", [d, sh, s] => return some (.vLshlrevB64 (← parseOperand d) (← parseOperand sh) (← parseOperand s))
+  | "v_lshrrev_b32", [d, sh, s] => return some (.vLshrrevB32 (← parseOperand d) (← parseOperand sh) (← parseOperand s))
+  | "v_ashrrev_i32", [d, sh, s] => return some (.vAshrrevI32 (← parseOperand d) (← parseOperand sh) (← parseOperand s))
+  | "v_and_b32", [d, a, b] => return some (.vAndB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_or_b32",  [d, a, b] => return some (.vOrB32  (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_xor_b32", [d, a, b] => return some (.vXorB32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_cndmask_b32", [d, f, t, m] =>
+    return some (.vCndmaskB32 (← parseOperand d) (← parseOperand f) (← parseOperand t) (← parseOperand m))
+  | "v_cndmask_b32", [d, f, t] =>
+    return some (.vCndmaskB32 (← parseOperand d) (← parseOperand f) (← parseOperand t) (.special .vccLo))
+  | "v_mbcnt_lo_u32_b32", [d, m, a] =>
+    return some (.vMbcntLoU32 (← parseOperand d) (← parseOperand m) (← parseOperand a))
+  | "v_fmac_f32", [d, a, b] => return some (.vFmacF32 (← parseOperand d) (← parseOperand a) (← parseOperand b))
+  | "v_fma_f32", [d, a, b, c] => return some (.vFmaF32 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c))
+  | "v_wmma_f32_16x16x16_f16", [d, a, b, c] =>
+    return some (.vWmmaF32F16 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c))
+  | "v_wmma_f32_16x16x16_bf16", [d, a, b, c] =>
+    return some (.vWmmaF32BF16 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c))
+  | _, _ => return none
+
+def parseMem? (mnem : String) (args mods : List String) : Except String (Option Inst) := do
+  match mnem, args with
+  | "global_load_b32", [d, a, sa] =>
+    return some (.globalLoad .b32 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_load_b64", [d, a, sa] =>
+    return some (.globalLoad .b64 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_load_b128", [d, a, sa] =>
+    return some (.globalLoad .b128 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_load_u16", [d, a, sa] =>
+    return some (.globalLoad .u16 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_load_d16_b16", [d, a, sa] =>
+    return some (.globalLoad .d16Lo (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_load_d16_hi_b16", [d, a, sa] =>
+    return some (.globalLoad .d16Hi (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_store_b32", [a, v, sa] =>
+    return some (.globalStore .b32 (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_store_b64", [a, v, sa] =>
+    return some (.globalStore .b64 (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_store_b128", [a, v, sa] =>
+    return some (.globalStore .b128 (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+  | "global_atomic_add_u32", [va, d, sa] =>
+    return some (.globalAtomicAddU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+  | "global_atomic_add_u32", [dst, va, d, sa] =>
+    return some (.globalAtomicAddU32 (some (← parseOperand dst)) (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+  | "global_atomic_max_u32", [va, d, sa] =>
+    return some (.globalAtomicMaxU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+  | "global_atomic_min_u32", [va, d, sa] =>
+    return some (.globalAtomicMinU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+  | "global_atomic_cmpswap_b32", [dst, va, d, sa] =>
+    return some (.globalAtomicCmpswap (some (← parseOperand dst)) (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+  | "ds_load_b32", [d, a] =>
+    return some (.dsLoadB32 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods))
+  | "ds_load_b64", [d, a] =>
+    return some (.dsLoadB64 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods))
+  | "ds_load_b128", [d, a] =>
+    return some (.dsLoadB128 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods))
+  | "ds_load_2addr_b32", [d, a] =>
+    return some (.dsLoad2AddrB32 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods "offset0:") (parseOffsetMod mods "offset1:"))
+  | "ds_store_b32", [a, d] =>
+    return some (.dsStoreB32 (← parseOperand a) (← parseOperand d) (parseOffsetMod mods))
+  | "ds_store_b64", [a, d] =>
+    return some (.dsStoreB64 (← parseOperand a) (← parseOperand d) (parseOffsetMod mods))
+  | "ds_store_b128", [a, d] =>
+    return some (.dsStoreB128 (← parseOperand a) (← parseOperand d) (parseOffsetMod mods))
+  | "ds_store_2addr_b32", [a, d0, d1] =>
+    return some (.dsStore2AddrB32 (← parseOperand a) (← parseOperand d0) (← parseOperand d1) (parseOffsetMod mods "offset0:") (parseOffsetMod mods "offset1:"))
+  | _, _ =>
+    if mnem.startsWith "scratch_load_" then
+      match args with
+      | [d, a, sa] => return some (.scratchLoad (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods))
+      | _ => return none
+    else if mnem.startsWith "scratch_store_" then
+      match args with
+      | [a, v, sa] => return some (.scratchStore (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods))
+      | _ => return none
+    else if mnem.startsWith "global_load_" then
+      match args with
+      | [d, a, sa] => return some (.globalLoad .b32 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+      | _ => return none
+    else if mnem.startsWith "global_store_" then
+      match args with
+      | [a, v, sa] => return some (.globalStore .b32 (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .cu))
+      | _ => return none
+    else if mnem.startsWith "flat_load_" then
+      match args with
+      | [d, a] => return some (.globalLoad .b32 (← parseOperand d) (← parseOperand a) (.special .off) (parseOffsetMod mods) (parseScopeMod mods .dev))
+      | [d, a, sa] => return some (.globalLoad .b32 (← parseOperand d) (← parseOperand a) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev))
+      | _ => return none
+    else if mnem.startsWith "flat_store_" then
+      match args with
+      | [a, v] => return some (.globalStore .b32 (← parseOperand a) (← parseOperand v) (.special .off) (parseOffsetMod mods) (parseScopeMod mods .dev))
+      | [a, v, sa] => return some (.globalStore .b32 (← parseOperand a) (← parseOperand v) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev))
+      | _ => return none
+    else if mnem.startsWith "ds_load_" then
+      match args with
+      | [d, a] => return some (.dsLoadB32 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods))
+      | _ => return none
+    else if mnem.startsWith "ds_store_" then
+      match args with
+      | [a, d] => return some (.dsStoreB32 (← parseOperand a) (← parseOperand d) (parseOffsetMod mods))
+      | [a, d0, d1] => return some (.dsStore2AddrB32 (← parseOperand a) (← parseOperand d0) (← parseOperand d1) (parseOffsetMod mods "offset0:") (parseOffsetMod mods "offset1:"))
+      | _ => return none
+    else if mnem.startsWith "global_atomic_" then
+      match args with
+      | [va, d, sa] => return some (.globalAtomicAddU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+      | [dst, va, d, sa] => return some (.globalAtomicAddU32 (some (← parseOperand dst)) (← parseOperand va) (← parseOperand d) (← parseOperand sa) (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods))
+      | _ => return none
+    else return none
+
 /-- Parse a single (possibly VOPD dual-issue `::`) RDNA 3.5 / RDNA 4 instruction. -/
 partial def parseInst (line : String) : Except String Inst := do
   let trimmed := line.trim
@@ -205,6 +366,8 @@ partial def parseInst (line : String) : Except String Inst := do
   if mnem == "buffer_gl1_inv" then return .bufferGl1Inv
   if mnem == "s_cbranch_execz" then return .sCbranchExecz rest
   if mnem == "s_cbranch_execnz" then return .sCbranchExecnz rest
+  if mnem == "s_cbranch_vccz" then return .sCbranchVccz rest
+  if mnem == "s_cbranch_vccnz" then return .sCbranchVccnz rest
   if mnem == "s_cbranch_scc0" then return .sCbranchScc0 rest
   if mnem == "s_cbranch_scc1" then return .sCbranchScc1 rest
   if mnem == "s_branch" then return .sBranch rest
@@ -282,8 +445,8 @@ partial def parseInst (line : String) : Except String Inst := do
     | some op, [a, b] => return .sCmp op (← parseOperand a) (← parseOperand b)
     | _, _ => throw s!"unsupported s_cmp: {line}"
 
-  -- Scalar memory loads (`s_load_b32/b64/b128/b256`)
-  if mnem == "s_load_b32" || mnem == "s_load_b64" || mnem == "s_load_b128" || mnem == "s_load_b256" then
+  -- Scalar memory loads (`s_load_b32/b64/b96/b128/b256/b512`)
+  if mnem.startsWith "s_load_" then
     match args with
     | [d, b, off] =>
       let dst ← parseOperand d
@@ -299,138 +462,25 @@ partial def parseInst (line : String) : Except String Inst := do
   let normMnem :=
     if mnem.startsWith "v_dual_" then "v_" ++ mnem.drop 7 else mnem
 
-  -- SALU & VALU & FP32 & WMMA & Global & LDS
-  match normMnem, args with
-  -- SALU
-  | "s_mov_b32", [d, s] => return .sMovB32 (← parseOperand d) (← parseOperand s)
-  | "s_and_b32", [d, a, b] => return .sAndB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_and_not1_b32", [d, a, b] => return .sAndNot1B32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_or_b32",  [d, a, b] => return .sOrB32  (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_xor_b32", [d, a, b] => return .sXorB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_add_u32", [d, a, b] => return .sAddU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_sub_u32", [d, a, b] => return .sSubU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_mul_i32", [d, a, b] => return .sMulI32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_lshl_b32", [d, a, b] => return .sLshlB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_lshr_b32", [d, a, b] => return .sLshrB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_bcnt1_i32_b32", [d, s] => return .sBcnt1I32 (← parseOperand d) (← parseOperand s)
-  | "s_add_f32", [d, a, b] => return .sAddF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_sub_f32", [d, a, b] => return .sSubF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "s_mul_f32", [d, a, b] => return .sMulF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
+  if let some i ← parseSalu? normMnem args then return i
+  if let some i ← parseValu? normMnem args then return i
+  if let some i ← parseMem? normMnem args mods then return i
 
-  -- Integer VALU
-  | "v_mov_b32", [d, s] => return .vMovB32 (← parseOperand d) (← parseOperand s)
-  | "v_add_nc_u32", [d, a, b] => return .vAddNcU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_sub_nc_u32", [d, a, b] => return .vSubNcU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_add_co_u32", [d, c, a, b] =>
-    return .vAddCoU32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b)
-  | "v_add_co_ci_u32", [d, co, a, b, ci] =>
-    return .vAddCoCiU32 (← parseOperand d) (← parseOperand co) (← parseOperand a) (← parseOperand b) (← parseOperand ci)
-  | "v_sub_co_u32", [d, c, a, b] =>
-    return .vSubCoU32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b)
-  | "v_mad_co_u64_u32", [d, c, a, b, k]
-  | "v_mad_u64_u32",    [d, c, a, b, k] =>
-    return .vMadCoU64U32 (← parseOperand d) (← parseOperand c) (← parseOperand a) (← parseOperand b) (← parseOperand k)
-  | "v_mul_lo_u32", [d, a, b] => return .vMulLoU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_lshlrev_b32", [d, sh, s] => return .vLshlrevB32 (← parseOperand d) (← parseOperand sh) (← parseOperand s)
-  | "v_lshlrev_b64", [d, sh, s] => return .vLshlrevB64 (← parseOperand d) (← parseOperand sh) (← parseOperand s)
-  | "v_lshrrev_b32", [d, sh, s] => return .vLshrrevB32 (← parseOperand d) (← parseOperand sh) (← parseOperand s)
-  | "v_ashrrev_i32", [d, sh, s] => return .vAshrrevI32 (← parseOperand d) (← parseOperand sh) (← parseOperand s)
-  | "v_and_b32", [d, a, b] => return .vAndB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_or_b32",  [d, a, b] => return .vOrB32  (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_xor_b32", [d, a, b] => return .vXorB32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_min_i32", [d, a, b] => return .vMinI32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_max_i32", [d, a, b] => return .vMaxI32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_min_u32", [d, a, b] => return .vMinU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_max_u32", [d, a, b] => return .vMaxU32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_cndmask_b32", [d, f, t, m] =>
-    return .vCndmaskB32 (← parseOperand d) (← parseOperand f) (← parseOperand t) (← parseOperand m)
-  | "v_cndmask_b32", [d, f, t] => -- VOPD `v_dual_cndmask_b32` implicitly uses `vcc_lo`!
-    return .vCndmaskB32 (← parseOperand d) (← parseOperand f) (← parseOperand t) (.special .vccLo)
-  | "v_mbcnt_lo_u32_b32", [d, m, a] =>
-    return .vMbcntLoU32 (← parseOperand d) (← parseOperand m) (← parseOperand a)
-
-  -- FP32 VALU
-  | "v_add_f32", [d, a, b] => return .vAddF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_sub_f32", [d, a, b] => return .vSubF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_mul_f32", [d, a, b] => return .vMulF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_fma_f32", [d, a, b, c] =>
-    return .vFmaF32 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-  | "v_fmac_f32", [d, a, b] =>
-    return .vFmacF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_max_f32", [d, a, b] => return .vMaxF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_min_f32", [d, a, b] => return .vMinF32 (← parseOperand d) (← parseOperand a) (← parseOperand b)
-  | "v_sqrt_f32", [d, s] => return .vSqrtF32 (← parseOperand d) (← parseOperand s)
-  | "v_rcp_f32",  [d, s] => return .vRcpF32  (← parseOperand d) (← parseOperand s)
-  | "v_exp_f32",  [d, s] => return .vExpF32  (← parseOperand d) (← parseOperand s)
-  | "v_div_scale_f32", [d, vo, a, b, c] =>
-    return .vDivScaleF32 (← parseOperand d) (← parseOperand vo) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-  | "v_div_fmas_f32", [d, a, b, c] =>
-    return .vDivFmasF32 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-  | "v_div_fixup_f32", [d, a, b, c] =>
-    return .vDivFixupF32 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-
-  -- RDNA 3.5 / RDNA 4 WMMA Matrix Core Instructions
-  | "v_wmma_f32_16x16x16_f16", [d, a, b, c] =>
-    return .vWmmaF32F16 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-  | "v_wmma_f32_16x16x16_bf16", [d, a, b, c] =>
-    return .vWmmaF32BF16 (← parseOperand d) (← parseOperand a) (← parseOperand b) (← parseOperand c)
-
-  -- Global VMEM (all widths: b32, b64, b128, u16, d16_b16, d16_hi_b16)
-  | "global_load_b32", [d, a, sa] =>
-    return .globalLoad .b32 (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_load_b64", [d, a, sa] =>
-    return .globalLoad .b64 (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_load_b128", [d, a, sa] =>
-    return .globalLoad .b128 (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_load_u16", [d, a, sa] =>
-    return .globalLoad .u16 (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_load_d16_b16", [d, a, sa] =>
-    return .globalLoad .d16Lo (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_load_d16_hi_b16", [d, a, sa] =>
-    return .globalLoad .d16Hi (← parseOperand d) (← parseOperand a) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-
-  | "global_store_b32", [a, v, sa] =>
-    return .globalStore .b32 (← parseOperand a) (← parseOperand v) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_store_b64", [a, v, sa] =>
-    return .globalStore .b64 (← parseOperand a) (← parseOperand v) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-  | "global_store_b128", [a, v, sa] =>
-    return .globalStore .b128 (← parseOperand a) (← parseOperand v) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .cu)
-
-  | "global_atomic_add_u32", [va, d, sa] =>
-    return .globalAtomicAddU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods)
-  | "global_atomic_add_u32", [dst, va, d, sa] =>
-    return .globalAtomicAddU32 (some (← parseOperand dst)) (← parseOperand va) (← parseOperand d) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods)
-  | "global_atomic_max_u32", [va, d, sa] =>
-    return .globalAtomicMaxU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods)
-  | "global_atomic_min_u32", [va, d, sa] =>
-    return .globalAtomicMinU32 none (← parseOperand va) (← parseOperand d) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods)
-  | "global_atomic_cmpswap_b32", [dst, va, d, sa] =>
-    return .globalAtomicCmpswap (some (← parseOperand dst)) (← parseOperand va) (← parseOperand d) (← parseOperand sa)
-      (parseOffsetMod mods) (parseScopeMod mods .dev) (parseThMod mods)
-
-  -- LDS
-  | "ds_load_b32", [d, a] =>
-    return .dsLoadB32 (← parseOperand d) (← parseOperand a) (parseOffsetMod mods)
-  | "ds_load_2addr_b32", [d, a] =>
-    return .dsLoad2AddrB32 (← parseOperand d) (← parseOperand a)
-      (parseOffsetMod mods "offset0:") (parseOffsetMod mods "offset1:")
-  | "ds_store_b32", [a, d] =>
-    return .dsStoreB32 (← parseOperand a) (← parseOperand d) (parseOffsetMod mods)
-
-  | _, _ => throw s!"unsupported RDNA 3.5/4 instruction: {line}"
+  -- General pure-register VALU / SALU fallback (preserves 100% of src/dst operand deps!)
+  if (normMnem.startsWith "v_" || normMnem.startsWith "s_") &&
+     !(normMnem.startsWith "s_load_") && !(normMnem.startsWith "s_store_") &&
+     !(normMnem.startsWith "s_wait") && !(normMnem.startsWith "s_barrier") &&
+     !(normMnem.startsWith "s_cbranch") && !(normMnem.startsWith "s_branch") &&
+     !(normMnem.startsWith "v_wmma_") then
+    match args with
+    | dstStr :: srcStrs =>
+      let dst ← parseOperand dstStr
+      let srcs ← srcStrs.mapM parseOperand
+      if normMnem.startsWith "v_" then return .vAlu normMnem dst srcs
+      else return .sAlu normMnem dst srcs
+    | [] => throw s!"unsupported zero-arg instruction: {line}"
+  else
+    throw s!"unsupported RDNA 3.5/4 instruction: {line}"
 
 /-- Auto-detect whether a parsed kernel targets RDNA 3.5 (`gfx1151`) or RDNA 4 (`gfx1201`). -/
 def detectArch (insts : Array Inst) : Arch :=

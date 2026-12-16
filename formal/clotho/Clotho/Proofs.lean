@@ -18,14 +18,18 @@
 import Clotho.ISA
 import Clotho.Parser
 import Clotho.WaveSem
+import Clotho.CFG
 import Clotho.FloatBound
+import Clotho.FlashAttnBound
 
 namespace Clotho.Proofs
 
 open Clotho.ISA
 open Clotho.Parser
 open Clotho.WaveSem
+open Clotho.CFG
 open Clotho.FloatBound
+open Clotho.FlashAttnBound
 
 /-- [1] Verbatim `gfx1201` R9700 assembly for `drc_min_spacing`. -/
 def drcMinSpacingAsm : String := "drc_min_spacing:                        ; @drc_min_spacing
@@ -786,6 +790,56 @@ def brokenLdsGfx1151DivBarAsm : String :=
 theorem broken_lds_gfx1151_divbar_caught :
     (match parseKernel brokenLdsGfx1151DivBarAsm with
      | .ok k => let r := verifyKernelSafety k; !r.ok && !r.barrierDivErrs.isEmpty
+     | .error _ => false) = true := by native_decide
+
+/--
+  CFG Fixpoint Proof #1: Real production `irongpu_antenna_3d::k_uf_compress` loop
+  passes FULL CFG fixpoint verification (`backEdgesFound == 1`, zero hazards across ALL iterations!).
+-/
+theorem antenna_uf_compress_cfg_fixpoint_safe :
+    (match parseKernel antennaUfCompressAsm with
+     | .ok k =>
+       let r := verifyKernelCFG k
+       r.ok && r.backEdgesFound == 1
+     | .error _ => false) = true := by native_decide
+
+/--
+  CFG Fixpoint Proof #2: Real dual-arch `lds_reduce_sum` (BOTH `gfx1151` & `gfx1201`) and
+  `fused_adam_step` (BOTH `gfx1151` & `gfx1201`) pass FULL CFG fixpoint verification!
+-/
+theorem dual_arch_cfg_fixpoint_all_safe :
+    (match parseKernel ldsReduceSumGfx1151Asm, parseKernel ldsReduceSumGfx1201Asm,
+           parseKernel fusedAdamGfx1151Asm, parseKernel fusedAdamGfx1201Asm,
+           parseKernel wmmaGfx1151Asm, parseKernel wmmaGfx1201Asm with
+     | .ok k1, .ok k2, .ok k3, .ok k4, .ok k5, .ok k6 =>
+       (verifyKernelCFG k1).ok && (verifyKernelCFG k2).ok &&
+       (verifyKernelCFG k3).ok && (verifyKernelCFG k4).ok &&
+       (verifyKernelCFG k5).ok && (verifyKernelCFG k6).ok
+     | _, _, _, _, _, _ => false) = true := by native_decide
+
+/--
+  Adversarial Negative Proof #7 (Loop-Carried Back-Edge Hazard — IMPOSSIBLE for linear pass!):
+  A loop reads `v1` at the loop header, then issues `global_load_b32 v1` at the bottom of the
+  loop and branches back (`s_cbranch_execnz .loop`) WITHOUT `s_wait_loadcnt 0x0`!
+  - Linear pass (`verifyKernelSafety`) sees iteration 0 only → misses it!
+  - CFG Fixpoint (`verifyKernelCFG`) propagates pending `v1` across the back-edge → CATCHES IT!
+-/
+def brokenLoopBackEdgeAsm : String := "loop_backedge_bug:
+	v_mov_b32_e32 v1, 0
+.loop:
+	v_add_nc_u32_e32 v2, v1, 1
+	global_load_b32 v1, v[4:5], off
+	s_cbranch_execnz .loop
+	s_endpgm"
+
+theorem broken_loop_backedge_caught_by_cfg :
+    (match parseKernel brokenLoopBackEdgeAsm with
+     | .ok k =>
+       let lin := verifyKernelSafety k
+       let cfg := verifyKernelCFG k
+       -- Linear pass misses the back-edge hazard (`lin.ok == true`),
+       -- while CFG fixpoint catches `v1` at PC 1 across the back-edge!
+       lin.ok && !cfg.ok && cfg.backEdgesFound == 1 && !cfg.loadHazards.isEmpty
      | .error _ => false) = true := by native_decide
 
 end Clotho.Proofs

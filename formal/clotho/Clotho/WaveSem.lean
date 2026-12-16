@@ -140,14 +140,19 @@ def srcOperands : Inst → List Operand
   | .vMadCoU64U32 _ _ a b c => [a, b, c]
   | .vCndmaskB32 _ f t m => [f, t, m]
   | .vDual lhs rhs => srcOperands lhs ++ srcOperands rhs
-  | .globalLoad _ _ addr saddr _ _ => [addr, saddr]
-  | .globalStore _ addr data saddr _ _ => [addr, data, saddr]
+  | .globalLoad _ _ addr saddr _ _ | .scratchLoad _ addr saddr _ => [addr, saddr]
+  | .globalStore _ addr data saddr _ _ | .scratchStore addr data saddr _ => [addr, data, saddr]
   | .globalAtomicAddU32 _ va d sa _ _ _
   | .globalAtomicMaxU32 _ va d sa _ _ _
   | .globalAtomicMinU32 _ va d sa _ _ _
   | .globalAtomicCmpswap _ va d sa _ _ _ => [va, d, sa]
-  | .dsLoadB32 _ addr _ | .dsLoad2AddrB32 _ addr _ _ => [addr]
-  | .dsStoreB32 addr data _ => [addr, data]
+  | .dsLoadB32 _ addr _ | .dsLoadB64 _ addr _ | .dsLoadB128 _ addr _ | .dsLoad2AddrB32 _ addr _ _ => [addr]
+  | .dsStoreB32 addr data _ | .dsStoreB64 addr data _ | .dsStoreB128 addr data _ => [addr, data]
+  | .dsStore2AddrB32 addr d0 d1 _ _ => [addr, d0, d1]
+  | .vAlu mnem dst srcs =>
+    -- Accumulating `*_fmac_*` / `*_mixhi_*` instructions also read `dst`!
+    if (mnem.splitOn "fmac").length > 1 || (mnem.splitOn "mixhi").length > 1 then dst :: srcs else srcs
+  | .sAlu _ _ srcs => srcs
   | _ => []
 
 /-- Check WMMA operand VGPR width conforms to target architecture (`8` on gfx1151, `4` on gfx1201). -/
@@ -204,6 +209,10 @@ def verifyKernelSafety (k : Kernel) : SafetyReport := Id.run do
         for v in operandVgprs dst do
           if pendLd.contains v then wawHaz := (pc, v) :: wawHaz
       st := { st with loadFifo := st.loadFifo ++ [operandVgprs dst] }
+    | .scratchLoad dst _ _ _ =>
+      st := { st with loadFifo := st.loadFifo ++ [operandVgprs dst] }
+    | .scratchStore _ _ _ _ =>
+      st := { st with pendingGlStores := true }
     | .globalStore _ _ _ _ _ _ =>
       st := { st with pendingGlStores := true }
     | .globalAtomicAddU32 _ _ _ _ _ sc _
@@ -212,9 +221,9 @@ def verifyKernelSafety (k : Kernel) : SafetyReport := Id.run do
     | .globalAtomicCmpswap _ _ _ _ _ sc _ =>
       if sc == .dev || sc == .sys then
         st := { st with atomicsDevScoped := st.atomicsDevScoped + 1 }
-    | .dsLoadB32 dst _ _ | .dsLoad2AddrB32 dst _ _ _ =>
+    | .dsLoadB32 dst _ _ | .dsLoadB64 dst _ _ | .dsLoadB128 dst _ _ | .dsLoad2AddrB32 dst _ _ _ =>
       st := { st with dsFifo := st.dsFifo ++ [operandVgprs dst] }
-    | .dsStoreB32 _ _ _ =>
+    | .dsStoreB32 _ _ _ | .dsStoreB64 _ _ _ | .dsStoreB128 _ _ _ | .dsStore2AddrB32 _ _ _ _ _ =>
       st := { st with dsFifo := st.dsFifo ++ [[]], dsStoreCount := st.dsStoreCount + 1 }
 
     -- RDNA 4 (`gfx1201`) split wait counters (exact FIFO partial draining!)

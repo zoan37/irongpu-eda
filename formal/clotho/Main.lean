@@ -5,6 +5,7 @@ open Clotho.Parser
 open Clotho.MemModel
 open Clotho.Search
 open Clotho.WaveSem
+open Clotho.CFG
 open Clotho.Litmus
 open Clotho.Proofs
 
@@ -12,11 +13,13 @@ open Clotho.Proofs
 #print axioms Clotho.Search.searchLitmus_faulty_sound
 #print axioms Clotho.FloatBound.wmma_16x16x16_error_bound
 #print axioms Clotho.FloatBound.fused_adam_ema_error_bound
+#print axioms Clotho.FlashAttnBound.flash_attn_16x16_error_bound
+#print axioms Clotho.CFG.absJoin_preserves_execDiv_left
 #print axioms Clotho.Proofs.disjoint_linear_stores
 
 def main (args : List String) : IO Unit := do
   IO.println "========================================================================="
-  IO.println "  Clotho v1.0 — Dual-Arch Formal Verifier in Lean 4"
+  IO.println "  Clotho v2.0 — Dual-Arch CFG-Fixpoint Formal GPU Verifier in Lean 4"
   IO.println "  Targets: AMD RDNA 3.5 (gfx1151 Strix Halo) & RDNA 4 (gfx1201 R9700)"
   IO.println "========================================================================="
   IO.println ""
@@ -61,13 +64,14 @@ def main (args : List String) : IO Unit := do
 
   for path in args do
     IO.println ""
-    IO.println s!"[3] External AMDGPU Assembly File Check: {path}"
+    IO.println s!"[3] External AMDGPU Assembly File CFG Fixpoint Check: {path}"
     let content ← IO.FS.readFile path
     match parseKernel content with
     | .error e => IO.println s!"  [PARSE ERR] {e}"
     | .ok k =>
       let r := verifyKernelSafety k
-      let tag := if r.ok then "SAFE ✓" else "FAULT  ✗"
-      IO.println s!"  [{tag}] {k.name}: {k.insts.size} insts, arch={r.arch.display}, bar={r.barriersChecked}, wmma={r.wmmaOpsChecked}, vopd={r.dualOpsChecked}"
-      if !r.ok then
-        IO.println s!"            kmHaz={r.kmHazards} loadHaz={r.loadHazards} dsHaz={r.dsHazards} wawHaz={r.wawHazards} wmmaErr={r.wmmaWidthErrs} barDs={r.barrierDscntErrs} barDiv={r.barrierDivErrs}"
+      let c := verifyKernelCFG k
+      let tag := if c.ok then "CFG-SAFE ✓" else "CFG-FAULT ✗"
+      IO.println s!"  [{tag}] {k.name}: {k.insts.size} insts, arch={c.arch.display}, iters={c.fixpointIters}, loops={c.backEdgesFound}, bar={r.barriersChecked}, wmma={r.wmmaOpsChecked}, vopd={r.dualOpsChecked}"
+      if !c.ok then
+        IO.println s!"            kmHaz={c.kmHazards} loadHaz={c.loadHazards} dsHaz={c.dsHazards} wawHaz={c.wawHazards} wmmaErr={c.wmmaWidthErrs} barDs={c.barrierDscntErrs} barDiv={c.barrierDivErrs}"

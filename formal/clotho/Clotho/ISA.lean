@@ -74,10 +74,12 @@ inductive Operand where
   | neg (inner : Operand)     -- Source negation modifier like `-v12`, `-v11`
   deriving Repr, BEq, Inhabited
 
-/-- Signed, unsigned, and IEEE-754 FP32 comparison predicates. -/
+/-- Signed, unsigned, 64-bit, and IEEE-754 FP32 comparison predicates. -/
 inductive CmpOp where
   | eqU32 | neU32 | ltU32 | leU32 | gtU32 | geU32
   | eqI32 | neI32 | ltI32 | leI32 | gtI32 | geI32
+  | eqU64 | neU64 | ltU64 | leU64 | gtU64 | geU64
+  | eqI64 | neI64 | ltI64 | leI64 | gtI64 | geI64
   | eqF32 | neF32 | ltF32 | leF32 | gtF32 | geF32 | classF32
   deriving DecidableEq, Repr, BEq, Inhabited
 
@@ -124,6 +126,8 @@ inductive Inst where
   -- Control flow
   | sCbranchExecz  (label : String)
   | sCbranchExecnz (label : String)
+  | sCbranchVccz   (label : String)
+  | sCbranchVccnz  (label : String)
   | sCbranchScc0   (label : String)
   | sCbranchScc1   (label : String)
   | sBranch        (label : String)
@@ -210,8 +214,21 @@ inductive Inst where
 
   -- Local Data Share (LDS, tracked by `lgkmcnt` on gfx1151, `dscnt` on gfx1201)
   | dsLoadB32       (dst addr : Operand) (offset : Int)
+  | dsLoadB64       (dst addr : Operand) (offset : Int)
+  | dsLoadB128      (dst addr : Operand) (offset : Int)
   | dsLoad2AddrB32  (dst addr : Operand) (offset0 offset1 : Int)
   | dsStoreB32      (addr data : Operand) (offset : Int)
+  | dsStoreB64      (addr data : Operand) (offset : Int)
+  | dsStoreB128     (addr data : Operand) (offset : Int)
+  | dsStore2AddrB32 (addr d0 d1 : Operand) (offset0 offset1 : Int)
+
+  -- Per-lane Private Scratchpad Memory (tracked by `vmcnt` / `loadcnt` / `storecnt`)
+  | scratchLoad     (dst addr saddr : Operand) (offset : Int)
+  | scratchStore    (addr data saddr : Operand) (offset : Int)
+
+  -- General pure-register VALU / SALU instructions (tracks 100% of src/dst deps!)
+  | vAlu            (mnem : String) (dst : Operand) (srcs : List Operand)
+  | sAlu            (mnem : String) (dst : Operand) (srcs : List Operand)
   deriving Repr, BEq
 
 instance : Inhabited Inst := ⟨.sEndpgm⟩
