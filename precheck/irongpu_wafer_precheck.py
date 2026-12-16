@@ -66,7 +66,7 @@ def main():
     ap.add_argument("--keep-work", action="store_true", help="Keep extracted layer binaries after completion")
     ap.add_argument("--gpu-dir", default=None, help="Directory with compiled IronGPU binaries (default <repo>/build)")
     ap.add_argument("--threads", type=int, default=16, help="CPU threads for GDSII flattening/extraction")
-    ap.add_argument("--gpu", type=int, default=0, help="GPU index (or set HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES)")
+    ap.add_argument("--gpu", type=int, default=None, help="GPU index (sets HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES for all stages)")
     ap.add_argument("--error-on-magic-drc", action="store_true", help="Fail if Magic DRC deck has violations")
     ap.add_argument("--verbose", action="store_true", help="Print full stdout from each GPU engine")
     args = ap.parse_args()
@@ -101,6 +101,9 @@ def main():
     render_png = args.render or os.path.join(wdir, f"{args.top}_4k_{args.render_mode}.png")
 
     env = os.environ.copy()
+    if args.gpu is not None:
+        env["HIP_VISIBLE_DEVICES"] = str(args.gpu)
+        env["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     t_start = time.perf_counter()
 
     print("================================================================================")
@@ -157,7 +160,7 @@ def main():
             gds_for_checks, render_png,
             "--res", str(args.res), "--ssaa", str(args.ssaa),
             "--mode", args.render_mode, "--top", args.top,
-            "--threads", str(args.threads), "--gpu", str(args.gpu),
+            "--threads", str(args.threads), "--gpu", "0",
         ]
         rc, dt, out, _ = run_step("5", "GPU 4K 3x-SSAA Render", ren_cmd, env, args.verbose)
         m_rgpu = re.search(r"GPU Raster\+Composite=([0-9.]+ ms)", out)
