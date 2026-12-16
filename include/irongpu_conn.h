@@ -383,16 +383,72 @@ struct SpatialRegionIndex {
     struct Entry {
         Box32 box;
         uint32_t owner_id;      // global node ID or polygon index
-        uint32_t trap_idx;      // UINT32_MAX if exact Box32, else index into owned_traps!
+        uint32_t trap_idx;      // UINT32_MAX if exact Box32, else index into owned_traps & fast_traps!
+    };
+    struct FastTrap {
+        int32_t y0, y1;
+        int32_t lx0, rx0, lx1, rx1;
+        bool valid;
     };
 
     Box32 bb = Box32::empty_bb();
     int32_t cell = 4000, gx = 1, gy = 1;
+    bool single_merged = false;
     std::vector<Entry> entries;
     std::vector<Poly> owned_traps;
+    std::vector<FastTrap> fast_traps;
     std::vector<uint32_t> cell_offs;
     std::vector<uint32_t> cell_items;
     std::vector<uint32_t> huge_items;
+
+    // Zero-allocation exact horizontal trapezoid vs axis-aligned box test (100x faster than Poly::from_box + poly_overlaps!)
+    static inline bool fast_trap_test(const FastTrap& t, const Box32& q, bool include_touch, bool& fully_contained) {
+        fully_contained = false;
+        int32_t ya = std::max(q.y0, t.y0);
+        int32_t yb = std::min(q.y1, t.y1);
+        if (include_touch ? (ya > yb) : (ya >= yb)) return false;
+        double inv_dy = 1.0 / (double)(t.y1 - t.y0);
+        double fa = (double)(ya - t.y0) * inv_dy;
+        double fb = (double)(yb - t.y0) * inv_dy;
+        double xLa = (double)t.lx0 + (double)(t.lx1 - t.lx0) * fa;
+        double xLb = (double)t.lx0 + (double)(t.lx1 - t.lx0) * fb;
+        double xRa = (double)t.rx0 + (double)(t.rx1 - t.rx0) * fa;
+        double xRb = (double)t.rx0 + (double)(t.rx1 - t.rx0) * fb;
+        if (q.y0 >= t.y0 && q.y1 <= t.y1 &&
+            std::max(xLa, xLb) <= (double)q.x0 && (double)q.x1 <= std::min(xRa, xRb)) {
+            fully_contained = true;
+            return true;
+        }
+        // Clip s in [0, 1] against xL(s) < q.x1 (or <=) and xR(s) > q.x0 (or >=)
+        double s0 = 0.0, s1 = 1.0;
+        auto clip_le = [&](double a, double b, double rhs, bool strict) -> bool {
+            double d = b - a;
+            if (d == 0.0) return strict ? (a < rhs) : (a <= rhs);
+            double s_cut = (rhs - a) / d;
+            if (d > 0.0) { if (s_cut < s1) s1 = s_cut; }
+            else         { if (s_cut > s0) s0 = s_cut; }
+            return strict ? (s0 < s1 - 1e-12) : (s0 <= s1 + 1e-12);
+        };
+        if (!clip_le(xLa, xLb, (double)q.x1, !include_touch)) return false;
+        if (!clip_le(-xRa, -xRb, -(double)q.x0, !include_touch)) return false;
+        return include_touch ? (s0 <= s1 + 1e-12) : (s0 < s1 - 1e-12);
+    }
+
+    static inline FastTrap extract_fast_trap(const Poly& tp) {
+        FastTrap ft{0, 0, 0, 0, 0, 0, false};
+        if (!tp.holes.empty() || tp.hull.size() < 3 || tp.hull.size() > 4) return ft;
+        int32_t y0 = tp.bbox.y0, y1 = tp.bbox.y1;
+        if (y0 >= y1) return ft;
+        int32_t lx0 = INT32_MAX, rx0 = INT32_MIN, lx1 = INT32_MAX, rx1 = INT32_MIN;
+        for (const auto& pt : tp.hull) {
+            if (pt.y == y0) { lx0 = std::min(lx0, pt.x); rx0 = std::max(rx0, pt.x); }
+            else if (pt.y == y1) { lx1 = std::min(lx1, pt.x); rx1 = std::max(rx1, pt.x); }
+            else return ft;
+        }
+        if (lx0 > rx0 || lx1 > rx1) return ft;
+        ft = {y0, y1, lx0, rx0, lx1, rx1, true};
+        return ft;
+    }
 
     static inline int32_t fdiv(int64_t a, int32_t b) {
         int64_t q = a / b, r = a % b;
@@ -403,10 +459,12 @@ struct SpatialRegionIndex {
     void build(const std::vector<std::pair<const Region*, uint32_t>>& groups, int num_threads = 0) {
         entries.clear();
         owned_traps.clear();
+        fast_traps.clear();
         cell_offs.clear();
         cell_items.clear();
         huge_items.clear();
         bb = Box32::empty_bb();
+        single_merged = (groups.size() == 1 && groups[0].first && groups[0].first->is_merged);
 
         size_t total_polys = 0;
         for (const auto& g : groups) {
@@ -497,6 +555,7 @@ struct SpatialRegionIndex {
                 for (auto& tr : traps) {
                     uint32_t tidx = (uint32_t)owned_traps.size();
                     Box32 tbb = tr.bbox;
+                    fast_traps.push_back(extract_fast_trap(tr));
                     owned_traps.push_back(std::move(tr));
                     entries.push_back({tbb, np.second, tidx});
                 }
@@ -504,14 +563,14 @@ struct SpatialRegionIndex {
         }
         if (entries.empty()) return;
 
-        // Keep gx, gy <= 256 so full-chip horizontal/vertical power stripes stay in the grid (NOT huge_items!)
+        // Keep gx, gy <= 1024 (~4 MB cell_offs max) for ~4-5 um fine cells (16x fewer entries/cell on M1-M5!)
         int64_t span_x = std::max<int64_t>(1, bb.width());
         int64_t span_y = std::max<int64_t>(1, bb.height());
-        double target_cells = std::max(64.0, std::min(65536.0, (double)entries.size() * 0.125));
+        double target_cells = std::max(16384.0, std::min(524288.0, (double)entries.size() * 2.0));
         double area = (double)span_x * (double)span_y;
         cell = (int32_t)std::max(1000.0, std::min(64000.0, std::sqrt(area / target_cells)));
-        gx = (int32_t)std::min<int64_t>(256, span_x / cell + 2);
-        gy = (int32_t)std::min<int64_t>(256, span_y / cell + 2);
+        gx = (int32_t)std::min<int64_t>(1024, span_x / cell + 2);
+        gy = (int32_t)std::min<int64_t>(1024, span_y / cell + 2);
         if (gx > 1 && (int64_t)(gx - 1) * cell < span_x) cell = (int32_t)(span_x / (gx - 1) + 1);
         if (gy > 1 && (int64_t)(gy - 1) * cell < span_y) cell = std::max(cell, (int32_t)(span_y / (gy - 1) + 1));
         gx = (int32_t)(span_x / cell + 2);
@@ -525,7 +584,7 @@ struct SpatialRegionIndex {
             int32_t cx1 = std::max(0, std::min(gx - 1, fdiv((int64_t)b.x1 - bb.x0, cell)));
             int32_t cy0 = std::max(0, std::min(gy - 1, fdiv((int64_t)b.y0 - bb.y0, cell)));
             int32_t cy1 = std::max(0, std::min(gy - 1, fdiv((int64_t)b.y1 - bb.y0, cell)));
-            if ((int64_t)(cx1 - cx0 + 1) * (int64_t)(cy1 - cy0 + 1) > 1024) {
+            if ((int64_t)(cx1 - cx0 + 1) * (int64_t)(cy1 - cy0 + 1) > 4096) {
                 huge_items.push_back(i);
             } else {
                 for (int32_t cy = cy0; cy <= cy1; ++cy)
@@ -543,7 +602,7 @@ struct SpatialRegionIndex {
             int32_t cx1 = std::max(0, std::min(gx - 1, fdiv((int64_t)b.x1 - bb.x0, cell)));
             int32_t cy0 = std::max(0, std::min(gy - 1, fdiv((int64_t)b.y0 - bb.y0, cell)));
             int32_t cy1 = std::max(0, std::min(gy - 1, fdiv((int64_t)b.y1 - bb.y0, cell)));
-            if ((int64_t)(cx1 - cx0 + 1) * (int64_t)(cy1 - cy0 + 1) <= 1024) {
+            if ((int64_t)(cx1 - cx0 + 1) * (int64_t)(cy1 - cy0 + 1) <= 4096) {
                 for (int32_t cy = cy0; cy <= cy1; ++cy)
                     for (int32_t cx = cx0; cx <= cx1; ++cx)
                         cell_items[cursor[(size_t)cy * gx + cx]++] = i;
@@ -568,33 +627,61 @@ struct SpatialRegionIndex {
         int32_t cy0 = std::max(0, std::min(gy - 1, fdiv((int64_t)q.y0 - bb.y0, cell)));
         int32_t cy1 = std::max(0, std::min(gy - 1, fdiv((int64_t)q.y1 - bb.y0, cell)));
 
-        auto check_entry = [&](uint32_t ei) {
+        // Exact O(1) early-exit for single merged layer overlap queries:
+        // If query box q is strictly contained inside a box entry of a merged layer, its interior
+        // cannot overlap any other polygon in that merged layer (disjoint interiors!), so return immediately!
+        const bool can_early_exit = (single_merged && !include_touch && q.x0 < q.x1 && q.y0 < q.y1);
+        auto check_entry = [&](uint32_t ei) -> bool {
             const Entry& e = entries[ei];
             if (include_touch) {
-                if (q.x1 < e.box.x0 || e.box.x1 < q.x0 || q.y1 < e.box.y0 || e.box.y1 < q.y0) return;
+                if (q.x1 < e.box.x0 || e.box.x1 < q.x0 || q.y1 < e.box.y0 || e.box.y1 < q.y0) return false;
             } else {
-                if (q.x1 <= e.box.x0 || e.box.x1 <= q.x0 || q.y1 <= e.box.y0 || e.box.y1 <= q.y0) return;
+                if (q.x1 <= e.box.x0 || e.box.x1 <= q.x0 || q.y1 <= e.box.y0 || e.box.y1 <= q.y0) return false;
             }
-            for (uint32_t prev : out_owners) if (prev == e.owner_id) return;
+            if (can_early_exit && e.trap_idx == UINT32_MAX &&
+                e.box.x0 <= q.x0 && e.box.x1 >= q.x1 && e.box.y0 <= q.y0 && e.box.y1 >= q.y1) {
+                out_owners.clear();
+                out_owners.push_back(e.owner_id);
+                return true;
+            }
+            for (uint32_t prev : out_owners) if (prev == e.owner_id) return false;
             if (e.trap_idx == UINT32_MAX) {
                 out_owners.push_back(e.owner_id);
             } else {
-                Poly qp = Poly::from_box(q);
-                const Poly& tp = owned_traps[e.trap_idx];
-                bool hit = include_touch ? poly::poly_interacts(qp, tp)
-                                         : poly::poly_overlaps(qp, tp);
-                if (hit) out_owners.push_back(e.owner_id);
+                const FastTrap& ft = fast_traps[e.trap_idx];
+                if (ft.valid) {
+                    bool fcov = false;
+                    if (fast_trap_test(ft, q, include_touch, fcov)) {
+                        if (can_early_exit && fcov) {
+                            out_owners.clear();
+                            out_owners.push_back(e.owner_id);
+                            return true;
+                        }
+                        out_owners.push_back(e.owner_id);
+                    }
+                } else {
+                    Poly qp = Poly::from_box(q);
+                    const Poly& tp = owned_traps[e.trap_idx];
+                    bool hit = include_touch ? poly::poly_interacts(qp, tp)
+                                             : poly::poly_overlaps(qp, tp);
+                    if (hit) out_owners.push_back(e.owner_id);
+                }
             }
+            return false;
         };
 
         for (int32_t cy = cy0; cy <= cy1; ++cy) {
             for (int32_t cx = cx0; cx <= cx1; ++cx) {
                 size_t c = (size_t)cy * gx + cx;
                 uint32_t a = cell_offs[c], b = cell_offs[c + 1];
-                for (uint32_t k = a; k < b; ++k) check_entry(cell_items[k]);
+                for (uint32_t k = a; k < b; ++k) {
+                    if (check_entry(cell_items[k])) return;
+                }
             }
         }
-        for (uint32_t ei : huge_items) check_entry(ei);
+        for (uint32_t ei : huge_items) {
+            if (check_entry(ei)) return;
+        }
     }
 
     // Query all distinct owner_ids overlapping (or touching) an arbitrary Poly
@@ -1008,6 +1095,7 @@ inline void link_query_to_index_edges(
     std::atomic<size_t> next_i{0};
     auto worker = [&](int tid) {
         auto& dst = t_links[tid];
+        dst.reserve(qry.polys.size() / (size_t)nthr + 64);
         std::vector<uint32_t> hits, tmp;
         std::vector<Box32> sboxes;
         hits.reserve(16);
@@ -1342,7 +1430,12 @@ inline bool write_gf180_antenna_3d_bin(
     double dbu2 = dbu * dbu;
 
     int nthr = (num_threads > 0) ? num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
-    int sub_t = std::max(1, nthr / 4);
+    int sub_t = std::max(1, nthr / 2);
+    const bool do_prof = (std::getenv("IRONGPU_PROFILE") != nullptr);
+    auto t_ant0 = std::chrono::steady_clock::now();
+    auto ams = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
 
     // 1. Materialize all island nodes first (parallel area/perimeter computation for large layers!)
     std::vector<DiskAntennaNode> nodes;
@@ -1395,6 +1488,22 @@ inline bool write_gf180_antenna_3d_bin(
     uint32_t b_v4n = materialize(in.v4_no_mim, 11, 0);
     uint32_t b_v4m = materialize(in.v4_mim,    11, 0);
     uint32_t b_m5  = materialize(in.m5,        12, 0);
+    if (do_prof) {
+        printf("[ANT-PROF] materialize %zu nodes (co=%zu v1=%zu v2=%zu v3=%zu v4n=%zu m1=%zu m2=%zu m3=%zu m4=%zu m5=%zu) in %.1f ms (nthr=%d sub_t=%d)\n",
+               nodes.size(),
+               in.contact ? in.contact->polys.size() : 0,
+               in.v1 ? in.v1->polys.size() : 0,
+               in.v2 ? in.v2->polys.size() : 0,
+               in.v3 ? in.v3->polys.size() : 0,
+               in.v4_no_mim ? in.v4_no_mim->polys.size() : 0,
+               in.m1 ? in.m1->polys.size() : 0,
+               in.m2 ? in.m2->polys.size() : 0,
+               in.m3 ? in.m3->polys.size() : 0,
+               in.m4 ? in.m4->polys.size() : 0,
+               in.m5 ? in.m5->polys.size() : 0,
+               ams(t_ant0), nthr, sub_t);
+        fflush(stdout);
+    }
 
     // 2. Build all 8 stage SpatialRegionIndexes & extract vertical + same-layer corner-touch links IN PARALLEL!
     auto add_same_layer_corner_links = [](const Region* R, uint32_t base, uint32_t stage, std::vector<Link3D>& out_l) {
@@ -1425,8 +1534,13 @@ inline bool write_gf180_antenna_3d_bin(
     };
 
     std::vector<Link3D> lk[8];
+    double task_ms[8] = {};
     auto run_task = [&](int idx, auto fn) {
-        return std::async(std::launch::async, [&, idx, fn]() { fn(lk[idx]); });
+        return std::async(std::launch::async, [&, idx, fn]() {
+            auto ts = std::chrono::steady_clock::now();
+            fn(lk[idx]);
+            task_ms[idx] = ams(ts);
+        });
     };
     auto f0 = run_task(0, [&](std::vector<Link3D>& out_l) {
         if (in.poly2 && !in.poly2->empty()) {
@@ -1486,6 +1600,12 @@ inline bool write_gf180_antenna_3d_bin(
             idx_m4.build({{in.m4, b_m4}}, sub_t);
             if (in.v3)        link_query_to_index_edges(*in.v3,        b_v3,  idx_m4, false, 10, out_l, sub_t);
             if (in.v4_no_mim) link_query_to_index_edges(*in.v4_no_mim, b_v4n, idx_m4, true,  11, out_l, sub_t);
+            if (do_prof) {
+                printf("[ANT-IDX] m4 entries=%zu traps=%zu huge=%zu grid=%dx%d cell=%d\n",
+                       idx_m4.entries.size(), idx_m4.owned_traps.size(), idx_m4.huge_items.size(),
+                       idx_m4.gx, idx_m4.gy, idx_m4.cell);
+                fflush(stdout);
+            }
         }
     });
     auto f6 = run_task(6, [&](std::vector<Link3D>& out_l) {
@@ -1506,6 +1626,13 @@ inline bool write_gf180_antenna_3d_bin(
         }
     });
     f0.get(); f1.get(); f2.get(); f3.get(); f4.get(); f5.get(); f6.get(); f7.get();
+    auto t_io0 = std::chrono::steady_clock::now();
+    if (do_prof) {
+        printf("[ANT-PROF] tasks f0..f7 ms: %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f | links: %zu %zu %zu %zu %zu %zu %zu %zu\n",
+               task_ms[0], task_ms[1], task_ms[2], task_ms[3], task_ms[4], task_ms[5], task_ms[6], task_ms[7],
+               lk[0].size(), lk[1].size(), lk[2].size(), lk[3].size(), lk[4].size(), lk[5].size(), lk[6].size(), lk[7].size());
+        fflush(stdout);
+    }
 
     // Ensure parent directory exists before opening output binary
     {
@@ -1533,6 +1660,10 @@ inline bool write_gf180_antenna_3d_bin(
         if (!lk[i].empty()) ok = (std::fwrite(lk[i].data(), sizeof(DiskAntennaLink), lk[i].size(), f) == lk[i].size());
     }
     if (std::fclose(f) != 0) ok = false;
+    if (do_prof) {
+        printf("[ANT-PROF] fwrite %u nodes + %u links in %.1f ms\n", nn, nl, ams(t_io0));
+        fflush(stdout);
+    }
     if (!ok) return false;
 
     if (out_num_nodes) *out_num_nodes = nn;

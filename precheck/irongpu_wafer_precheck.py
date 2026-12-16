@@ -154,19 +154,17 @@ def main():
 
         gds_for_checks = stamped_gds if (rc == 0 and os.path.isfile(stamped_gds)) else args.input
 
-        # Stage 5: GPU 4K 3x-SSAA Die-Shot Render
+        # Stage 5 (GPU Render) + Stage EXT (Native C++17 Extract) OVERLAPPED!
+        # GPU is 100% idle during CPU extraction, so 4K 3x-SSAA render runs completely for free!
         ren_cmd = [
             os.path.join(gdir, "irongpu_render"),
             gds_for_checks, render_png,
             "--res", str(args.res), "--ssaa", str(args.ssaa),
             "--mode", args.render_mode, "--top", args.top,
-            "--threads", str(args.threads), "--gpu", "0",
+            "--threads", str(min(4, args.threads)), "--gpu", "0",
         ]
-        rc, dt, out, _ = run_step("5", "GPU 4K 3x-SSAA Render", ren_cmd, env, args.verbose)
-        m_rgpu = re.search(r"GPU Raster\+Composite=([0-9.]+ ms)", out)
-        m_rdim = re.search(r"Resolution\s*:\s*(\d+ x \d+ px)", out)
-        record("5", f"GPU Render ({args.render_mode})", rc == 0, dt,
-               f"{m_rdim.group(1) if m_rdim else '?'} | GPU={m_rgpu.group(1) if m_rgpu else '?'} -> {os.path.basename(render_png)}")
+        t_ren0 = time.perf_counter()
+        p_ren = subprocess.Popen(ren_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         # Stage 6A: Zero-KLayout Native C++17 Full Layer + 3D Antenna Extractor
         ext_cmd = [
@@ -176,6 +174,17 @@ def main():
             "--threads", str(args.threads),
         ]
         rc, dt, out, err = run_step("EXT", "Native Zero-KLayout Extract", ext_cmd, env, args.verbose)
+        ren_out, ren_err = p_ren.communicate()
+        dt_ren = time.perf_counter() - t_ren0
+        if args.verbose and ren_out:
+            print(ren_out.rstrip())
+        if p_ren.returncode != 0 and ren_err:
+            sys.stderr.write(ren_err)
+        m_rgpu = re.search(r"GPU Raster\+Composite=([0-9.]+ ms)", ren_out)
+        m_rdim = re.search(r"Resolution\s*:\s*(\d+ x \d+ px)", ren_out)
+        record("5", f"GPU Render ({args.render_mode})", p_ren.returncode == 0, dt_ren,
+               f"{m_rdim.group(1) if m_rdim else '?'} | GPU={m_rgpu.group(1) if m_rgpu else '?'} (overlapped!) -> {os.path.basename(render_png)}")
+
         m_ex = re.search(r"(\d+) edge layers.*?(\d+) via layers", out)
         record("EXT", "Zero-KLayout Native Extract", rc == 0, dt,
                f"{m_ex.group(1) if m_ex else '?'} edge layers + {m_ex.group(2) if m_ex else '?'} via layers + 3D antenna")
@@ -187,25 +196,33 @@ def main():
             print("  [ABORT] Extraction failed — skipping downstream GPU verification stages.")
             sys.exit(2)
 
-        # Stages 6-7: GPU CMP Density + DCF.1a (7 layers + 400x400um windows)
+        # Stages 6-7 (GPU CMP Density + DCF.1a) + 11-12 (11-Stage GPU 3D Plasma Antenna) OVERLAPPED!
         den_cmd = [os.path.join(gdir, "irongpu_density"), layers_dir, "--wafer-space"]
-        rc, dt, out, _ = run_step("6-7", "GPU CMP Density + DCF.1a", den_cmd, env, args.verbose)
-        m_dgpu = re.search(r"TOTAL GPU DENSITY TIME.*?:\s*([0-9.]+ ms)", out)
-        m_dcf = re.search(r"DCF\.1a \| .*?= (\d+)", out)
-        m_comp = re.search(r"COMP\s*\|\s*Exact Global=\s*([0-9.]+%)", out)
-        record("6-7", "Density (7-Layer + DCF.1a)", rc == 0, dt,
+        ant_cmd = [os.path.join(gdir, "irongpu_antenna_3d"), ant_bin]
+        t_da0 = time.perf_counter()
+        p_den = subprocess.Popen(den_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p_ant = subprocess.Popen(ant_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        den_out, den_err = p_den.communicate()
+        dt_den = time.perf_counter() - t_da0
+        ant_out, ant_err = p_ant.communicate()
+        dt_ant = time.perf_counter() - t_da0
+        if p_den.returncode != 0 and den_err:
+            sys.stderr.write(den_err)
+        if p_ant.returncode != 0 and ant_err:
+            sys.stderr.write(ant_err)
+        m_dgpu = re.search(r"TOTAL GPU DENSITY TIME.*?:\s*([0-9.]+ ms)", den_out)
+        m_dcf = re.search(r"DCF\.1a \| .*?= (\d+)", den_out)
+        m_comp = re.search(r"COMP\s*\|\s*Exact Global=\s*([0-9.]+%)", den_out)
+        record("6-7", "Density (7-Layer + DCF.1a)", p_den.returncode == 0, dt_den,
                f"GPU={m_dgpu.group(1) if m_dgpu else '?'} | COMP={m_comp.group(1) if m_comp else '?'} | DCF.1a={m_dcf.group(1) if m_dcf else '?'}")
 
-        # Stages 11-12: GPU 11-Stage 3D Plasma Antenna
-        ant_cmd = [os.path.join(gdir, "irongpu_antenna_3d"), ant_bin]
-        rc, dt, out, _ = run_step("11-12", "GPU 11-Stage 3D Antenna", ant_cmd, env, args.verbose)
-        m_agpu = (re.search(r"GPU Time\s*:\s*([0-9.]+ ms)", out)
-                  or re.search(r"TOTAL GPU.*?([0-9.]+ ms)", out)
-                  or re.search(r"GPU\s*=\s*([0-9.]+ ms)", out)
-                  or re.search(r"([0-9.]+ ms)\s+GPU", out))
-        m_avio = re.search(r"Total.*?Violations\s*:\s*(\d+)", out, re.I) or re.search(r"vios\s*=\s*(\d+)", out, re.I)
-        record("11-12", "3D Plasma Antenna (11-Stage)", rc == 0, dt,
-               f"GPU={m_agpu.group(1) if m_agpu else '?'} | vios={m_avio.group(1) if m_avio else '0'}")
+        m_agpu = (re.search(r"GPU Time\s*:\s*([0-9.]+ ms)", ant_out)
+                  or re.search(r"TOTAL GPU.*?([0-9.]+ ms)", ant_out)
+                  or re.search(r"GPU\s*=\s*([0-9.]+ ms)", ant_out)
+                  or re.search(r"([0-9.]+ ms)\s+GPU", ant_out))
+        m_avio = re.search(r"Total.*?Violations\s*:\s*(\d+)", ant_out, re.I) or re.search(r"vios\s*=\s*(\d+)", ant_out, re.I)
+        record("11-12", "3D Plasma Antenna (11-Stage)", p_ant.returncode == 0, dt_ant,
+               f"GPU={m_agpu.group(1) if m_agpu else '?'} | vios={m_avio.group(1) if m_avio else '0'} (overlapped!)")
 
         # Stages 13-16: Single-Pass Multi-Deck GPU DRC (Magic 160 Rules + KLayout 486 Rules = 646 Rules, 16-Thread Prefetch!)
         mag_deck = os.path.join(decks_dir, "gf180mcuD_magic.deck")

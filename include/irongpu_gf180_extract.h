@@ -702,10 +702,35 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         Region poly_pl_lv, poly_pl_mv, comp_pl, pl4_lv_vio, pl4_mv_vio, poly_pl5a_mv;
         Region pl6_vio, pl7_lv_vio, pl7_mv_vio, pl9_vio, pl11_vio, pl12_vio;
     };
-    int thr_p2 = std::max(1, nthr / 8);
+    int thr_p2 = std::max(2, nthr / 6);
     auto poly2_fut = std::async(std::launch::async, [&]() -> Poly2Out {
         auto t_p2 = std::chrono::steady_clock::now();
         Poly2Out o;
+        // Run independent Poly2 sub-graphs (PL4, PL2/gates, PL3a/PL6/PL9-12) in parallel!
+        auto f_pl369 = std::async(std::launch::async, [&]() {
+            Region p3a = sub_fast(or_fast(tgate, sub_fast(poly2_drawn, comp, thr_p2), thr_p2), otp_mk, thr_p2);
+            Region p6  = edge::poly_90_corners_in_region(sub_fast(poly2_drawn, ymtp_mk, thr_p2), sub_fast(comp, ymtp_mk, thr_p2), thr_p2);
+            Region p9  = dualgate.empty() ? E : rel_int(rel_int(poly2_drawn, sub_fast(poly2_drawn, mv_mask, thr_p2), thr_p2),
+                                                        and_fast(poly2_drawn, dualgate, thr_p2), thr_p2);
+            Region p11 = v5_xtor.empty() ? E : rel_not_int(v5_xtor, or_fast(dualgate, otp_mk, thr_p2), thr_p2);
+            Region p12 = v5_xtor.empty() ? E : sub_fast(rel_int(rel_int(comp, poly2_drawn, thr_p2), v5_xtor, thr_p2), v5_xtor, thr_p2);
+            return std::make_tuple(std::move(p3a), std::move(p6), std::move(p9), std::move(p11), std::move(p12));
+        });
+        auto f_pl2_mv = std::async(std::launch::async, [&]() {
+            Region ng56 = and_fast(ngate, dualgate, thr_p2);
+            Region pg56 = and_fast(pgate, dualgate, thr_p2);
+            Region g5n  = and_fast(ng56, v5_xtor, thr_p2);
+            Region g5p  = and_fast(pg56, v5_xtor, thr_p2);
+            Region g6n  = sub_fast(ng56, v5_xtor, thr_p2);
+            Region g6p  = sub_fast(pg56, v5_xtor, thr_p2);
+            Region v5n  = edge::gate_len_vio(g5n, comp, um(0.60), thr_p2);
+            Region v5p  = edge::gate_len_vio(g5p, comp, um(0.50), thr_p2);
+            Region v6n  = edge::gate_len_vio(g6n, comp, um(0.70), thr_p2);
+            Region v6p  = edge::gate_len_vio(g6p, comp, um(0.55), thr_p2);
+            return std::make_tuple(std::move(ng56), std::move(pg56), std::move(g5n), std::move(g5p),
+                                   std::move(g6n), std::move(g6p), std::move(v5n), std::move(v5p),
+                                   std::move(v6n), std::move(v6p));
+        });
         o.poly2_lv = rel_not_int(poly2_drawn, mv_mask, thr_p2);
         o.poly2_mv = rel_int(poly2_drawn, mv_mask, thr_p2);
 
@@ -739,19 +764,7 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         o.poly2_pl1a_mv = plfuse.empty() ? E : rel_in(o.poly2_mv, plfuse, thr_p2);
 
         o.gate_lv       = sub_fast(sub_fast(rel_int(tgate, o.poly2_lv, thr_p2), otp_mk, thr_p2), ymtp_mk, thr_p2);
-        o.ngate_56v     = and_fast(ngate, dualgate, thr_p2);
-        o.pgate_56v     = and_fast(pgate, dualgate, thr_p2);
-        o.gate_5v_n     = and_fast(o.ngate_56v, v5_xtor, thr_p2);
-        o.gate_5v_p     = and_fast(o.pgate_56v, v5_xtor, thr_p2);
-        o.gate_6v_n     = sub_fast(o.ngate_56v, v5_xtor, thr_p2);
-        o.gate_6v_p     = sub_fast(o.pgate_56v, v5_xtor, thr_p2);
-        o.pl2_lv_vio    = edge::gate_len_vio(o.gate_lv,   comp, um(0.28), thr_p2);
-        o.pl2_5vn_vio   = edge::gate_len_vio(o.gate_5v_n, comp, um(0.60), thr_p2);
-        o.pl2_5vp_vio   = edge::gate_len_vio(o.gate_5v_p, comp, um(0.50), thr_p2);
-        o.pl2_6vn_vio   = edge::gate_len_vio(o.gate_6v_n, comp, um(0.70), thr_p2);
-        o.pl2_6vp_vio   = edge::gate_len_vio(o.gate_6v_p, comp, um(0.55), thr_p2);
-        o.poly_pl3a     = sub_fast(or_fast(tgate, sub_fast(poly2_drawn, comp, thr_p2), thr_p2), otp_mk, thr_p2);
-        o.pl6_vio       = edge::poly_90_corners_in_region(sub_fast(poly2_drawn, ymtp_mk, thr_p2), sub_fast(comp, ymtp_mk, thr_p2), thr_p2);
+        o.pl2_lv_vio    = edge::gate_len_vio(o.gate_lv, comp, um(0.28), thr_p2);
 
         o.pl7_lv_vio = E; o.pl7_mv_vio = E;
         if (!tgate.empty() && !tgate.all_ortho) {
@@ -769,10 +782,10 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
             o.pl7_lv_vio = check_pl7(nom_g, um(0.30));
             o.pl7_mv_vio = check_pl7(thk_g, um(0.70));
         }
-        o.pl9_vio  = dualgate.empty() ? E : rel_int(rel_int(poly2_drawn, sub_fast(poly2_drawn, mv_mask, thr_p2), thr_p2),
-                                                    and_fast(poly2_drawn, dualgate, thr_p2), thr_p2);
-        o.pl11_vio = v5_xtor.empty() ? E : rel_not_int(v5_xtor, or_fast(dualgate, otp_mk, thr_p2), thr_p2);
-        o.pl12_vio = v5_xtor.empty() ? E : sub_fast(rel_int(rel_int(comp, poly2_drawn, thr_p2), v5_xtor, thr_p2), v5_xtor, thr_p2);
+        std::tie(o.ngate_56v, o.pgate_56v, o.gate_5v_n, o.gate_5v_p,
+                 o.gate_6v_n, o.gate_6v_p, o.pl2_5vn_vio, o.pl2_5vp_vio,
+                 o.pl2_6vn_vio, o.pl2_6vp_vio) = f_pl2_mv.get();
+        std::tie(o.poly_pl3a, o.pl6_vio, o.pl9_vio, o.pl11_vio, o.pl12_vio) = f_pl369.get();
         if (do_prof) { printf("[PROFILE] BG_5c_poly2                : %9.1f ms\n", ms_from(t_p2)); fflush(stdout); }
         return o;
     });
