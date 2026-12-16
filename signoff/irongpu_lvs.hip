@@ -203,7 +203,7 @@ static bool all_true_twins(const Graph& g, const std::vector<uint32_t>& cls) {
 // Exact 3-state Individualization-Refinement verifier (separate device/net buckets; NEVER returns ISO without bijection proof!)
 static IRState ir_search(const Graph& gs, const Graph& gl,
                          std::vector<uint64_t> cs, std::vector<uint64_t> cl,
-                         int depth, int& budget) {
+                         int depth, int& budget, std::vector<uint32_t>* out_bij = nullptr) {
     // Deterministically break true-twin (parallel finger) classes in O(1) without spending backtracking depth!
     uint64_t twin_step = 0;
     for (;;) {
@@ -255,7 +255,11 @@ static IRState ir_search(const Graph& gs, const Graph& gl,
             std::vector<uint32_t> map_s2l(gs.nv);
             for (const auto& kv : ds) map_s2l[kv.second[0]] = dl[kv.first][0];
             for (const auto& kv : ns) map_s2l[kv.second[0]] = nl[kv.first][0];
-            return verify_bijection(gs, gl, map_s2l) ? IR_PROVED_ISO : IR_NON_ISO;
+            if (verify_bijection(gs, gl, map_s2l)) {
+                if (out_bij) *out_bij = std::move(map_s2l);
+                return IR_PROVED_ISO;
+            }
+            return IR_NON_ISO;
         }
 
         if (budget <= 0 || depth >= 32) return IR_INCONCLUSIVE;
@@ -278,7 +282,7 @@ static IRState ir_search(const Graph& gs, const Graph& gl,
             wl_refine_cpu(gl, ncl, 64);
             size_t dd = 0, nd_diff = 0;
             if (!multisets_equal(ncs, ncl, gs.nd, dd, nd_diff)) continue;
-            IRState st = ir_search(gs, gl, ncs, ncl, depth + 1, budget);
+            IRState st = ir_search(gs, gl, ncs, ncl, depth + 1, budget, out_bij);
             if (st == IR_PROVED_ISO) return IR_PROVED_ISO;
             if (st == IR_INCONCLUSIVE) saw_inconclusive = true;
         }
@@ -377,7 +381,8 @@ static IRState solve_ambiguous_subgraph(
     const std::unordered_map<uint64_t, std::vector<uint32_t>>& ds,
     const std::unordered_map<uint64_t, std::vector<uint32_t>>& dl,
     const std::unordered_map<uint64_t, std::vector<uint32_t>>& ns,
-    const std::unordered_map<uint64_t, std::vector<uint32_t>>& nl
+    const std::unordered_map<uint64_t, std::vector<uint32_t>>& nl,
+    std::vector<uint32_t>* out_bij = nullptr
 ) {
     std::vector<uint8_t> keep_s(gs.nv, 0), keep_l(gl.nv, 0);
     uint32_t amb_cnt = 0;
@@ -444,7 +449,11 @@ static IRState solve_ambiguous_subgraph(
     for (uint32_t su = 0; su < sub_s.nv; ++su) {
         if (keep_s[s2o[su]] == 1) map_s2l[s2o[su]] = l2o[sub_map[su]];
     }
-    return verify_bijection(gs, gl, map_s2l) ? IR_PROVED_ISO : IR_NON_ISO;
+    if (verify_bijection(gs, gl, map_s2l)) {
+        if (out_bij) *out_bij = std::move(map_s2l);
+        return IR_PROVED_ISO;
+    }
+    return IR_NON_ISO;
 }
 
 // O(N) true-twin (parallel finger) collapse: works safely at full-chip scale (200K+ vertices)
@@ -452,7 +461,8 @@ static IRState solve_ambiguous_subgraph(
 // IR_NON_ISO if class sizes diverge or bijection fails, or delegates residual <=16k ambiguous subgraph
 // to exact Stage-2 IR!
 static IRState collapse_twins_and_try_bijection(const Graph& gs, const Graph& gl,
-                                                std::vector<uint64_t>& cs, std::vector<uint64_t>& cl) {
+                                                std::vector<uint64_t>& cs, std::vector<uint64_t>& cl,
+                                                std::vector<uint32_t>* out_bij = nullptr) {
     uint64_t twin_step = 0;
     for (int iter = 0; iter < 16; ++iter) {
         std::unordered_map<uint64_t, std::vector<uint32_t>> ds, dl, ns, nl;
@@ -490,9 +500,13 @@ static IRState collapse_twins_and_try_bijection(const Graph& gs, const Graph& gl
                 std::vector<uint32_t> map_s2l(gs.nv);
                 for (const auto& kv : ds) map_s2l[kv.second[0]] = dl[kv.first][0];
                 for (const auto& kv : ns) map_s2l[kv.second[0]] = nl[kv.first][0];
-                return verify_bijection(gs, gl, map_s2l) ? IR_PROVED_ISO : IR_NON_ISO;
+                if (verify_bijection(gs, gl, map_s2l)) {
+                    if (out_bij) *out_bij = std::move(map_s2l);
+                    return IR_PROVED_ISO;
+                }
+                return IR_NON_ISO;
             }
-            return solve_ambiguous_subgraph(gs, gl, cs, cl, ds, dl, ns, nl);
+            return solve_ambiguous_subgraph(gs, gl, cs, cl, ds, dl, ns, nl, out_bij);
         }
         wl_refine_cpu(gs, cs, 16);
         wl_refine_cpu(gl, cl, 16);
@@ -501,8 +515,17 @@ static IRState collapse_twins_and_try_bijection(const Graph& gs, const Graph& gl
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: %s <lvs_graphs.bin> [gpu_id]\n", argv[0]); return 1; }
-    int gpu_id = gpu_select_device((argc > 2) ? atoi(argv[2]) : 0);
+    if (argc < 2) { fprintf(stderr, "Usage: %s <lvs_graphs.bin> [gpu_id] [--emit-cert <file.igcert>]\n", argv[0]); return 1; }
+    int req_gpu = 0;
+    const char* cert_path = nullptr;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--emit-cert") == 0 && i + 1 < argc) {
+            cert_path = argv[++i];
+        } else if (argv[i][0] != '-') {
+            req_gpu = atoi(argv[i]);
+        }
+    }
+    int gpu_id = gpu_select_device(req_gpu);
     (void)gpu_id;
 
     std::ifstream f(argv[1], std::ios::binary);
@@ -535,6 +558,7 @@ int main(int argc, char** argv) {
     size_t un = uniq(std::vector<uint64_t>(c_sch.begin() + g_sch.nd, c_sch.end()));
 
     IRState final_st = IR_NON_ISO;
+    std::vector<uint32_t> proved_bij;
     if (wl_ok) {
         if (ud == g_sch.nd && un == g_sch.nn) {
             std::unordered_map<uint64_t, uint32_t> lay_dev, lay_net;
@@ -544,16 +568,34 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> map_s2l(g_sch.nv);
             for (uint32_t u = 0; u < g_sch.nd; ++u) map_s2l[u] = lay_dev[c_sch[u]];
             for (uint32_t u = g_sch.nd; u < g_sch.nv; ++u) map_s2l[u] = lay_net[c_sch[u]];
-            final_st = verify_bijection(g_sch, g_lay, map_s2l) ? IR_PROVED_ISO : IR_NON_ISO;
+            if (verify_bijection(g_sch, g_lay, map_s2l)) {
+                proved_bij = std::move(map_s2l);
+                final_st = IR_PROVED_ISO;
+            } else {
+                final_st = IR_NON_ISO;
+            }
         } else {
             // Run O(N) true-twin (parallel finger) collapse at ANY graph scale first!
-            final_st = collapse_twins_and_try_bijection(g_sch, g_lay, c_sch, c_lay);
+            final_st = collapse_twins_and_try_bijection(g_sch, g_lay, c_sch, c_lay, &proved_bij);
             if (final_st == IR_INCONCLUSIVE && g_sch.nv <= 50000) {
                 int budget = 512;
-                final_st = ir_search(g_sch, g_lay, c_sch, c_lay, 0, budget);
+                final_st = ir_search(g_sch, g_lay, c_sch, c_lay, 0, budget, &proved_bij);
             }
         }
         if (final_st == IR_NON_ISO) dev_diff = std::max<size_t>(dev_diff, 1);
+    }
+
+    if (cert_path && final_st == IR_PROVED_ISO && proved_bij.size() == g_sch.nv) {
+        std::ofstream cf(cert_path, std::ios::binary);
+        if (cf.is_open()) {
+            cf.write("IGCERT01", 8);
+            cf.write((const char*)&g_sch.nd, 4);
+            cf.write((const char*)&g_sch.nn, 4);
+            cf.write((const char*)proved_bij.data(), (size_t)g_sch.nv * 4);
+            cf.close();
+            printf("  Proof Certificate:    %s (%u devices + %u nets = %u mapped vertices)\n",
+                   cert_path, g_sch.nd, g_sch.nn, g_sch.nv);
+        }
     }
 
     const char* verdict = (final_st == IR_PROVED_ISO)
