@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""
+IronGPU-Buffer: Apply GPU Steiner Buffer Trees & Repeaters directly into OpenROAD ODB
+=====================================================================================
+Reads `plan.igbo` emitted by `build/irongpu_buffer` and inserts all physical
+`gf180mcu_fd_sc_mcu7t5v0__buf_{4,8,12}` cells + sub-nets directly into an
+OpenROAD `.odb` at their exact GPU-computed Steiner coordinates!
+
+Usage:
+    openroad -python -exit extractors/apply_buffer_to_odb.py \
+        <in.odb> <design.igbf.json> <plan.igbo> <out_buffered.odb>
+"""
+
+import argparse
+import json
+import struct
+import time
+import odb
+
+BUF_MASTERS = [
+    "gf180mcu_fd_sc_mcu7t5v0__buf_4",
+    "gf180mcu_fd_sc_mcu7t5v0__buf_8",
+    "gf180mcu_fd_sc_mcu7t5v0__buf_12",
+]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("odb_in")
+    ap.add_argument("meta_json")
+    ap.add_argument("plan_igbo")
+    ap.add_argument("odb_out")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    meta = json.load(open(args.meta_json))
+    dbu = float(meta["dbu"])
+    net_names = meta["net_names"]
+    sink_off = meta["sink_off"]
+    sinks_meta = meta["sinks"]
+
+    with open(args.plan_igbo, "rb") as f:
+        magic = f.read(8)
+        assert magic == b"IGBO0001", f"Bad IGBO magic: {magic}"
+        n_nets, n_sinks, n_bufs = struct.unpack("<3I", f.read(12))
+        bufs = [struct.unpack("<IiffI", f.read(20)) for _ in range(n_bufs)]
+        sparent = list(struct.unpack(f"<{n_sinks}i", f.read(4 * n_sinks))) if n_sinks else []
+
+    db = odb.dbDatabase.create()
+    odb.read_db(db, args.odb_in)
+    block = db.getChip().getBlock()
+
+    masters = {}
+    for lib in db.getLibs():
+        for m in lib.getMasters():
+            if m.getName() in BUF_MASTERS:
+                masters[m.getName()] = m
+    buf_m = [masters[nm] for nm in BUF_MASTERS]
+
+    # Step 1: Create all new buffer dbInsts and their output dbNets!
+    buf_insts = [None] * n_bufs
+    buf_out_nets = [None] * n_bufs
+    for bid, (ni, parent_b, bx, by, dcls) in enumerate(bufs):
+        m = buf_m[min(2, dcls)]
+        inst = odb.dbInst_create(block, m, f"igbuf_{ni}_{bid}")
+        inst.setOrient("R0")
+        inst.setLocation(int(round(bx * dbu)), int(round(by * dbu)))
+        inst.setPlacementStatus("PLACED")
+        out_net = odb.dbNet_create(block, f"igbuf_net_{ni}_{bid}")
+        inst.findITerm("Z").connect(out_net)
+        buf_insts[bid] = inst
+        buf_out_nets[bid] = out_net
+
+    # Step 2: Wire each buffer's input pin `I` to its parent (either original net or parent buffer's out_net)
+    orig_nets = [block.findNet(nm) for nm in net_names]
+    for bid, (ni, parent_b, bx, by, dcls) in enumerate(bufs):
+        pnet = orig_nets[ni] if parent_b < 0 else buf_out_nets[parent_b]
+        buf_insts[bid].findITerm("I").connect(pnet)
+
+    # Step 3: Reconnect every reassigned sink pin to its leaf buffer's output net!
+    reconnected = 0
+    for sidx, pbuf in enumerate(sparent):
+        if pbuf < 0:
+            continue
+        iname, pname = sinks_meta[sidx]
+        inst = block.findInst(iname)
+        if inst is None:
+            continue
+        it = inst.findITerm(pname)
+        if it is None:
+            continue
+        it.disconnect()
+        it.connect(buf_out_nets[pbuf])
+        reconnected += 1
+
+    odb.write_db(db, args.odb_out)
+    print(
+        f"[IronGPU-Buffer Apply] Inserted {n_bufs} physical Steiner buffers, "
+        f"reconnected {reconnected}/{n_sinks} sinks in {time.time() - t0:.2f}s -> {args.odb_out}"
+    )
+
+
+if __name__ == "__main__":
+    main()
