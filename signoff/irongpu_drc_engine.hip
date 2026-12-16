@@ -69,6 +69,8 @@ struct GpuEdgeLayer {
     std::vector<uint32_t> h_ce;
     uint32_t n_edges = 0, n_polys = 0, n_hole_loops = 0;
     int32_t dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+    int32_t ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
+    int32_t max_pw = 0, max_ph = 0;
     int32_t gx = 0, gy = 0, cell_nm = 4000;
     Edge* d_edges = nullptr;
     uint32_t* d_off = nullptr;
@@ -274,7 +276,8 @@ __device__ __forceinline__ bool point_in_region_f(
     const uint32_t* __restrict__ cell_off,
     const uint32_t* __restrict__ cell_edges,
     int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm,
-    int64_t filter_poly = -1
+    int64_t filter_poly = -1,
+    int64_t max_pw = 0
 ) {
     // Perturb Y slightly away from exact integers so horizontal rays never graze integer vertices!
     double py_ray = py + 1.13e-3;
@@ -282,11 +285,15 @@ __device__ __forceinline__ bool point_in_region_f(
     int32_t cx_start = gpu_floor_div((int64_t)floor(px) - ox, cell_nm);
     if (cy_mid < 0 || cy_mid >= gy || cx_start >= gx) return false;
     if (cx_start < 0) cx_start = 0;
+    // Exact bounded-width ray stop: any polygon containing (px, py) has right boundary at x <= px + max_pw!
+    int32_t cx_end = (max_pw > 0)
+        ? min(gx - 1, gpu_floor_div((int64_t)floor(px) + max_pw + 1 - ox, cell_nm))
+        : (gx - 1);
 
     bool found = false, best_up = false;
     double best_x = 1e30;
 
-    for (int32_t cx = cx_start; cx < gx; ++cx) {
+    for (int32_t cx = cx_start; cx <= cx_end; ++cx) {
         size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
         uint32_t s = cell_off[cid], e = cell_off[cid + 1];
         for (uint32_t k = s; k < e; ++k) {
@@ -313,9 +320,10 @@ __device__ __forceinline__ bool point_in_region(
     const Edge* __restrict__ edges,
     const uint32_t* __restrict__ cell_off,
     const uint32_t* __restrict__ cell_edges,
-    int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm
+    int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm,
+    int64_t max_pw = 0
 ) {
-    return point_in_region_f(px, (double)py_i + 0.5, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, -1);
+    return point_in_region_f(px, (double)py_i + 0.5, edges, cell_off, cell_edges, gx, gy, ox, oy, cell_nm, -1, max_pw);
 }
 
 // ============================================================================
@@ -1046,18 +1054,22 @@ __global__ void k_forbidden_overlap(
     const Edge* __restrict__ edges_b,
     const uint32_t* __restrict__ off_b, const uint32_t* __restrict__ ce_b,
     int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm,
+    int32_t b_max_pw, int skip_cross,
     uint32_t* __restrict__ out_vios
 ) {
     uint32_t ei = blockIdx.x * blockDim.x + threadIdx.x;
     if (ei >= na) return;
     Edge a = edges_a[ei];
-    double mx; int64_t my_i;
-    edge_inward_mid(a, mx, my_i);
-
-    if (point_in_region(mx, my_i, edges_b, off_b, ce_b, gx, gy, ox, oy, cell_nm)) {
-        atomicAdd(out_vios, 1u);
-        return;
+    // Exact 1-edge-per-polygon deep containment check (edges_a is grouped by poly_id; any crossing is caught below!)
+    if (ei == 0 || edges_a[ei - 1].poly_id != a.poly_id) {
+        double mx; int64_t my_i;
+        edge_inward_mid(a, mx, my_i);
+        if (point_in_region(mx, my_i, edges_b, off_b, ce_b, gx, gy, ox, oy, cell_nm, (int64_t)b_max_pw)) {
+            atomicAdd(out_vios, 1u);
+            return;
+        }
     }
+    if (skip_cross) return;
     int64_t ax0 = min(a.x0, a.x1), ax1 = max(a.x0, a.x1);
     int64_t ay0 = min(a.y0, a.y1), ay1 = max(a.y0, a.y1);
     int32_t cx0 = max(0, gpu_floor_div(ax0 - ox, cell_nm));
@@ -1521,24 +1533,27 @@ __global__ void k_max_width_grid(
     const PolyBBox* __restrict__ pbbox, const Edge* __restrict__ edges,
     const uint32_t* __restrict__ cell_off, const uint32_t* __restrict__ cell_edges,
     int32_t gx, int32_t gy, int32_t ox, int32_t oy, int32_t cell_nm,
-    int32_t nx_pts, int32_t ny_pts, int32_t step_nm,
-    int32_t max_w_nm, int linf_mode, uint32_t* __restrict__ out_vios
+    int32_t g_ox, int32_t g_oy, int32_t nx_pts, int32_t ny_pts, int32_t step_nm,
+    int32_t max_pw, int32_t max_w_nm, int linf_mode, uint32_t* __restrict__ out_vios
 ) {
     int32_t ix = (int32_t)(blockIdx.x * blockDim.x + threadIdx.x);
     int32_t iy = (int32_t)(blockIdx.y * blockDim.y + threadIdx.y);
     if (ix >= nx_pts || iy >= ny_pts) return;
     if (atomicAdd(out_vios, 0u) > 0u) return;
-    double px = (double)ox + ((double)ix + 0.5) * (double)step_nm;
-    double py = (double)oy + ((double)iy + 0.5) * (double)step_nm;
+    double px = (double)g_ox + ((double)ix + 0.5) * (double)step_nm;
+    double py = (double)g_oy + ((double)iy + 0.5) * (double)step_nm;
     double py_f = py + 1.13e-3;
     int32_t cy_mid = gpu_floor_div((int64_t)floor(py_f) - oy, cell_nm);
     int32_t cx_start = gpu_floor_div((int64_t)floor(px) - ox, cell_nm);
     if (cy_mid < 0 || cy_mid >= gy || cx_start >= gx) return;
     if (cx_start < 0) cx_start = 0;
+    int32_t cx_end = (max_pw > 0)
+        ? min(gx - 1, gpu_floor_div((int64_t)floor(px) + (int64_t)max_pw + 1 - ox, cell_nm))
+        : (gx - 1);
     bool found = false, best_up = false;
     uint32_t hit_poly = 0;
     double best_dx = 1e30;
-    for (int32_t cx = cx_start; cx < gx; ++cx) {
+    for (int32_t cx = cx_start; cx <= cx_end; ++cx) {
         size_t cid = (size_t)cy_mid * (size_t)gx + (size_t)cx;
         for (uint32_t k = cell_off[cid]; k < cell_off[cid + 1]; ++k) {
             Edge ed = edges[cell_edges[k]];
@@ -2343,6 +2358,17 @@ static void load_edge_layer_cpu(GpuEdgeLayer& L, const std::string& dir, const s
             in_hole = false;
         }
     }
+    L.ax0 = INT32_MAX; L.ay0 = INT32_MAX; L.ax1 = INT32_MIN; L.ay1 = INT32_MIN;
+    L.max_pw = 0; L.max_ph = 0;
+    for (uint32_t p = 0; p < L.n_polys; ++p) {
+        const PolyBBox& pb = L.h_pbbox[p];
+        if (pb.x0 <= pb.x1 && pb.y0 <= pb.y1) {
+            L.ax0 = std::min(L.ax0, pb.x0); L.ay0 = std::min(L.ay0, pb.y0);
+            L.ax1 = std::max(L.ax1, pb.x1); L.ay1 = std::max(L.ay1, pb.y1);
+            L.max_pw = std::max(L.max_pw, pb.x1 - pb.x0);
+            L.max_ph = std::max(L.max_ph, pb.y1 - pb.y0);
+        }
+    }
     L.h_poly_net.assign(L.n_polys, 0u);
     for (uint32_t i = 0; i < L.n_edges; ++i) {
         uint32_t nid = (uint32_t)(L.h_edges[i].flags >> 1);
@@ -2784,11 +2810,11 @@ int main(int argc, char** argv) {
                     // beyond the separation search halo (e.g. dummy shape deep inside a wide keepout).
                     hipLaunchKernelGGL(k_forbidden_overlap, dim3((A->n_edges + 255) / 256), dim3(256), 0, 0,
                                        A->d_edges, A->n_edges, B->d_edges, B->d_off, B->d_ce,
-                                       B->gx, B->gy, B->dx0, B->dy0, B->cell_nm, d_vios);
+                                       B->gx, B->gy, B->dx0, B->dy0, B->cell_nm, B->max_pw, 0, d_vios);
                     HIP_CHECK_LAUNCH();
                     hipLaunchKernelGGL(k_forbidden_overlap, dim3((B->n_edges + 255) / 256), dim3(256), 0, 0,
                                        B->d_edges, B->n_edges, A->d_edges, A->d_off, A->d_ce,
-                                       A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, d_vios);
+                                       A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, A->max_pw, 1, d_vios);
                     HIP_CHECK_LAUNCH();
                 }
                 HIP_CHECK(hipDeviceSynchronize());
@@ -2828,14 +2854,14 @@ int main(int argc, char** argv) {
             if (A->n_edges > 0 && B->n_edges > 0) {
                 HIP_CHECK(hipMemset(d_vios, 0, 4));
                 auto t0 = std::chrono::high_resolution_clock::now();
-                // Symmetric: check A inside/crossing B AND B inside/crossing A!
+                // Symmetric: check A inside/crossing B AND B deep-inside A (skip_cross=1 on pass 2 since A x B crossings are symmetric!)
                 hipLaunchKernelGGL(k_forbidden_overlap, dim3((A->n_edges + 255) / 256), dim3(256), 0, 0,
                                    A->d_edges, A->n_edges, B->d_edges, B->d_off, B->d_ce,
-                                   B->gx, B->gy, B->dx0, B->dy0, B->cell_nm, d_vios);
+                                   B->gx, B->gy, B->dx0, B->dy0, B->cell_nm, B->max_pw, 0, d_vios);
                 HIP_CHECK_LAUNCH();
                 hipLaunchKernelGGL(k_forbidden_overlap, dim3((B->n_edges + 255) / 256), dim3(256), 0, 0,
                                    B->d_edges, B->n_edges, A->d_edges, A->d_off, A->d_ce,
-                                   A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, d_vios);
+                                   A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, A->max_pw, 1, d_vios);
                 HIP_CHECK_LAUNCH();
                 HIP_CHECK(hipDeviceSynchronize());
                 ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -2866,7 +2892,7 @@ int main(int argc, char** argv) {
             auto* A = load_edge_layer(ecache, dir, R.layer_a, io_corrupt);
             if (!A) { skipped++; skipped_ids.push_back(R.id + "(" + R.layer_a + ")"); continue; }
             executed++;
-            if (A->n_edges > 0 && A->n_polys > 0) {
+            if (A->n_edges > 0 && A->n_polys > 0 && A->max_pw > R.p1 && A->max_ph > R.p1) {
                 HIP_CHECK(hipMemset(d_vios, 0, 4));
                 auto t0 = std::chrono::high_resolution_clock::now();
                 hipLaunchKernelGGL(k_max_width_edges, dim3((A->n_edges + 255) / 256), dim3(256), 0, 0,
@@ -2874,12 +2900,16 @@ int main(int argc, char** argv) {
                                    A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, (int32_t)R.p1, (int)R.p2, d_vios);
                 HIP_CHECK_LAUNCH();
                 int32_t step_nm = std::max<int32_t>(2500, (int32_t)(R.p1 / 6));
-                int32_t nx_pts = std::max<int32_t>(1, (int32_t)(((int64_t)A->dx1 - A->dx0 + step_nm - 1) / step_nm));
-                int32_t ny_pts = std::max<int32_t>(1, (int32_t)(((int64_t)A->dy1 - A->dy0 + step_nm - 1) / step_nm));
+                int32_t g_ox = (A->ax0 <= A->ax1) ? A->ax0 : A->dx0;
+                int32_t g_oy = (A->ay0 <= A->ay1) ? A->ay0 : A->dy0;
+                int32_t g_x1 = (A->ax0 <= A->ax1) ? A->ax1 : A->dx1;
+                int32_t g_y1 = (A->ay0 <= A->ay1) ? A->ay1 : A->dy1;
+                int32_t nx_pts = std::max<int32_t>(1, (int32_t)(((int64_t)g_x1 - g_ox + step_nm - 1) / step_nm));
+                int32_t ny_pts = std::max<int32_t>(1, (int32_t)(((int64_t)g_y1 - g_oy + step_nm - 1) / step_nm));
                 hipLaunchKernelGGL(k_max_width_grid, dim3((nx_pts + 15) / 16, (ny_pts + 15) / 16), dim3(16, 16), 0, 0,
                                    A->d_pbbox, A->d_edges, A->d_off, A->d_ce,
-                                   A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, nx_pts, ny_pts, step_nm,
-                                   (int32_t)R.p1, (int)R.p2, d_vios);
+                                   A->gx, A->gy, A->dx0, A->dy0, A->cell_nm, g_ox, g_oy, nx_pts, ny_pts, step_nm,
+                                   A->max_pw, (int32_t)R.p1, (int)R.p2, d_vios);
                 HIP_CHECK_LAUNCH();
                 HIP_CHECK(hipDeviceSynchronize());
                 ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
