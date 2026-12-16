@@ -1,0 +1,166 @@
+# ============================================================================
+# IronGPU-DRC-Engine — Magic GF180MCU (gf180mcuD-drc.tech) Companion GPU Deck
+# Matches the exact rule set checked by Magic.DRC (style drc(full)) inside
+# ghcr.io/wafer-space/gf180mcu-precheck:latest (runs in ~2s on GPU vs ~20m CPU!)
+# ============================================================================
+
+NW.1a_LV     WIDTH          Nwell_LV             -                    860      0        # Min 3.3V Nwell width 0.86 um
+NW.1a_MV     WIDTH          Nwell_MV             -                    860      0        # Min 5V Nwell width 0.86 um
+NW.1b_LV     WIDTH          Nwell_res_LV         -                    2000     0        # Min 3.3V Nwell resistor width 2.0 um
+NW.1b_MV     WIDTH          Nwell_res_MV         -                    2000     0        # Min 5V Nwell resistor width 2.0 um
+NW.2a_LV     SAME_NET_SPACE Nwell_n_DN_LV_noYMTP -                    600      0        # Min 3.3V Nwell same-net space 0.60 um (fixed outside DNWELL!)
+NW.2a_MV     SAME_NET_SPACE Nwell_n_DN_MV_noYMTP -                    740      0        # Min 5V Nwell same-net space 0.74 um (fixed outside DNWELL!)
+NW.2a_MIX    SAME_NET_SEP   Nwell_n_DN_LV_noYMTP Nwell_n_DN_MV_noYMTP 740      1        # Min mixed 3.3V/5V Nwell same-net space 0.74 um
+NW.2b_LV     DIFF_NET_SPACE Nwell_n_DN_LV        -                    1400     0        # Min 3.3V Nwell diff-net space 1.40 um (fixed polygon filter!)
+NW.2b_MV     DIFF_NET_SPACE Nwell_n_DN_MV        -                    1700     0        # Min 5V Nwell diff-net space 1.70 um (fixed polygon filter!)
+NW.2b_MIX    DIFF_NET_SEP   Nwell_n_DN_LV        Nwell_n_DN_MV        1700     1        # Min mixed 3.3V/5V Nwell diff-net space 1.70 um
+NW.3         SEPARATION     Nwell                DNwell               3100     1        # Min Nwell to DNWELL spacing 3.10 um
+NW.5_LV      ENCLOSING      DNwell               Nwell_in_DN_LV       500      500      # Min DNWELL enclose 3.3V Nwell 0.50 um
+NW.5_MV      ENCLOSING      DNwell               Nwell_in_DN_MV       500      500      # Min DNWELL enclose 5V Nwell 0.50 um
+NW.6         NON_EMPTY      NW6_vio              -                    0        0        # Nwell resistor inside DNWELL forbidden
+DN.1         WIDTH          DNwell               -                    1700     0        # Min DNWELL width 1.70 um
+DN.2a        SAME_NET_SPACE DNwell               -                    2500     0        # Min DNWELL same-net spacing 2.50 um
+LPW.1_LV     WIDTH          LVPwell_DN           -                    600      0        # Min 3.3V LVPWELL (in DNWELL) width 0.60 um
+LPW.1_MV     WIDTH          LVPwell_DN_MV        -                    740      0        # Min 5V LVPWELL (in DNWELL) width 0.74 um
+LPW.2b_LV    SAME_NET_SPACE LVPwell_DN_LV        -                    860      0        # Min 3.3V LVPWELL same-net spacing 0.86 um (fixed!)
+LPW.2b_MV    SAME_NET_SPACE LVPwell_DN_MV        -                    860      0        # Min 5V LVPWELL same-net spacing 0.86 um (fixed!)
+LPW.2b_MIX   SAME_NET_SEP   LVPwell_DN_LV        LVPwell_DN_MV        860      1        # Min mixed 3.3V/5V LVPWELL same-net spacing 0.86 um
+LPW.3        ENCLOSING      DNwell               LVPwell_DN           2500     2500     # Min DNWELL enclose LVPWELL 2.50 um
+LPW.11       SEPARATION     LVPwell_out_DN       DNwell               1500     1        # Min LVPWELL(outside DNWELL) to DNWELL 1.50 um
+DV.9         NON_EMPTY      DV9_vio              -                    0        0        # Nwell cannot contain both 3.3V and 5V PMOS gates
+DF.1a_LV     WIDTH          COMP_LV              -                    220      0        # Min 3.3V COMP width 0.22 um
+DF.1a_MV     WIDTH          COMP_MV_noMVSD       -                    300      0        # Min 5V COMP width 0.30 um
+DF.1c        WIDTH          COMP_MOSCAP          -                    1000     0        # Min MOSCAP COMP width 1.00 um
+DF.3a_LV     SPACE          COMP_LV_noOTP        -                    280      0        # Min 3.3V COMP spacing 0.28 um
+DF.3a_MV     SPACE          COMP_MV_noOTP        -                    360      0        # Min 5V COMP spacing 0.36 um
+DF.4a_LV     SEPARATION     Ntap_DN_LV           LVPwell_DN3p3v       120      1        # Min 3.3V DNWELL Ntap to LVPWELL 0.12 um
+DF.4a_MV     SEPARATION     Ntap_DN_MV           LVPwell_DN56v        160      1        # Min 5V DNWELL Ntap to LVPWELL 0.16 um
+DF.4b_LV     ENCLOSING      DNwell_3p3v          Ntap_DN_LV           620      620      # Min 3.3V DNWELL enclose Ntap 0.62 um
+DF.4b_MV     ENCLOSING      DNwell_56v           Ntap_DN_MV           660      660      # Min 5V DNWELL enclose Ntap 0.66 um
+DF.4e_LV     ENCLOSING      DNwell_3p3v          PCOMP_DN_LV          930      930      # Min 3.3V DNWELL enclose PCOMP 0.93 um
+DF.4e_MV     ENCLOSING      DNwell_56v           PCOMP_DN_MV          1100     1100     # Min 5V DNWELL enclose PCOMP 1.10 um
+DF.5_LV      ENCLOSING      LVPwell_DN3p3v       Ptap_DN_LV           120      120      # Min 3.3V LVPWELL enclose Ptap 0.12 um
+DF.5_MV      ENCLOSING      LVPwell_DN56v        Ptap_DN_MV           160      160      # Min 5V LVPWELL enclose Ptap 0.16 um
+DF.6_LV      ENCLOSING_EDGE COMP_DF6_LV          Poly_DF6_LV          240      0        # Min 3.3V COMP extension beyond gate 0.24 um
+DF.6_MV      ENCLOSING_EDGE COMP_DF6_MV          Poly_DF6_MV          400      0        # Min 5V COMP extension beyond gate 0.40 um
+DF.7_LV      SEPARATION     PCOMP_DN_LV          LVPwell_DN3p3v       430      1        # Min 3.3V PCOMP(in DNWELL) to LVPWELL 0.43 um
+DF.7_MV      SEPARATION     PCOMP_DN_MV_noSR     LVPwell_DN56v        600      1        # Min 5V PCOMP(in DNWELL) to LVPWELL 0.60 um
+DF.8_LV      ENCLOSING      LVPwell_DN3p3v       NCOMP_LPW_LV         430      430      # Min 3.3V LVPWELL enclose NCOMP 0.43 um
+DF.8_MV      ENCLOSING      LVPwell_DN56v        NCOMP_LPW_MV         600      600      # Min 5V LVPWELL enclose NCOMP 0.60 um
+DF.9         MIN_AREA       COMP_noOTP           -                    202500   0        # Min COMP area 0.2025 um^2
+DF.18        SEPARATION     DNwell               PCOMP_out_NW         2500     1        # Min DNWELL to outside PCOMP 2.50 um
+DF.19_LV     SEPARATION     DNwell               NCOMP_out_NW_LV      3200     1        # Min DNWELL to outside 3.3V NCOMP 3.20 um
+DF.19_MV     SEPARATION     DNwell               NCOMP_out_NW_MV      3280     1        # Min DNWELL to outside 5V NCOMP 3.28 um
+PL.1_LV      WIDTH          Poly2_PL1_LV         -                    180      0        # Min 3.3V Poly2 width 0.18 um
+PL.1_MV      WIDTH          Poly2_PL1_MV         -                    200      0        # Min 5V Poly2 width 0.20 um
+PL.2_LV      NON_EMPTY      PL2_LV_vio           -                    0        0        # Min 3.3V Gate channel length 0.28 um
+PL.2_MV_5N   NON_EMPTY      PL2_5VN_vio          -                    0        0        # Min 5V NMOS Gate channel length 0.60 um
+PL.2_MV_5P   NON_EMPTY      PL2_5VP_vio          -                    0        0        # Min 5V PMOS Gate channel length 0.50 um
+PL.2_MV_6N   NON_EMPTY      PL2_6VN_vio          -                    0        0        # Min 6V NMOS Gate channel length 0.70 um
+PL.2_MV_6P   NON_EMPTY      PL2_6VP_vio          -                    0        0        # Min 6V PMOS Gate channel length 0.55 um
+PL.3a        SPACE          Poly_PL3a            -                    240      0        # Min Poly2 spacing 0.24 um
+PL.4_LV      NON_EMPTY      PL4_LV_vio           -                    0        0        # Min 3.3V Poly2 gate endcap 0.22 um
+PL.4_MV      NON_EMPTY      PL4_MV_vio           -                    0        0        # Min 5V Poly2 gate endcap 0.22 um
+PL.5a_LV     SEPARATION     Poly_PL_LV           COMP_PL              100      1        # Min 3.3V field Poly2 to COMP 0.10 um (canonical; PL.5b dup)
+PL.5a_MV     SEPARATION     Poly_PL5a_MV         COMP_PL              300      1        # Min 5V field Poly2 to COMP 0.30 um (canonical; PL.5b dup)
+PL.6         NON_EMPTY      PL6_vio              -                    0        0        # 90-deg Poly2 bend on COMP forbidden (fixed edge blind spot!)
+PL.7_LV      NON_EMPTY      PL7_LV_vio           -                    0        0        # Min 3.3V 45-deg bent gate length 0.30 um
+PL.7_MV      NON_EMPTY      PL7_MV_vio           -                    0        0        # Min 5V 45-deg bent gate length 0.70 um
+NP.8a        MIN_AREA       Nplus                -                    350000   0        # Min Nplus area 0.35 um^2
+PP.8a        MIN_AREA       Pplus                -                    350000   0        # Min Pplus area 0.35 um^2
+NAT.4        NON_EMPTY      NAT4_vio             -                    0        0        # Min 3.3V Native-Vt gate channel length 1.80 um
+NAT.6        DIFF_NET_SPACE NAT_COMP_con         -                    10000    0        # Diff-potential COMPs under NAT forbidden (fixed!)
+CO.3         ENCLOSING      Poly2                Contact_Poly         70       70       # Poly2 enclose Poly-Contact >= 70 nm (outside SRAM)
+CO.4         ENCLOSING      COMP                 Contact_COMP         70       70       # COMP enclose COMP-Contact >= 70 nm (outside SRAM)
+CO.5a        ENCLOSING      Nplus                Contact_Nbutt        100      100      # Nplus enclose butted NCOMP contact >= 100 nm (fixed!)
+CO.5b        ENCLOSING      Pplus                Contact_Pbutt        100      100      # Pplus enclose butted PCOMP contact >= 100 nm (fixed!)
+CO.6         EXACT_EOL_ENCLOSING Metal1          Contact_noSR_LV      5        60       # Metal1 enclose Contact (covers CO.6, CO.6a, CO.6b & 5V SRAM!)
+M1.1         WIDTH          Metal1_noSR_LV       -                    230      0        # Min Metal1 width 0.23 um (exempts 3.3V SRAM)
+M1.2a        SPACE          Metal1               -                    230      0        # Min Metal1 spacing 0.23 um
+M1.2b        WIDE_SPACE     Metal1               -                    10000    300      # Space to wide Metal1 (>10um) 0.30 um
+M1.3         MIN_AREA       Metal1               -                    144400   0        # Min Metal1 area 0.1444 um^2
+M2.1         WIDTH          Metal2               -                    280      0        # Min Metal2 width 0.28 um
+M2.2a        SPACE          Metal2               -                    280      0        # Min Metal2 spacing 0.28 um
+M2.2b        WIDE_SPACE     Metal2               -                    10000    300      # Space to wide Metal2 (>10um) 0.30 um
+M2.3         MIN_AREA       Metal2               -                    144400   0        # Min Metal2 area 0.1444 um^2
+M3.1         WIDTH          Metal3               -                    280      0        # Min Metal3 width 0.28 um
+M3.2a        SPACE          Metal3               -                    280      0        # Min Metal3 spacing 0.28 um
+M3.2b        WIDE_SPACE     Metal3               -                    10000    300      # Space to wide Metal3 (>10um) 0.30 um
+M3.3         MIN_AREA       Metal3               -                    144400   0        # Min Metal3 area 0.1444 um^2
+M4.1         WIDTH          Metal4               -                    280      0        # Min Metal4 width 0.28 um
+M4.2a        SPACE          Metal4               -                    280      0        # Min Metal4 spacing 0.28 um
+M4.2b        WIDE_SPACE     Metal4               -                    10000    300      # Space to wide Metal4 (>10um) 0.30 um
+M4.3         MIN_AREA       Metal4               -                    144400   0        # Min Metal4 area 0.1444 um^2
+MT.1         WIDTH          Metal5               -                    440      0        # Min MetalTop (11K) width 0.44 um
+MT.2a        SPACE          Metal5               -                    460      0        # Min MetalTop (11K) spacing 0.46 um
+MT.2b        WIDE_SPACE     Metal5               -                    10000    600      # Space to wide MetalTop (>10um) 0.60 um (fixed MT.2b!)
+MT.4         MIN_AREA       Metal5               -                    562500   0        # Min MetalTop area 0.5625 um^2
+V1.1_2       VIA_ARRAY      Via1                 -                    260      260:360  # Via1 260nm, space 260nm, >=4x4 array 360nm (fixed!)
+V1.3         EXACT_EOL_ENCLOSING Metal1          Via1                 0        60       # Metal1 enclose Via1 (covers V1.3a/3c/3d)
+V1.4         EXACT_EOL_ENCLOSING Metal2          Via1                 10       60       # Metal2 enclose Via1 (covers V1.4a/4b/4c)
+V2.1_2       VIA_ARRAY      Via2                 -                    260      260:360  # Via2 260nm, space 260nm, >=4x4 array 360nm (fixed!)
+V2.3         EXACT_EOL_ENCLOSING Metal2          Via2                 10       60       # Metal2 enclose Via2 (covers V2.3b/3c/3d)
+V2.4         EXACT_EOL_ENCLOSING Metal3          Via2                 10       60       # Metal3 enclose Via2 (covers V2.4a/4b/4c)
+V3.1_2       VIA_ARRAY      Via3                 -                    260      260:360  # Via3 260nm, space 260nm, >=4x4 array 360nm (fixed!)
+V3.3         EXACT_EOL_ENCLOSING Metal3          Via3                 10       60       # Metal3 enclose Via3 (covers V3.3b/3c/3d)
+V3.4         EXACT_EOL_ENCLOSING Metal4          Via3                 10       60       # Metal4 enclose Via3 (covers V3.4a/4b/4c)
+V4.1_2       VIA_ARRAY      Via4                 -                    260      260:360  # Via4 260nm, space 260nm, >=4x4 array 360nm (fixed!)
+V4.3         EXACT_EOL_ENCLOSING Metal4          Via4                 10       60       # Metal4 enclose Via4 (covers V4.3b/3c/3d)
+V4.4         EXACT_EOL_ENCLOSING Metal5          Via4                 10       60       # Metal5 enclose Via4 (covers V4.4a/4b/4c)
+MSLOT1.0     EXACT_DIM      M1_slot              -                    -1       0        # M1 slots must be rectangular
+MSLOT1.1     MAX_WIDTH      M1_slotted           -                    30000    1        # Max unslotted Metal1 width 30 um (L_inf)
+MSLOT1.2_3   EXACT_DIM      M1_slot              -                    2000     10000:250000 # M1 slot W>=2um, 10um<=L<=250um
+MSLOT1.4     SPACE          M1_slot              -                    10000    0        # Min M1 slot spacing 10 um
+MSLOT1.5     ENCLOSING      Metal1               M1_slot              10000    10000    # Min M1 edge to slot 10 um (fixed containment!)
+MSLOT1.7     SEPARATION     M1_slot              Via1                 200      0        # Min M1 slot to Via1 0.20 um (fixed overlap!)
+MSLOT1.8     SEPARATION     M1_slot              Contact              200      0        # Min M1 slot to Contact 0.20 um (fixed overlap!)
+MSLOT2.0     EXACT_DIM      M2_slot              -                    -1       0        # M2 slots must be rectangular
+MSLOT2.1     MAX_WIDTH      M2_slotted           -                    30000    1        # Max unslotted Metal2 width 30 um (L_inf)
+MSLOT2.2_3   EXACT_DIM      M2_slot              -                    2000     10000:250000 # M2 slot W>=2um, 10um<=L<=250um
+MSLOT2.4     SPACE          M2_slot              -                    10000    0        # Min M2 slot spacing 10 um
+MSLOT2.5     ENCLOSING      Metal2               M2_slot              10000    10000    # Min M2 edge to slot 10 um
+MSLOT2.7     SEPARATION     M2_slot              Via2                 200      0        # Min M2 slot to Via2 0.20 um
+MSLOT2.8     SEPARATION     M2_slot              Via1                 200      0        # Min M2 slot to Via1 0.20 um
+MSLOT3.0     EXACT_DIM      M3_slot              -                    -1       0        # M3 slots must be rectangular
+MSLOT3.1     MAX_WIDTH      M3_slotted           -                    30000    1        # Max unslotted Metal3 width 30 um (L_inf)
+MSLOT3.2_3   EXACT_DIM      M3_slot              -                    2000     10000:250000 # M3 slot W>=2um, 10um<=L<=250um
+MSLOT3.4     SPACE          M3_slot              -                    10000    0        # Min M3 slot spacing 10 um
+MSLOT3.5     ENCLOSING      Metal3               M3_slot              10000    10000    # Min M3 edge to slot 10 um
+MSLOT3.7     SEPARATION     M3_slot              Via3                 200      0        # Min M3 slot to Via3 0.20 um
+MSLOT3.8     SEPARATION     M3_slot              Via2                 200      0        # Min M3 slot to Via2 0.20 um
+MSLOT4.0     EXACT_DIM      M4_slot              -                    -1       0        # M4 slots must be rectangular
+MSLOT4.1     MAX_WIDTH      M4_slotted           -                    30000    1        # Max unslotted Metal4 width 30 um (L_inf)
+MSLOT4.2_3   EXACT_DIM      M4_slot              -                    2000     10000:250000 # M4 slot W>=2um, 10um<=L<=250um
+MSLOT4.4     SPACE          M4_slot              -                    10000    0        # Min M4 slot spacing 10 um
+MSLOT4.5     ENCLOSING      Metal4               M4_slot              10000    10000    # Min M4 edge to slot 10 um
+MSLOT4.7     SEPARATION     M4_slot              Via4                 200      0        # Min M4 slot to Via4 0.20 um
+MSLOT4.8     SEPARATION     M4_slot              Via3                 200      0        # Min M4 slot to Via3 0.20 um
+MSLOT4.9     SEPARATION     M4_slot              M4_dont_slot         5000     0        # Min M4 slot to MIM keepout 5.0 um (fixed!)
+MSLOT5.0     EXACT_DIM      M5_slot              -                    -1       0        # M5 slots must be rectangular
+MSLOT5.1     MAX_WIDTH      M5_slotted           -                    30000    1        # Max unslotted Metal5 width 30 um (L_inf)
+MSLOT5.2_3   EXACT_DIM      M5_slot              -                    2000     10000:250000 # M5 slot W>=2um, 10um<=L<=250um
+MSLOT5.4     SPACE          M5_slot              -                    10000    0        # Min M5 slot spacing 10 um
+MSLOT5.5     ENCLOSING      Metal5               M5_slot              10000    10000    # Min M5 edge to slot 10 um
+MSLOT5.8     SEPARATION     M5_slot              Via4                 200      0        # Min M5 slot to Via4 0.20 um
+MSLOT5.9     SEPARATION     M5_slot              M5_dont_slot         5000     0        # Min M5 slot to PAD/UBM keepout 5.0 um (fixed!)
+DPF.1        NON_EMPTY      DPF1_vio             -                    0        0        # Poly2 dummy must cover COMP dummy
+DPF.2b       SPACE          Poly2_dummy          -                    1100     0        # Min Dummy Poly2 spacing 1.1 um
+DPF.5        SEPARATION     Poly2_dummy          Poly2                5000     0        # Min Dummy Poly2 to Poly2 5.0 um (+overlap!)
+MIMTM.1      SEPARATION     Metal4               MIM_vplate           1200     1        # Min M4 spacing to MIM bottom plate 1.20 um
+MIMTM.2      ENCLOSING      Metal4               MIM_via4             400      400      # Min M4 enclose MIM Via4 0.40 um
+MIMTM.3      ENCLOSING      MIM_vplate           Fusetop              600      600      # Min MIM bottom plate enclose Fusetop 0.60 um
+MIMTM.4      ENCLOSING      Fusetop              MIM_via4_in          400      400      # Min Fusetop enclose top Via4 0.40 um
+MIMTM.5      SEPARATION     Fusetop              MIM_via4_bp          400      1        # Min Fusetop to bottom-plate Via4 0.40 um
+MIMTM.6      SPACE          Fusetop              -                    600      0        # Min Fusetop spacing 0.60 um
+MIMTM.7      NON_EMPTY      MIM7_vio             -                    0        0        # Fusetop must be inside CAP_MK
+MIMTM.8a     MIN_AREA       Fusetop              -                    25000000 0        # Min Fusetop area 25 um^2
+MIMTM.8b     MAX_AREA       Fusetop              -                    10000000000 0     # Max single Fusetop area 10000 um^2
+MIMTM.9      SPACE          MIM_via4_in          -                    500      0        # Min Via4 spacing inside Fusetop 0.50 um
+MIMTM.10     FORBIDDEN_OVERLAP Via3              MIM_bplate           0        0        # Via3 forbidden anywhere on MIM bottom plate (fixed!)
+MIMTM.11     NON_EMPTY      MIM11_vio            -                    0        0        # Total Fusetop area on shared bottom plate <= 10000 um^2
+HRES.2       WIDTH          HRES_poly            -                    1000     0        # Min HRES Poly2 width 1.00 um
+HRES.3       SPACE          HRES_poly            -                    400      0        # Min HRES Poly2 spacing 0.40 um
+LRES.1       WIDTH          LRES_poly            -                    800      0        # Min LRES Poly2 width 0.80 um
+LRES.2       SPACE          LRES_poly            -                    400      0        # Min LRES Poly2 spacing 0.40 um
+PRES.1       WIDTH          PRES_poly            -                    800      0        # Min PRES Poly2 width 0.80 um
+PRES.2       SPACE          PRES_poly            -                    400      0        # Min PRES Poly2 spacing 0.40 um

@@ -51,7 +51,7 @@ else
 endif
 
 SIGNOFF_SRCS := $(wildcard signoff/*.hip)
-SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract
+SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract $(BUILD)/irongpu_gds_id
 
 SECURITY_SRCS := $(wildcard security/*.hip)
 SECURITY_BINS := $(patsubst security/%.hip,$(BUILD)/%,$(SECURITY_SRCS))
@@ -92,6 +92,12 @@ test: all
 CXX ?= c++
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(wildcard include/*.h) | $(BUILD)
 	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
+
+$(BUILD)/irongpu_gds_id: signoff/irongpu_gds_id.cpp | $(BUILD)
+	$(CXX) -O3 -std=c++17 $< -o $@
+
+$(BUILD)/irongpu_render: signoff/irongpu_render.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) $< -lz -o $@
 
 $(BUILD)/%: signoff/%.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
