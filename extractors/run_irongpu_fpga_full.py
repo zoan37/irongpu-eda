@@ -359,6 +359,11 @@ def main(ctx):
         wt = str(ctx.getWireType(w))
         if (not ctx.checkWireAvail(w)) or ("CLK" in wt) or w.endswith("/VCC") or w.endswith("/VSS"):
             blocked[wid] = 1
+        elif "/LT" in w:
+            for p_up in ctx.getPipsUphill(w):
+                if not ctx.checkPipAvail(p_up):
+                    blocked[wid] = 1
+                    break
     # Reserve all GOWIN_VCC / GOWIN_GND sink pin wires so signal nets never route through them!
     for nname, _ in const_nets:
         for u in ctx.nets[nname].users:
