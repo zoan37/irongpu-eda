@@ -70,11 +70,18 @@ def main():
         d_iterm.disconnect()
         cur_net = orig_net
         for step, cid in enumerate(cids):
-            inst = odb.dbInst_create(block, dm[cid], f"ighold_{fi}_{step}")
+            sfx = 0
+            iname = f"ighold_{fi}_{step}"
+            nname = f"ighold_net_{fi}_{step}"
+            while block.findInst(iname) is not None or block.findNet(nname) is not None:
+                sfx += 1
+                iname = f"ighold_{fi}_{step}_p{sfx}"
+                nname = f"ighold_net_{fi}_{step}_p{sfx}"
+            inst = odb.dbInst_create(block, dm[cid], iname)
             inst.setOrient("R0")
             inst.setLocation(int(round(fx * dbu)), int(round(fy * dbu)))
             inst.setPlacementStatus("PLACED")
-            nxt_net = odb.dbNet_create(block, f"ighold_net_{fi}_{step}")
+            nxt_net = odb.dbNet_create(block, nname)
             inst.findITerm("I").connect(cur_net)
             inst.findITerm("Z").connect(nxt_net)
             cur_net = nxt_net
