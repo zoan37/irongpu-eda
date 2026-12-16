@@ -1,0 +1,107 @@
+name: IronGPU-EDA CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  native-cpu-engines-and-parity:
+    name: Native C++ Extractor & GDS ID Stamper (g++ -O3 + Parity Suite)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make python3 zlib1g-dev
+
+      - name: Build native C++17 engines (irongpu_extract, irongpu_gds_id)
+        run: |
+          mkdir -p build
+          g++ -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude signoff/irongpu_extract.cpp -o build/irongpu_extract
+          g++ -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter signoff/irongpu_gds_id.cpp -o build/irongpu_gds_id
+          ls -lh build/irongpu_extract build/irongpu_gds_id
+
+      - name: Verify Python syntax & CLI help across precheck, extractors, and tests
+        run: |
+          python3 -m py_compile precheck/irongpu_wafer_precheck.py tests/test_diff_equiv.py tests/test_klayout_parity.py
+          ./build/irongpu_gds_id --help || true
+          ./build/irongpu_extract --help || true
+
+      - name: Run native GDSII ID Stamper, CoB & Extractor end-to-end self-test
+        run: |
+          python3 - << 'PY'
+          import os, struct, subprocess, tempfile
+
+          def rec(code, payload=b""):
+              return struct.pack(">HH", 4 + len(payload), code) + payload
+
+          def make_rect_gds(path):
+              # Minimal valid GF180MCU GDSII with PR_bndry (0/0) + Metal1 (34/0) + COMP (22/0)
+              def box(layer, dtype, x0, y0, x1, y1):
+                  pts = struct.pack(">10i", x0, y0, x1, y0, x1, y1, x0, y1, x0, y0)
+                  return (rec(0x0800) + rec(0x0D02, struct.pack(">H", layer))
+                          + rec(0x0E02, struct.pack(">H", dtype))
+                          + rec(0x1003, pts) + rec(0x1100))
+              # 1x1 slot dimensions in 5 nm DBU: 3932 um x 5122 um -> 786400 x 1024400 DBU
+              # Real8 for 5e-3 (user units = 5e-3 um) and 5e-9 (meters)
+              units = bytes.fromhex("3E147AE147AE147B3915798EE2308C3A")
+              libname = b"TESTLIB\x00"
+              cname = b"chip_top"
+              body = (
+                  rec(0x0002, struct.pack(">H", 600))
+                  + rec(0x0102, struct.pack(">12H", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0))
+                  + rec(0x0206, libname)
+                  + rec(0x0305, units)
+                  + rec(0x0502, struct.pack(">12H", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0))
+                  + rec(0x0606, cname)
+                  + box(0, 0, 0, 0, 786400, 1024400)
+                  + box(22, 0, 100000, 100000, 120000, 120000)
+                  + box(34, 0, 100000, 100000, 120000, 120000)
+                  + rec(0x0700)
+                  + rec(0x0400)
+              )
+              with open(path, "wb") as f:
+                  f.write(body)
+
+          with tempfile.TemporaryDirectory() as td:
+              in_gds = os.path.join(td, "in.gds")
+              out_gds = os.path.join(td, "stamped.gds")
+              ext_dir = os.path.join(td, "ext")
+              make_rect_gds(in_gds)
+
+              # 1a. Verify --cob fail-closed rejects GDS missing required CoB ID/marker cells
+              rcob = subprocess.run([
+                  "./build/irongpu_gds_id",
+                  in_gds, out_gds,
+                  "--top", "chip_top",
+                  "--id", "1A2B3C4D", "--cob"
+              ], capture_output=True, text=True)
+              assert rcob.returncode != 0, "Expected --cob fail-closed rejection on empty GDS!"
+
+              # 1b. Stamp wafer.space QR + Shuttle/Project ID + 245um Marker cleanly
+              r = subprocess.run([
+                  "./build/irongpu_gds_id",
+                  in_gds, out_gds,
+                  "--top", "chip_top",
+                  "--id", "1A2B3C4D"
+              ], capture_output=True, text=True, check=True)
+              print(r.stdout)
+              assert os.path.exists(out_gds) and os.path.getsize(out_gds) > os.path.getsize(in_gds)
+
+              # 2. Extract GF180MCU layers + 3D Antenna binary from the stamped GDS
+              r2 = subprocess.run([
+                  "./build/irongpu_extract", out_gds, ext_dir,
+                  "--top", "chip_top",
+                  "--antenna3d", os.path.join(ext_dir, "antenna3d.bin")
+              ], capture_output=True, text=True, check=True)
+              print(r2.stdout)
+              assert os.path.exists(os.path.join(ext_dir, "Metal1_edges.bin"))
+              assert os.path.exists(os.path.join(ext_dir, "COMP_edges.bin"))
+              assert os.path.exists(os.path.join(ext_dir, "antenna3d.bin"))
+              print("ALL CI NATIVE SELF-TESTS PASSED!")
+          PY

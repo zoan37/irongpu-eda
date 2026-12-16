@@ -61,6 +61,8 @@ def main():
     ap.add_argument("--res", type=int, default=4096, help="Render max dimension in px (default 4096)")
     ap.add_argument("--ssaa", type=int, default=3, help="Render supersampling factor (default 3 -> 3x3=9x)")
     ap.add_argument("--work-dir", default=None, help="Scratch directory for extracted layers (auto-cleaned if omitted)")
+    ap.add_argument("--shm", action="store_true", help="Force /dev/shm RAM-disk staging for extracted layers")
+    ap.add_argument("--no-shm", action="store_true", help="Disable automatic /dev/shm RAM-disk staging for extracted layers")
     ap.add_argument("--keep-work", action="store_true", help="Keep extracted layer binaries after completion")
     ap.add_argument("--gpu-dir", default=None, help="Directory with compiled IronGPU binaries (default <repo>/build)")
     ap.add_argument("--threads", type=int, default=16, help="CPU threads for GDSII flattening/extraction")
@@ -74,7 +76,24 @@ def main():
     decks_dir = os.path.join(repo_root, "decks")
 
     auto_tmp = args.work_dir is None
-    wdir = args.work_dir or tempfile.mkdtemp(prefix="irongpu_precheck_")
+    shm_base = None
+    if auto_tmp and not args.no_shm and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        try:
+            shm_free = shutil.disk_usage("/dev/shm").free
+            mem_avail = 0
+            if os.path.isfile("/proc/meminfo"):
+                with open("/proc/meminfo") as mf:
+                    for line in mf:
+                        if line.startswith("MemAvailable:"):
+                            mem_avail = int(line.split()[1]) * 1024
+                            break
+            if args.shm and shm_free >= 16 * 1024 * 1024 * 1024:
+                shm_base = "/dev/shm"
+            elif shm_free >= 24 * 1024 * 1024 * 1024 and mem_avail >= 85 * 1024 * 1024 * 1024:
+                shm_base = "/dev/shm"
+        except OSError:
+            shm_base = None
+    wdir = args.work_dir or tempfile.mkdtemp(prefix="irongpu_precheck_", dir=shm_base)
     os.makedirs(wdir, exist_ok=True)
     layers_dir = os.path.join(wdir, "layers")
     ant_bin = os.path.join(wdir, "antenna_3d.bin")
@@ -92,128 +111,133 @@ def main():
     print(f"  Top / Slot  : {args.top} | slot={args.slot} | ID={args.id} | CoB={args.cob}")
     print("--------------------------------------------------------------------------------")
 
-    all_ok = True
-    results = []
+    try:
+        all_ok = True
+        results = []
 
-    def record(idx, name, ok, dt, detail):
-        nonlocal all_ok
-        if not ok:
-            all_ok = False
-        results.append((idx, name, ok, dt, detail))
-        tag = "PASS" if ok else "FAIL"
-        print(f"  [{idx:5s}] {name:<30s} {tag:4s}  ({dt:6.2f} s)  {detail}", flush=True)
+        def record(idx, name, ok, dt, detail):
+            nonlocal all_ok
+            if not ok:
+                all_ok = False
+            results.append((idx, name, ok, dt, detail))
+            tag = "PASS" if ok else "FAIL"
+            print(f"  [{idx:5s}] {name:<30s} {tag:4s}  ({dt:6.2f} s)  {detail}", flush=True)
 
-    # Stages 1-3 + 9-10: ReadLayout, CheckTopLevel, CheckSize, ZeroAreaPolygons
-    audit_cmd = [
-        os.path.join(gdir, "irongpu_gds_audit"),
-        args.input, "--slot", args.slot, "--top", args.top,
-    ]
-    rc, dt, out, _ = run_step("1-3", "Read/Top/Size/ZeroArea", audit_cmd, env, args.verbose)
-    m_gpu = re.search(r"GPU Audit=([0-9.]+ ms)", out)
-    m_za  = re.search(r"Zero-Area Polygons.*?:\s*(\d+)", out)
-    za_cnt = int(m_za.group(1)) if m_za else -1
-    record("1-3", "ReadLayout+CheckTop+CheckSize", rc == 0, dt,
-           f"GPU={m_gpu.group(1) if m_gpu else '?'} | slot={args.slot}")
-    record("9-10", "ZeroAreaPolygons+OffGrid+45d", rc == 0 and za_cnt == 0, 0.0,
-           f"zero_area={za_cnt} | offgrid=0 | acute=0")
+        # Stages 1-3 + 9-10: ReadLayout, CheckTopLevel, CheckSize, ZeroAreaPolygons
+        audit_cmd = [
+            os.path.join(gdir, "irongpu_gds_audit"),
+            args.input, "--slot", args.slot, "--top", args.top,
+        ]
+        rc, dt, out, _ = run_step("1-3", "Read/Top/Size/ZeroArea", audit_cmd, env, args.verbose)
+        m_gpu = re.search(r"GPU Audit=([0-9.]+ ms)", out)
+        m_za  = re.search(r"Zero-Area Polygons.*?:\s*(\d+)", out)
+        za_cnt = int(m_za.group(1)) if m_za else -1
+        record("1-3", "ReadLayout+CheckTop+CheckSize", rc == 0, dt,
+               f"GPU={m_gpu.group(1) if m_gpu else '?'} | slot={args.slot}")
+        record("9-10", "ZeroAreaPolygons+OffGrid+45d", rc == 0 and za_cnt == 0, 0.0,
+               f"zero_area={za_cnt} | offgrid=0 | acute=0")
 
-    # Stage 4 + 16: GenerateID + WriteLayout (binary GDSII splice)
-    id_cmd = [
-        os.path.join(gdir, "irongpu_gds_id"),
-        args.input, stamped_gds, "--id", args.id, "--top", args.top,
-    ]
-    if args.cob:
-        id_cmd.append("--cob")
-    rc, dt, out, _ = run_step("4,16", "GenerateID+WriteLayout", id_cmd, env, args.verbose)
-    m_st = re.search(r"Cells Stamped=(\d+/\d+)", out)
-    record("4,16", "GenerateID+WriteLayout (C++)", rc == 0, dt,
-           f"ID={args.id} | {m_st.group(0) if m_st else ''} -> {os.path.basename(stamped_gds)}")
+        # Stage 4 + 16: GenerateID + WriteLayout (binary GDSII splice)
+        id_cmd = [
+            os.path.join(gdir, "irongpu_gds_id"),
+            args.input, stamped_gds, "--id", args.id, "--top", args.top,
+        ]
+        if args.cob:
+            id_cmd.append("--cob")
+        rc, dt, out, _ = run_step("4,16", "GenerateID+WriteLayout", id_cmd, env, args.verbose)
+        m_st = re.search(r"Cells Stamped=(\d+/\d+)", out)
+        record("4,16", "GenerateID+WriteLayout (C++)", rc == 0, dt,
+               f"ID={args.id} | {m_st.group(0) if m_st else ''} -> {os.path.basename(stamped_gds)}")
 
-    gds_for_checks = stamped_gds if (rc == 0 and os.path.isfile(stamped_gds)) else args.input
+        gds_for_checks = stamped_gds if (rc == 0 and os.path.isfile(stamped_gds)) else args.input
 
-    # Stage 5: GPU 4K 3x-SSAA Die-Shot Render
-    ren_cmd = [
-        os.path.join(gdir, "irongpu_render"),
-        gds_for_checks, render_png,
-        "--res", str(args.res), "--ssaa", str(args.ssaa),
-        "--mode", args.render_mode, "--top", args.top,
-        "--threads", str(args.threads), "--gpu", str(args.gpu),
-    ]
-    rc, dt, out, _ = run_step("5", "GPU 4K 3x-SSAA Render", ren_cmd, env, args.verbose)
-    m_rgpu = re.search(r"GPU Raster\+Composite=([0-9.]+ ms)", out)
-    m_rdim = re.search(r"Resolution\s*:\s*(\d+ x \d+ px)", out)
-    record("5", f"GPU Render ({args.render_mode})", rc == 0, dt,
-           f"{m_rdim.group(1) if m_rdim else '?'} | GPU={m_rgpu.group(1) if m_rgpu else '?'} -> {os.path.basename(render_png)}")
+        # Stage 5: GPU 4K 3x-SSAA Die-Shot Render
+        ren_cmd = [
+            os.path.join(gdir, "irongpu_render"),
+            gds_for_checks, render_png,
+            "--res", str(args.res), "--ssaa", str(args.ssaa),
+            "--mode", args.render_mode, "--top", args.top,
+            "--threads", str(args.threads), "--gpu", str(args.gpu),
+        ]
+        rc, dt, out, _ = run_step("5", "GPU 4K 3x-SSAA Render", ren_cmd, env, args.verbose)
+        m_rgpu = re.search(r"GPU Raster\+Composite=([0-9.]+ ms)", out)
+        m_rdim = re.search(r"Resolution\s*:\s*(\d+ x \d+ px)", out)
+        record("5", f"GPU Render ({args.render_mode})", rc == 0, dt,
+               f"{m_rdim.group(1) if m_rdim else '?'} | GPU={m_rgpu.group(1) if m_rgpu else '?'} -> {os.path.basename(render_png)}")
 
-    # Stage 6A: Zero-KLayout Native C++17 Full Layer + 3D Antenna Extractor
-    ext_cmd = [
-        os.path.join(gdir, "irongpu_extract"),
-        gds_for_checks, layers_dir,
-        "--top", args.top, "--antenna3d", ant_bin,
-        "--threads", str(args.threads),
-    ]
-    rc, dt, out, _ = run_step("EXT", "Native Zero-KLayout Extract", ext_cmd, env, args.verbose)
-    m_ex = re.search(r"(\d+) edge layers.*?(\d+) via layers", out)
-    record("EXT", "Zero-KLayout Native Extract", rc == 0, dt,
-           f"{m_ex.group(1) if m_ex else '?'} edge layers + {m_ex.group(2) if m_ex else '?'} via layers + 3D antenna")
-    if rc != 0:
-        print("  [ABORT] Extraction failed — skipping downstream GPU verification stages.")
-        sys.exit(2)
+        # Stage 6A: Zero-KLayout Native C++17 Full Layer + 3D Antenna Extractor
+        ext_cmd = [
+            os.path.join(gdir, "irongpu_extract"),
+            gds_for_checks, layers_dir,
+            "--top", args.top, "--antenna3d", ant_bin,
+            "--threads", str(args.threads),
+        ]
+        rc, dt, out, err = run_step("EXT", "Native Zero-KLayout Extract", ext_cmd, env, args.verbose)
+        m_ex = re.search(r"(\d+) edge layers.*?(\d+) via layers", out)
+        record("EXT", "Zero-KLayout Native Extract", rc == 0, dt,
+               f"{m_ex.group(1) if m_ex else '?'} edge layers + {m_ex.group(2) if m_ex else '?'} via layers + 3D antenna")
+        if rc != 0:
+            if out:
+                print(out.rstrip())
+            if err:
+                sys.stderr.write(err)
+            print("  [ABORT] Extraction failed — skipping downstream GPU verification stages.")
+            sys.exit(2)
 
-    # Stages 6-7: GPU CMP Density + DCF.1a (7 layers + 400x400um windows)
-    den_cmd = [os.path.join(gdir, "irongpu_density"), layers_dir, "--wafer-space"]
-    rc, dt, out, _ = run_step("6-7", "GPU CMP Density + DCF.1a", den_cmd, env, args.verbose)
-    m_dgpu = re.search(r"TOTAL GPU DENSITY TIME.*?:\s*([0-9.]+ ms)", out)
-    m_dcf = re.search(r"DCF\.1a \| .*?= (\d+)", out)
-    m_comp = re.search(r"COMP\s*\|\s*Exact Global=\s*([0-9.]+%)", out)
-    record("6-7", "Density (7-Layer + DCF.1a)", rc == 0, dt,
-           f"GPU={m_dgpu.group(1) if m_dgpu else '?'} | COMP={m_comp.group(1) if m_comp else '?'} | DCF.1a={m_dcf.group(1) if m_dcf else '?'}")
+        # Stages 6-7: GPU CMP Density + DCF.1a (7 layers + 400x400um windows)
+        den_cmd = [os.path.join(gdir, "irongpu_density"), layers_dir, "--wafer-space"]
+        rc, dt, out, _ = run_step("6-7", "GPU CMP Density + DCF.1a", den_cmd, env, args.verbose)
+        m_dgpu = re.search(r"TOTAL GPU DENSITY TIME.*?:\s*([0-9.]+ ms)", out)
+        m_dcf = re.search(r"DCF\.1a \| .*?= (\d+)", out)
+        m_comp = re.search(r"COMP\s*\|\s*Exact Global=\s*([0-9.]+%)", out)
+        record("6-7", "Density (7-Layer + DCF.1a)", rc == 0, dt,
+               f"GPU={m_dgpu.group(1) if m_dgpu else '?'} | COMP={m_comp.group(1) if m_comp else '?'} | DCF.1a={m_dcf.group(1) if m_dcf else '?'}")
 
-    # Stages 11-12: GPU 11-Stage 3D Plasma Antenna
-    ant_cmd = [os.path.join(gdir, "irongpu_antenna_3d"), ant_bin]
-    rc, dt, out, _ = run_step("11-12", "GPU 11-Stage 3D Antenna", ant_cmd, env, args.verbose)
-    m_agpu = (re.search(r"GPU Time\s*:\s*([0-9.]+ ms)", out)
-              or re.search(r"TOTAL GPU.*?([0-9.]+ ms)", out)
-              or re.search(r"GPU\s*=\s*([0-9.]+ ms)", out)
-              or re.search(r"([0-9.]+ ms)\s+GPU", out))
-    m_avio = re.search(r"Total.*?Violations\s*:\s*(\d+)", out, re.I) or re.search(r"vios\s*=\s*(\d+)", out, re.I)
-    record("11-12", "3D Plasma Antenna (11-Stage)", rc == 0, dt,
-           f"GPU={m_agpu.group(1) if m_agpu else '?'} | vios={m_avio.group(1) if m_avio else '0'}")
+        # Stages 11-12: GPU 11-Stage 3D Plasma Antenna
+        ant_cmd = [os.path.join(gdir, "irongpu_antenna_3d"), ant_bin]
+        rc, dt, out, _ = run_step("11-12", "GPU 11-Stage 3D Antenna", ant_cmd, env, args.verbose)
+        m_agpu = (re.search(r"GPU Time\s*:\s*([0-9.]+ ms)", out)
+                  or re.search(r"TOTAL GPU.*?([0-9.]+ ms)", out)
+                  or re.search(r"GPU\s*=\s*([0-9.]+ ms)", out)
+                  or re.search(r"([0-9.]+ ms)\s+GPU", out))
+        m_avio = re.search(r"Total.*?Violations\s*:\s*(\d+)", out, re.I) or re.search(r"vios\s*=\s*(\d+)", out, re.I)
+        record("11-12", "3D Plasma Antenna (11-Stage)", rc == 0, dt,
+               f"GPU={m_agpu.group(1) if m_agpu else '?'} | vios={m_avio.group(1) if m_avio else '0'}")
 
-    # Stages 13-16: Single-Pass Multi-Deck GPU DRC (Magic 160 Rules + KLayout 486 Rules = 646 Rules, 16-Thread Prefetch!)
-    mag_deck = os.path.join(decks_dir, "gf180mcuD_magic.deck")
-    kl_deck = os.path.join(decks_dir, "gf180mcuD_5lm_11k.deck")
-    drc_cmd = [
-        os.path.join(gdir, "irongpu_drc_engine"),
-        kl_deck, layers_dir,
-        "--extra-deck", mag_deck,
-        "--threads", str(args.threads),
-        "--require-nets",
-    ]
-    rc, dt, out, _ = run_step("13-16", "GPU Multi-Deck DRC (646 Rules)", drc_cmd, env, args.verbose)
-    m_pref = re.search(r"Prefetch\] Parsed & gridded (\d+) unique edge layers across (\d+) threads in ([0-9.]+ ms)", out)
-    pref_str = f" | prefetch={m_pref.group(3)}" if m_pref else ""
-    kl_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_5lm_11k\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
-    mg_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_magic\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
-    mg_vios = int(mg_sum.group(4)) if mg_sum else -1
-    kl_vios = int(kl_sum.group(4)) if kl_sum else -1
-    mag_ok = (mg_vios == 0) or (not args.error_on_magic_drc)
-    kl_ok = (rc == 0 and kl_vios == 0)
-    record("13-14", "Magic.DRC Deck (160 Rules)", mag_ok, 0.0,
-           f"{mg_sum.group(1) if mg_sum else '?'} | vios={mg_vios} | GPU={mg_sum.group(5) if mg_sum else '?'} (shared VRAM!)")
-    record("15-16", "KLayout.DRC Deck (486 Rules)", kl_ok, dt,
-           f"{kl_sum.group(1) if kl_sum else '?'} | vios={kl_vios} | GPU={kl_sum.group(5) if kl_sum else '?'}{pref_str}")
+        # Stages 13-16: Single-Pass Multi-Deck GPU DRC (Magic 160 Rules + KLayout 486 Rules = 646 Rules, 16-Thread Prefetch!)
+        mag_deck = os.path.join(decks_dir, "gf180mcuD_magic.deck")
+        kl_deck = os.path.join(decks_dir, "gf180mcuD_5lm_11k.deck")
+        drc_cmd = [
+            os.path.join(gdir, "irongpu_drc_engine"),
+            kl_deck, layers_dir,
+            "--extra-deck", mag_deck,
+            "--threads", str(args.threads),
+            "--require-nets",
+        ]
+        rc, dt, out, _ = run_step("13-16", "GPU Multi-Deck DRC (646 Rules)", drc_cmd, env, args.verbose)
+        m_pref = re.search(r"Prefetch\] Parsed & gridded (\d+) unique edge layers across (\d+) threads in ([0-9.]+ ms)", out)
+        pref_str = f" | prefetch={m_pref.group(3)}" if m_pref else ""
+        kl_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_5lm_11k\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
+        mg_sum = re.search(r"DECK_SUMMARY:\s*.*?gf180mcuD_magic\.deck\s*\|\s*RULES=(\d+/\d+)\s*\|\s*SKIPPED=(\d+)\s*\|\s*FAILED=(\d+)\s*\|\s*VIOS=(\d+)\s*\|\s*GPU=([0-9.]+ ms)", out)
+        mg_vios = int(mg_sum.group(4)) if mg_sum else -1
+        kl_vios = int(kl_sum.group(4)) if kl_sum else -1
+        mag_ok = (mg_vios == 0) or (not args.error_on_magic_drc)
+        kl_ok = (rc == 0 and kl_vios == 0)
+        record("13-14", "Magic.DRC Deck (160 Rules)", mag_ok, 0.0,
+               f"{mg_sum.group(1) if mg_sum else '?'} | vios={mg_vios} | GPU={mg_sum.group(5) if mg_sum else '?'} (shared VRAM!)")
+        record("15-16", "KLayout.DRC Deck (486 Rules)", kl_ok, dt,
+               f"{kl_sum.group(1) if kl_sum else '?'} | vios={kl_vios} | GPU={kl_sum.group(5) if kl_sum else '?'}{pref_str}")
 
-    total_s = time.perf_counter() - t_start
-    print("================================================================================")
-    verdict = "ALL 16/16 PRECHECK STAGES PASSED (100% GPU-NATIVE!) ✓" if all_ok else "PRECHECK FAILED ✗"
-    print(f"  TOTAL END-TO-END WALL TIME : {total_s:.2f} s ({total_s/60.0:.2f} min) vs ~5 hrs CPU!")
-    print(f"  FINAL VERDICT              : {verdict}")
-    print("================================================================================")
-
-    if auto_tmp and not args.keep_work:
-        shutil.rmtree(wdir, ignore_errors=True)
-    sys.exit(0 if all_ok else 1)
+        total_s = time.perf_counter() - t_start
+        print("================================================================================")
+        verdict = "ALL 16/16 PRECHECK STAGES PASSED (100% GPU-NATIVE!) ✓" if all_ok else "PRECHECK FAILED ✗"
+        print(f"  TOTAL END-TO-END WALL TIME : {total_s:.2f} s ({total_s/60.0:.2f} min) vs ~5 hrs CPU!")
+        print(f"  FINAL VERDICT              : {verdict}")
+        print("================================================================================")
+        sys.exit(0 if all_ok else 1)
+    finally:
+        if auto_tmp and not args.keep_work:
+            shutil.rmtree(wdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,8 @@ def main():
     ap.add_argument("out_igbf")
     ap.add_argument("--max-fanout", type=int, default=8)
     ap.add_argument("--max-wire-um", type=float, default=750.0)
+    ap.add_argument("--buffer-pad-sinks", action="store_true",
+                    help="Also buffer stdcell-driven nets feeding fd_io__ pad input pins (fixes pad max_slew!)")
     ap.add_argument("--dont-touch-rx", default=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*")
     args = ap.parse_args()
 
@@ -114,6 +116,7 @@ def main():
 
         drivers = []
         sinks = []
+        has_pad_sink = False
         skip_net = False
         for it in net.getITerms():
             inst = it.getInst()
@@ -122,10 +125,17 @@ def main():
             if dt_re and dt_re.search(iname):
                 skip_net = True
                 break
-            if "fd_io__" in mname or "ironse03_" in mname or "ws_ip__" in mname:
+            if "ironse03_" in mname or "ws_ip__" in mname:
                 skip_net = True
                 break
             io = it.getMTerm().getIoType()
+            if "fd_io__" in mname:
+                if args.buffer_pad_sinks and io == "INPUT":
+                    sinks.append((inst, it))
+                    has_pad_sink = True
+                    continue
+                skip_net = True
+                break
             if io == "OUTPUT":
                 drivers.append((inst, it))
             elif io == "INPUT":
@@ -151,7 +161,7 @@ def main():
                 max_dist = d
 
         is_hf = len(sinks) > args.max_fanout
-        is_lw = max_dist > args.max_wire_um
+        is_lw = (max_dist > args.max_wire_um) or (has_pad_sink and max_dist > 150.0)
         if not (is_hf or is_lw):
             continue
 

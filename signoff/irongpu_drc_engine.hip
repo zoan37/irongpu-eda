@@ -2411,8 +2411,10 @@ static void upload_edge_layer_gpu(GpuEdgeLayer& L) {
     if (!L.h_pbbox.empty()) HIP_CHECK(hipMemcpy(L.d_pbbox, L.h_pbbox.data(), L.h_pbbox.size() * sizeof(PolyBBox), hipMemcpyHostToDevice));
     if (!L.h_poly_net.empty()) HIP_CHECK(hipMemcpy(L.d_poly_net, L.h_poly_net.data(), L.h_poly_net.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
     // Release host staging memory right after upload to keep RAM tight
+    std::vector<Edge>().swap(L.h_edges);
     std::vector<uint32_t>().swap(L.h_off);
     std::vector<uint32_t>().swap(L.h_ce);
+    std::vector<uint32_t>().swap(L.h_edge_hole_id);
     L.gpu_uploaded = true;
 }
 
@@ -2661,6 +2663,8 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::unordered_map<std::string, uint32_t> rule_memo;
+
     for (size_t di = 0; di < all_decks.size(); ++di) {
         const auto& rules = all_decks[di];
         double deck_gpu_ms = 0.0;
@@ -2668,6 +2672,25 @@ int main(int argc, char** argv) {
         for (const auto& R : rules) {
         uint32_t hv = 0;
         double ms = 0.0;
+
+        // Exact cross-deck rule memoization: if an identical primitive/layers/params check already ran
+        // in an earlier deck (e.g. KLayout 486-rule + Magic 160-rule shared pass), reuse its exact count!
+        std::string rkey = R.op + "|" + R.layer_a + "|" + R.layer_b + "|" +
+                           std::to_string(R.p1) + "|" + std::to_string(R.p2) + "|" +
+                           std::to_string(R.p3);
+        auto mit = rule_memo.find(rkey);
+        if (mit != rule_memo.end()) {
+            hv = mit->second;
+            executed++;
+            total_vios += hv;
+            if (hv > 0) failed_rules++;
+            deck_exec++;
+            deck_vios += hv;
+            if (hv > 0) deck_fail++;
+            printf("  %-12s | %-17s | %-14s %-15s | vios=%6u |  0.00 ms (cached)\n",
+                   R.id.c_str(), R.op.c_str(), R.layer_a.c_str(), R.layer_b.c_str(), hv);
+            continue;
+        }
 
         if (R.op == "VIA_ARRAY") {
             auto* V = load_via_layer(vcache, dir, vias_dir, R.layer_a, io_corrupt);
@@ -3110,6 +3133,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        rule_memo[rkey] = hv;
         total_gpu_ms += ms;
         total_vios += hv;
         deck_gpu_ms += ms;
