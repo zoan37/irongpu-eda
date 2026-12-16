@@ -104,3 +104,20 @@ jobs:
               assert os.path.exists(os.path.join(ext_dir, "antenna3d.bin"))
               print("ALL CI NATIVE SELF-TESTS PASSED!")
           PY
+
+  lean4-fasttrap-proof:
+    name: Lean 4 Zero-Sorry FastTrap Geometry Proof
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan & Lean 4
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.20.0
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: Verify zero sorry & typecheck formal/FastTrapProof.lean
+        run: |
+          ! grep -rn -E '^\s*(by\s+)?sorry(\s|$)|:=\s*sorry(\s|$)' formal/
+          lean formal/FastTrapProof.lean
