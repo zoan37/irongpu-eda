@@ -7,11 +7,13 @@
 -/
 
 import Clotho.MemModel
+import Clotho.Search
 
 namespace Clotho.Litmus
 
 open Clotho.ISA
 open Clotho.MemModel
+open Clotho.Search
 
 def hwCU0 : HwLoc := { dev := 0, se := 0, cu := 0, wave := 0, lane := 0 }
 def hwCU1 : HwLoc := { dev := 0, se := 1, cu := 1, wave := 0, lane := 0 } -- Different CU & SE, same R9700
@@ -263,6 +265,66 @@ def allLitmusTests : List (String × CandidateExec × String) := [
   ("AtomicAdd_Dev (lost update 0->1,0->1)",    atomicAddLostUpdate,  "EXPECT: FORBIDDEN (atomicity)"),
   ("AtomicAdd_Dev (linearized 0->1->2)",       atomicAddLinearized,  "EXPECT: ADMITTED + SAFE"),
   ("AtomicAdd_ScopeCU_CrossWG (scope bug)",    atomicAddScopeCuRace, "EXPECT: ADMITTED + DATA_RACE")
+]
+
+/-- Exhaustive Search Litmus Specs (automatically enumerating ALL `(rf, co)` executions via `Clotho.Search`!). -/
+def specMpScopeDevWeak : LitmusSpec := {
+  name := "SEARCH: MP_ScopeDev_CrossWG (target weak r1=1, r2=0)"
+  events := mpScopeDevWeak.events
+  wantReads := [(4, 1), (5, 0)]
+}
+
+def specMpScopeCuWeak : LitmusSpec := {
+  name := "SEARCH: MP_ScopeCU_CrossWG (HSA scope bug, target r1=1, r2=0)"
+  events := mpScopeCuBug.events
+  wantReads := [(4, 1), (5, 0)]
+}
+
+def specMpLdsBarrierWeak : LitmusSpec := {
+  name := "SEARCH: MP_LDS_SplitBarrier (target weak r=0)"
+  events := mpLdsBarrierWeak.events
+  wantReads := [(4, 0)]
+}
+
+def specSbRelaxedWeak : LitmusSpec := {
+  name := "SEARCH: SB_CrossWG_Relaxed (target weak r1=0, r2=0)"
+  events := sbRelaxedWeak.events
+  wantReads := [(3, 0), (5, 0)]
+}
+
+def specAtomicAddLost : LitmusSpec := {
+  name := "SEARCH: AtomicAdd_Dev (target lost-update r1=0, r2=0)"
+  events := atomicAddLostUpdate.events
+  wantReads := [(1, 0), (2, 0)]
+}
+
+/-- Exhaustive certified proofs via `searchLitmus` (all `(rf, co)` executions searched!): -/
+theorem search_mp_scope_dev_forbidden :
+    (match searchLitmus specMpScopeDevWeak with | .forbidden _ => true | _ => false) = true := by
+  native_decide
+
+theorem search_mp_scope_cu_faulty :
+    (match searchLitmus specMpScopeCuWeak with | .allowedFaulty _ true false _ => true | _ => false) = true := by
+  native_decide
+
+theorem search_mp_lds_barrier_forbidden :
+    (match searchLitmus specMpLdsBarrierWeak with | .forbidden _ => true | _ => false) = true := by
+  native_decide
+
+theorem search_sb_relaxed_allowed_safe :
+    (match searchLitmus specSbRelaxedWeak with | .allowedSafe _ _ => true | _ => false) = true := by
+  native_decide
+
+theorem search_atomic_add_lost_forbidden :
+    (match searchLitmus specAtomicAddLost with | .forbidden _ => true | _ => false) = true := by
+  native_decide
+
+def allSearchSpecs : List LitmusSpec := [
+  specMpScopeDevWeak,
+  specMpScopeCuWeak,
+  specMpLdsBarrierWeak,
+  specSbRelaxedWeak,
+  specAtomicAddLost
 ]
 
 end Clotho.Litmus

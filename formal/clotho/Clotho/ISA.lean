@@ -1,28 +1,40 @@
 /-
-  Clotho: A Formal Model of AMD RDNA 4 (gfx1201, Radeon AI PRO R9700) in Lean 4
-  Part 1: RDNA 4 Wave32 Instruction Set Architecture (ISA) AST
+  Clotho v1.0: A Formal Model of AMD RDNA 3.5 (gfx1151, Strix Halo) &
+               AMD RDNA 4 (gfx1201, Radeon AI PRO R9700) in Lean 4
+  Part 1: Dual-Architecture Wave32 Instruction Set Architecture (ISA) AST
 
-  Models the exact AMDGPU gfx1201 assembly emitted by ROCm `hipcc -S --offload-arch=gfx1201`:
-  - Wave32 execution model (32 lanes, `exec_lo`, `vcc_lo`, `scc`)
-  - Split RDNA 4 wait counters (`s_wait_kmcnt`, `s_wait_loadcnt`, `s_wait_storecnt`,
-    `s_wait_dscnt`, `s_wait_loadcnt_dscnt`, `s_wait_alu`)
-  - Split RDNA 4 workgroup barriers (`s_barrier_signal`, `s_barrier_wait`)
-  - Explicit HSA memory scopes (`SCOPE_CU`, `SCOPE_SE`, `SCOPE_DEV`, `SCOPE_SYS`)
-  - Global VMEM, LDS (Local Data Share), SALU, VALU, and Atomic operations
+  Supports the real AMDGPU assembly emitted by ROCm `hipcc -S -O2 --cuda-device-only`
+  targeting BOTH:
+  - `gfx1151` (RDNA 3.5 / Strix Halo Radeon 8060S):
+      `s_waitcnt vmcnt(N) lgkmcnt(M)`, `s_waitcnt_vscnt`, `s_barrier`, `buffer_gl0_inv`,
+      8-VGPR `v_wmma_f32_16x16x16_f16`, `v_mad_u64_u32`, VOPD dual-issue (`::`)
+  - `gfx1201` (RDNA 4 / Radeon AI PRO R9700):
+      split wait counters (`s_wait_kmcnt`, `s_wait_loadcnt`, `s_wait_storecnt`, `s_wait_dscnt`,
+      `s_wait_loadcnt_dscnt`), split barriers (`s_barrier_signal`/`s_barrier_wait`),
+      `global_inv scope:SCOPE_*`, 4-VGPR `v_wmma_f32_16x16x16_f16`, `v_mad_co_u64_u32`, VOPD (`::`)
 -/
 
 namespace Clotho.ISA
 
-/-- AMD HSA / RDNA 4 memory synchronization scopes (ordered by hardware inclusion). -/
+/-- Target AMD GPU microarchitecture supported by Clotho. -/
+inductive Arch where
+  | gfx1151  -- RDNA 3.5 (Strix Halo / Radeon 8060S, unified 128 GB memory, Wave32)
+  | gfx1201  -- RDNA 4   (Radeon AI PRO R9700, 32 GB GDDR6, Wave32)
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+def Arch.display : Arch → String
+  | .gfx1151 => "gfx1151 (RDNA 3.5 / Strix Halo)"
+  | .gfx1201 => "gfx1201 (RDNA 4 / R9700)"
+
+/-- AMD HSA / RDNA memory synchronization scopes (ordered by hardware inclusion). -/
 inductive Scope where
   | wave   -- Single Wave32 (32 lanes)
   | cu     -- Workgroup / Compute Unit (SCOPE_CU)
   | se     -- Shader Engine (SCOPE_SE)
-  | dev    -- GPU Device (SCOPE_DEV, e.g., entire Radeon AI PRO R9700)
-  | sys    -- System-wide coherent (SCOPE_SYS, host + GPU)
+  | dev    -- GPU Device (SCOPE_DEV: entire R9700 or Strix Halo)
+  | sys    -- System-wide coherent (SCOPE_SYS: unified host+GPU on Strix Halo / PCIe on R9700)
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- Ordering rank of RDNA 4 memory scopes. -/
 def Scope.rank : Scope → Nat
   | .wave => 0
   | .cu   => 1
@@ -34,13 +46,13 @@ def Scope.le (a b : Scope) : Bool := a.rank ≤ b.rank
 
 /-- RDNA 4 temporal / cache policy hints (`th:TH_*`). -/
 inductive TemporalHint where
-  | nt          -- Non-temporal / default
-  | atomicRet   -- TH_ATOMIC_RETURN (returns old value)
-  | atomicNoRet -- Default no-return atomic
-  | coherent    -- Coherent bypass
+  | nt
+  | atomicRet
+  | atomicNoRet
+  | coherent
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- Special hardware registers on RDNA 4 Wave32. -/
+/-- Special hardware registers on RDNA 3.5 / RDNA 4 Wave32. -/
 inductive SpecialReg where
   | execLo  -- Wave32 active-lane mask (32-bit)
   | vccLo   -- Wave32 vector condition code / carry mask (32-bit)
@@ -50,23 +62,26 @@ inductive SpecialReg where
   | off     -- Zero offset sentinel in global_load/store
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- General operand in RDNA 4 assembly. -/
+/-- General operand in RDNA 3.5 / RDNA 4 assembly (including negated VGPR/SGPR & FP literals). -/
 inductive Operand where
-  | sgpr (idx : Nat)                -- s0..s105
-  | sgprRange (lo hi : Nat)         -- s[lo:hi]
-  | vgpr (idx : Nat)                -- v0..v255
-  | vgprRange (lo hi : Nat)         -- v[lo:hi]
-  | special (r : SpecialReg)        -- exec_lo, vcc_lo, ttmp9, null, off
-  | imm (val : Int)                 -- Decimal or hex literal
-  deriving DecidableEq, Repr, BEq, Inhabited
+  | sgpr (idx : Nat)
+  | sgprRange (lo hi : Nat)
+  | vgpr (idx : Nat)
+  | vgprRange (lo hi : Nat)
+  | special (r : SpecialReg)
+  | imm (val : Int)
+  | fimm (text : String)      -- FP literal like `1.0`, `0.5`, `-1.0`
+  | neg (inner : Operand)     -- Source negation modifier like `-v12`, `-v11`
+  deriving Repr, BEq, Inhabited
 
-/-- Signed/unsigned comparison predicates for `v_cmp_*` / `v_cmpx_*` / `s_cmp_*`. -/
+/-- Signed, unsigned, and IEEE-754 FP32 comparison predicates. -/
 inductive CmpOp where
   | eqU32 | neU32 | ltU32 | leU32 | gtU32 | geU32
   | eqI32 | neI32 | ltI32 | leI32 | gtI32 | geI32
+  | eqF32 | neF32 | ltF32 | leF32 | gtF32 | geF32 | classF32
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- RDNA 4 split asynchronous wait counter kinds (new in gfx12 / RDNA 4). -/
+/-- RDNA 4 (`gfx1201`) split asynchronous wait counter kinds. -/
 inductive WaitKind where
   | kmcnt        -- Scalar / constant memory (`s_load_*`)
   | loadcnt      -- Global VMEM loads (`global_load_*`)
@@ -76,17 +91,23 @@ inductive WaitKind where
   | bvhcnt       -- Raytracing BVH counter
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- RDNA 4 (`gfx1201`) machine instructions. -/
-inductive Inst where
-  -- Scalar memory (SMEM, tracked by `kmcnt`)
-  | sLoadB32  (dst : Operand) (base : Operand) (offset : Int)
-  | sLoadB64  (dst : Operand) (base : Operand) (offset : Int)
-  | sLoadB128 (dst : Operand) (base : Operand) (offset : Int)
+/-- Global memory access bit-width / half-packing mode. -/
+inductive MemWidth where
+  | b32 | b64 | b128 | u16 | d16Lo | d16Hi
+  deriving DecidableEq, Repr, BEq, Inhabited
 
-  -- Scalar ALU (SALU)
+/-- Unified RDNA 3.5 (`gfx1151`) & RDNA 4 (`gfx1201`) machine instructions. -/
+inductive Inst where
+  -- Scalar memory (SMEM, tracked by `lgkmcnt` on gfx1151, `kmcnt` on gfx1201)
+  | sLoadB32  (dst base : Operand) (offset : Int)
+  | sLoadB64  (dst base : Operand) (offset : Int)
+  | sLoadB128 (dst base : Operand) (offset : Int)
+  | sLoadB256 (dst base : Operand) (offset : Int)
+
+  -- Scalar ALU (SALU — integer & FP32)
   | sMovB32    (dst src : Operand)
   | sAndB32    (dst a b : Operand)
-  | sAndNot1B32 (dst a b : Operand) -- dst := a &&& (~~~b) (RDNA4 wave loop-exit lane mask!)
+  | sAndNot1B32 (dst a b : Operand)
   | sOrB32     (dst a b : Operand)
   | sXorB32    (dst a b : Operand)
   | sAddU32    (dst a b : Operand)
@@ -96,6 +117,9 @@ inductive Inst where
   | sLshrB32   (dst a b : Operand)
   | sBcnt1I32  (dst src : Operand)
   | sCmp       (op : CmpOp) (a b : Operand)
+  | sAddF32    (dst a b : Operand)
+  | sSubF32    (dst a b : Operand)
+  | sMulF32    (dst a b : Operand)
 
   -- Control flow
   | sCbranchExecz  (label : String)
@@ -105,26 +129,33 @@ inductive Inst where
   | sBranch        (label : String)
   | sEndpgm
 
-  -- RDNA 4 Split Wait Counters, Pipeline Hints & Clauses
+  -- RDNA 4 (`gfx1201`) split wait counters
   | sWait       (kind : WaitKind) (count : Nat)
+  -- RDNA 3.5 (`gfx1151`) unified wait counters (`s_waitcnt vmcnt(N) lgkmcnt(M)`, `s_waitcnt_vscnt`)
+  | sWaitcnt    (vmcnt? lgkmcnt? expcnt? : Option Nat)
+  | sWaitcntVscnt (count : Nat)
+  -- Pipeline scheduling hints & clauses (both architectures)
   | sWaitAlu    (mask : Nat)
   | sDelayAlu   (hint : String)
   | sClause     (count : Nat)
 
-  -- RDNA 4 Split Barriers & Cache Coherence
-  | sBarrierSignal (barrierId : Int)
-  | sBarrierWait   (barrierId : Int)
-  | globalInv      (scope : Scope)
-  | globalWb       (scope : Scope)
+  -- Barriers & Cache Coherence (RDNA 3.5 unified vs RDNA 4 split)
+  | sBarrier                       -- gfx1151 unified workgroup barrier
+  | sBarrierSignal (barrierId : Int) -- gfx1201 split barrier signal
+  | sBarrierWait   (barrierId : Int) -- gfx1201 split barrier wait
+  | bufferGl0Inv                   -- gfx1151 L0 cache invalidate
+  | bufferGl1Inv                   -- gfx1151 L1 cache invalidate
+  | globalInv      (scope : Scope) -- gfx1201 scoped cache invalidate
+  | globalWb       (scope : Scope) -- gfx1201 scoped cache writeback
 
-  -- Vector ALU (VALU, executed per active lane in `exec_lo`)
+  -- Integer Vector ALU (VALU, executed per active lane in `exec_lo`)
   | vMovB32       (dst src : Operand)
   | vAddNcU32     (dst a b : Operand)
   | vSubNcU32     (dst a b : Operand)
   | vAddCoU32     (dst carry a b : Operand)
   | vAddCoCiU32   (dst carryOut a b carryIn : Operand)
   | vSubCoU32     (dst borrow a b : Operand)
-  | vMadCoU64U32  (dst carry a b c : Operand)
+  | vMadCoU64U32  (dst carry a b c : Operand) -- Covers both gfx1151 `v_mad_u64_u32` and gfx1201 `v_mad_co_u64_u32`
   | vMulLoU32     (dst a b : Operand)
   | vLshlrevB32   (dst shift src : Operand)
   | vLshlrevB64   (dst shift src : Operand)
@@ -138,13 +169,36 @@ inductive Inst where
   | vMinU32       (dst a b : Operand)
   | vMaxU32       (dst a b : Operand)
   | vCmp          (op : CmpOp) (dst a b : Operand)
-  | vCmpx         (op : CmpOp) (a b : Operand) -- Writes `exec_lo` directly
+  | vCmpx         (op : CmpOp) (a b : Operand)
   | vCndmaskB32   (dst falseVal trueVal mask : Operand)
   | vMbcntLoU32   (dst mask acc : Operand)
 
-  -- Global Vector Memory (VMEM, tracked by `loadcnt` / `storecnt`)
-  | globalLoadB32       (dst addr saddr : Operand) (offset : Int) (scope : Scope)
-  | globalStoreB32      (addr data saddr : Operand) (offset : Int) (scope : Scope)
+  -- IEEE-754 FP32 Vector ALU (both gfx1151 & gfx1201)
+  | vAddF32       (dst a b : Operand)
+  | vSubF32       (dst a b : Operand)
+  | vMulF32       (dst a b : Operand)
+  | vFmaF32       (dst a b c : Operand)
+  | vFmacF32      (dst a b : Operand)        -- dst := fma(a, b, dst)
+  | vMaxF32       (dst a b : Operand)
+  | vMinF32       (dst a b : Operand)
+  | vSqrtF32      (dst src : Operand)
+  | vRcpF32       (dst src : Operand)
+  | vExpF32       (dst src : Operand)
+  | vDivScaleF32  (dst vccOut a b c : Operand)
+  | vDivFmasF32   (dst a b c : Operand)
+  | vDivFixupF32  (dst a b c : Operand)
+
+  -- RDNA 3.5 / RDNA 4 VOPD Dual-Issue Parallel Pair (`opX :: opY`)
+  -- Hardware reads ALL source operands of BOTH `lhs` and `rhs` BEFORE either writes!
+  | vDual         (lhs rhs : Inst)
+
+  -- RDNA 3.5 / RDNA 4 Wave32 Matrix Core (WMMA 16×16×16)
+  | vWmmaF32F16   (dst a b c : Operand)
+  | vWmmaF32BF16  (dst a b c : Operand)
+
+  -- Global Vector Memory (VMEM, tracked by `vmcnt`/`vscnt` on gfx1151, `loadcnt`/`storecnt` on gfx1201)
+  | globalLoad    (w : MemWidth) (dst addr saddr : Operand) (offset : Int) (scope : Scope)
+  | globalStore   (w : MemWidth) (addr data saddr : Operand) (offset : Int) (scope : Scope)
   | globalAtomicAddU32  (dstOpt : Option Operand) (vaddr data saddr : Operand)
                         (offset : Int) (scope : Scope) (th : TemporalHint)
   | globalAtomicMaxU32  (dstOpt : Option Operand) (vaddr data saddr : Operand)
@@ -154,7 +208,7 @@ inductive Inst where
   | globalAtomicCmpswap (dstOpt : Option Operand) (vaddr data saddr : Operand)
                         (offset : Int) (scope : Scope) (th : TemporalHint)
 
-  -- Local Data Share (LDS, tracked by `dscnt`)
+  -- Local Data Share (LDS, tracked by `lgkmcnt` on gfx1151, `dscnt` on gfx1201)
   | dsLoadB32       (dst addr : Operand) (offset : Int)
   | dsLoad2AddrB32  (dst addr : Operand) (offset0 offset1 : Int)
   | dsStoreB32      (addr data : Operand) (offset : Int)
@@ -165,6 +219,7 @@ instance : Inhabited Inst := ⟨.sEndpgm⟩
 /-- AMDHSA kernel descriptor metadata parsed from `.amdhsa_kernel ... .end_amdhsa_kernel`. -/
 structure KernelMeta where
   name                  : String
+  arch                  : Arch := .gfx1201
   groupSegmentFixedSize : Nat := 0
   kernargSize           : Nat := 0
   wavefrontSize32       : Bool := true
@@ -174,15 +229,14 @@ structure KernelMeta where
   forwardProgress       : Bool := true
   deriving DecidableEq, Repr, BEq, Inhabited
 
-/-- A parsed RDNA 4 (`gfx1201`) GPU kernel program. -/
+/-- A parsed RDNA 3.5 (`gfx1151`) or RDNA 4 (`gfx1201`) GPU kernel program. -/
 structure Kernel where
   name   : String
   meta   : KernelMeta
   insts  : Array Inst
-  labels : List (String × Nat) -- label name → instruction index
+  labels : List (String × Nat)
   deriving Repr, BEq, Inhabited
 
-/-- Resolve a branch label to an instruction PC. -/
 def Kernel.findLabel (k : Kernel) (lbl : String) : Option Nat :=
   (k.labels.find? (fun p => p.1 == lbl)).map Prod.snd
 

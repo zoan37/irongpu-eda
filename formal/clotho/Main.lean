@@ -3,59 +3,71 @@ import Clotho
 open Clotho.ISA
 open Clotho.Parser
 open Clotho.MemModel
+open Clotho.Search
 open Clotho.WaveSem
 open Clotho.Litmus
 open Clotho.Proofs
 
+#print axioms Clotho.Search.searchLitmus_forbidden_sound
+#print axioms Clotho.Search.searchLitmus_faulty_sound
+#print axioms Clotho.FloatBound.wmma_16x16x16_error_bound
+#print axioms Clotho.FloatBound.fused_adam_ema_error_bound
+#print axioms Clotho.Proofs.disjoint_linear_stores
+
 def main (args : List String) : IO Unit := do
-  IO.println "======================================================================"
-  IO.println "  Clotho v0.1 — Formal Model of AMD RDNA 4 (gfx1201, R9700) in Lean 4"
-  IO.println "======================================================================"
+  IO.println "========================================================================="
+  IO.println "  Clotho v1.0 — Dual-Arch Formal Verifier in Lean 4"
+  IO.println "  Targets: AMD RDNA 3.5 (gfx1151 Strix Halo) & RDNA 4 (gfx1201 R9700)"
+  IO.println "========================================================================="
   IO.println ""
-  IO.println "[1] RDNA 4 Scoped Memory Model Litmus Suite (11 formal verdicts):"
-  for (name, ex, expect) in allLitmusTests do
-    let adm := isAdmitted ex
-    let race := hasDataRace ex
-    let wcnt := hasWaitCntHazard ex
-    let verdict :=
-      if !adm then "FORBIDDEN"
-      else if wcnt && race then "ADMITTED + WAITCNT_HAZARD + DATA_RACE"
-      else if wcnt then "ADMITTED + WAITCNT_HAZARD"
-      else if race then "ADMITTED + DATA_RACE"
-      else "ADMITTED + SAFE"
-    IO.println s!"  - {name}"
-    IO.println s!"      Verdict: {verdict}   ({expect})"
+  IO.println "[1] Exhaustive Certified Litmus Search (Clotho.Search — all (rf,co) searched):"
+  for spec in allSearchSpecs do
+    match searchLitmus spec with
+    | .forbidden n =>
+      IO.println s!"  [FORBIDDEN ✓] {spec.name} (searched {n} execs, 0 admitted)"
+    | .allowedSafe _ n =>
+      IO.println s!"  [ALLOWED+SAFE] {spec.name} (searched {n} execs, witness certified)"
+    | .allowedFaulty _ r wh n =>
+      IO.println s!"  [FAULT CAUGHT ✗] {spec.name} (searched {n} execs, dataRace={r}, waitCntHaz={wh})"
 
   IO.println ""
-  IO.println "[2] Real ROCm hipcc -O2 --offload-arch=gfx1201 Kernel Verification:"
-  for (label, asm) in [
-    ("drc_min_spacing (REAL R9700 .s)", drcMinSpacingAsm),
-    ("lds_reduce_sum  (REAL R9700 .s)", ldsReduceSumAsm),
-    ("irongpu_antenna_3d::k_uf_init     (REAL PROD R9700 .s)", antennaUfInitAsm),
-    ("irongpu_antenna_3d::k_uf_compress (REAL PROD R9700 .s loop!)", antennaUfCompressAsm),
-    ("BROKEN: drc_min_spacing missing s_wait_loadcnt", brokenNoWaitLoadcntAsm),
-    ("BROKEN: lds_reduce_sum missing s_wait_dscnt", brokenNoWaitDscntAsm),
-    ("BROKEN: lds_reduce_sum divergent barrier", brokenDivergentBarrierAsm)
-  ] do
+  IO.println "[2] Real ROCm hipcc -O2 Compiled Kernels (Strix Halo gfx1151 + R9700 gfx1201):"
+  let kernels : List (String × String) := [
+    ("drc_min_spacing       [R9700 gfx1201]", drcMinSpacingAsm),
+    ("lds_reduce_sum        [R9700 gfx1201]", ldsReduceSumGfx1201Asm),
+    ("lds_reduce_sum        [Strix gfx1151]", ldsReduceSumGfx1151Asm),
+    ("antenna_3d::k_uf_init [R9700 gfx1201]", antennaUfInitAsm),
+    ("antenna_3d::compress  [R9700 gfx1201]", antennaUfCompressAsm),
+    ("fused_adam_step FP32  [Strix gfx1151]", fusedAdamGfx1151Asm),
+    ("fused_adam_step FP32  [R9700 gfx1201]", fusedAdamGfx1201Asm),
+    ("wmma_gemm_16x16 F16   [Strix gfx1151]", wmmaGfx1151Asm),
+    ("wmma_gemm_16x16 F16   [R9700 gfx1201]", wmmaGfx1201Asm),
+    ("BROKEN: Adam FIFO off-by-1 [R9700 gfx1201]", brokenAdamGfx1201FifoAsm),
+    ("BROKEN: Adam FIFO off-by-1 [Strix gfx1151]", brokenAdamGfx1151FifoAsm),
+    ("BROKEN: WMMA d16_hi WAW    [R9700 gfx1201]", brokenWmmaGfx1201WawAsm),
+    ("BROKEN: LDS no lgkmcnt(0)  [Strix gfx1151]", brokenLdsGfx1151NoWaitAsm),
+    ("BROKEN: LDS no wait_dscnt  [R9700 gfx1201]", brokenLdsGfx1201NoWaitAsm),
+    ("BROKEN: Divergent barrier  [Strix gfx1151]", brokenLdsGfx1151DivBarAsm)
+  ]
+  for (label, asm) in kernels do
     match parseKernel asm with
     | .error e => IO.println s!"  [PARSE ERR] {label}: {e}"
     | .ok k =>
-      let r := verifyRDNA4Safety k
-      let tag := if r.ok then "SAFE ✓" else "FAULT CAUGHT ✗"
-      IO.println s!"  [{tag}] {label} ({k.insts.size} RDNA4 insts, barriers={r.barriersChecked}, devAtomics={r.devAtomicsFound})"
+      let r := verifyKernelSafety k
+      let tag := if r.ok then "SAFE ✓" else "FAULT  ✗"
+      IO.println s!"  [{tag}] {label} ({k.insts.size} insts, arch={r.arch.display}, bar={r.barriersChecked}, wmma={r.wmmaOpsChecked}, vopd={r.dualOpsChecked})"
       if !r.ok then
-        IO.println s!"      kmHaz={r.kmHazards} loadHaz={r.loadHazards} dsHaz={r.dsHazards} barDs={r.barrierDscntErrs} barDiv={r.barrierDivErrs}"
+        IO.println s!"            loadHaz={r.loadHazards} wawHaz={r.wawHazards} barDs={r.barrierDscntErrs} barDiv={r.barrierDivErrs}"
 
-  -- Optional CLI mode: pass a real `.s` file path to verify on the fly!
   for path in args do
     IO.println ""
-    IO.println s!"[3] External RDNA 4 Assembly File Check: {path}"
+    IO.println s!"[3] External AMDGPU Assembly File Check: {path}"
     let content ← IO.FS.readFile path
     match parseKernel content with
     | .error e => IO.println s!"  [PARSE ERR] {e}"
     | .ok k =>
-      let r := verifyRDNA4Safety k
-      let tag := if r.ok then "SAFE ✓" else "FAULT CAUGHT ✗"
-      IO.println s!"  [{tag}] {k.name}: {k.insts.size} insts, barriers={r.barriersChecked}, devAtomics={r.devAtomicsFound}"
+      let r := verifyKernelSafety k
+      let tag := if r.ok then "SAFE ✓" else "FAULT  ✗"
+      IO.println s!"  [{tag}] {k.name}: {k.insts.size} insts, arch={r.arch.display}, bar={r.barriersChecked}, wmma={r.wmmaOpsChecked}, vopd={r.dualOpsChecked}"
       if !r.ok then
-        IO.println s!"      kmHaz={r.kmHazards} loadHaz={r.loadHazards} dsHaz={r.dsHazards} barDs={r.barrierDscntErrs} barDiv={r.barrierDivErrs}"
+        IO.println s!"            kmHaz={r.kmHazards} loadHaz={r.loadHazards} dsHaz={r.dsHazards} wawHaz={r.wawHazards} wmmaErr={r.wmmaWidthErrs} barDs={r.barrierDscntErrs} barDiv={r.barrierDivErrs}"
