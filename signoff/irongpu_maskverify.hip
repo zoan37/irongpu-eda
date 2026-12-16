@@ -19,7 +19,7 @@
  *       [4] Adversarial Broken DOM (missing 1 fresh randomness bit `z12` -> INSTANTLY catches exact leaking pair!)
  */
 
-#include <hip/hip_runtime.h>
+#include "../include/gpu_compat.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -329,8 +329,13 @@ int main() {
         (void)hipSetDevice(dev);
         hipDeviceProp_t prop; (void)hipGetDeviceProperties(&prop, dev);
         printf("==============================================================================================================\n");
+#ifdef __CUDACC__
+        printf("  IronGPU-MaskVerify (d=2 2nd-Order Probing Security) — GPU #%d: %s (sm_%d%d)\n",
+               dev, prop.name, prop.major, prop.minor);
+#else
         printf("  IronGPU-MaskVerify (d=2 2nd-Order Probing Security) — GPU #%d: %s (%s)\n",
                dev, prop.name, prop.gcnArchName);
+#endif
         printf("==============================================================================================================\n");
 
         uint32_t *d_h15, *d_h36, *d_h36_16, *d_err;
