@@ -41,27 +41,26 @@ jobs:
               return struct.pack(">HH", 4 + len(payload), code) + payload
 
           def make_rect_gds(path):
-              # Minimal valid GF180MCU GDSII with PR_bndry (0/0) + Metal1 (34/0) + COMP (22/0)
+              # Minimal valid GF180MCU GDSII with PR_bndry (0/0) + Metal1 (34/0) + COMP (22/0) + QR placeholder cell
               def box(layer, dtype, x0, y0, x1, y1):
                   pts = struct.pack(">10i", x0, y0, x1, y0, x1, y1, x0, y1, x0, y0)
                   return (rec(0x0800) + rec(0x0D02, struct.pack(">H", layer))
                           + rec(0x0E02, struct.pack(">H", dtype))
                           + rec(0x1003, pts) + rec(0x1100))
-              # 1x1 slot dimensions in 5 nm DBU: 3932 um x 5122 um -> 786400 x 1024400 DBU
-              # Real8 for 5e-3 (user units = 5e-3 um) and 5e-9 (meters)
               units = bytes.fromhex("3E147AE147AE147B3915798EE2308C3A")
-              libname = b"TESTLIB\x00"
-              cname = b"chip_top"
+              ts = struct.pack(">12H", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0)
+              qr_name = b"gf180mcu_ws_ip__qrcode_id\x00"
               body = (
                   rec(0x0002, struct.pack(">H", 600))
-                  + rec(0x0102, struct.pack(">12H", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0))
-                  + rec(0x0206, libname)
+                  + rec(0x0102, ts)
+                  + rec(0x0206, b"TESTLIB\x00")
                   + rec(0x0305, units)
-                  + rec(0x0502, struct.pack(">12H", 2026, 12, 16, 0, 0, 0, 2026, 12, 16, 0, 0, 0))
-                  + rec(0x0606, cname)
+                  + rec(0x0502, ts) + rec(0x0606, qr_name) + rec(0x0700)
+                  + rec(0x0502, ts) + rec(0x0606, b"chip_top")
                   + box(0, 0, 0, 0, 786400, 1024400)
                   + box(22, 0, 100000, 100000, 120000, 120000)
                   + box(34, 0, 100000, 100000, 120000, 120000)
+                  + rec(0x0A00) + rec(0x1206, qr_name) + rec(0x1003, struct.pack(">2i", 5200, 5200)) + rec(0x1100)
                   + rec(0x0700)
                   + rec(0x0400)
               )
