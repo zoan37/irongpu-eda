@@ -1307,6 +1307,9 @@ int main(int argc, char** argv) {
             uint32_t pf_pres = 120u;
             uint32_t prev_ovf = 0xFFFFFFFFu;
             int stall_cnt = 0;
+            uint32_t best_pf_ovf = 0xFFFFFFFFu, unstick_rad = 0;
+            std::vector<std::vector<uint32_t>> best_net_pips;
+            std::vector<uint32_t> best_net_reached, best_h_occ;
 
             for (int r = 1; r <= 120 && !active.empty(); ++r) {
                 int r_pad = std::min(60, 8 + r * 2);
@@ -1459,15 +1462,16 @@ int main(int argc, char** argv) {
                         if (ovf <= 30) hot_tiles.push_back({(int)h_wx[w], (int)h_wy[w]});
                     }
                 }
-                if (ovf < prev_ovf) { prev_ovf = ovf; stall_cnt = 0; }
+                if (ovf < prev_ovf) { prev_ovf = ovf; stall_cnt = 0; unstick_rad = 0; }
                 else                { stall_cnt++; }
 
-                // Local-deadlock breaker: if <= 25 overused wires stall for 3 iters, also invite
-                // compact neighbor nets traversing those exact hot tiles (|dx|<=1,|dy|<=1) to shift 1 track!
+                // Surgical deadlock breaker: start at exact hot tile (rad=0, <=192 neighbor nets), escalate only if needed!
                 bool do_unstick = (ovf > 0 && ovf <= 25 && stall_cnt >= 3);
-                if (do_unstick) stall_cnt = 0;
+                int cur_rad = (int)unstick_rad;
+                if (do_unstick) { stall_cnt = 0; unstick_rad = (unstick_rad == 0) ? 1u : 0u; }
 
                 std::vector<uint32_t> next_active;
+                uint32_t unstick_added = 0;
                 for (uint32_t ni = 0; ni < n_nets; ++ni) {
                     bool bad = (net_reached[ni] < all_jobs[ni].sink_cnt);
                     unr += (all_jobs[ni].sink_cnt - net_reached[ni]);
@@ -1475,16 +1479,22 @@ int main(int argc, char** argv) {
                         for (uint32_t pid : net_pips[ni]) {
                             uint32_t dw = h_pip_dst[pid];
                             if (h_occ[dw] > 1) { bad = true; break; }
-                            if (do_unstick && all_jobs[ni].sink_cnt <= 16u) {
+                            if (do_unstick && unstick_added < 192u && all_jobs[ni].sink_cnt <= 8u) {
                                 int wx = (int)h_wx[dw], wy = (int)h_wy[dw];
                                 for (auto [hx, hy] : hot_tiles) {
-                                    if (abs(wx - hx) <= 1 && abs(wy - hy) <= 1) { bad = true; break; }
+                                    if (abs(wx - hx) <= cur_rad && abs(wy - hy) <= cur_rad) { bad = true; unstick_added++; break; }
                                 }
                                 if (bad) break;
                             }
                         }
                     }
                     if (bad) next_active.push_back(ni);
+                }
+                if (unr == 0 && ovf < best_pf_ovf) {
+                    best_pf_ovf = ovf;
+                    best_net_pips = net_pips;
+                    best_net_reached = net_reached;
+                    best_h_occ = h_occ;
                 }
                 if (r <= 10 || r % 5 == 0 || ovf == 0 || do_unstick) {
                     auto t_it1 = std::chrono::high_resolution_clock::now();
@@ -1500,6 +1510,17 @@ int main(int argc, char** argv) {
                 if (ovf == 0 && unr == 0) break;
                 pf_pres = std::min<uint32_t>(500000u, (pf_pres * 19u) / 10u + 60u);
             }
+        // Restore best 0-unreached snapshot if trailing unstick regressed!
+        {
+            uint32_t cur_ovf = 0;
+            for (uint32_t w = 0; w < n_wires; ++w) if (h_occ[w] > 1) cur_ovf++;
+            if (best_pf_ovf < cur_ovf && !best_net_pips.empty()) {
+                net_pips.swap(best_net_pips);
+                net_reached.swap(best_net_reached);
+                h_occ.swap(best_h_occ);
+                printf("  [Best Snapshot Restored] ovf=%u (down from %u)\n", best_pf_ovf, cur_ovf);
+            }
+        }
         }
 
         final_overused = 0; final_unreached_sinks = 0; final_routed_nets = 0;

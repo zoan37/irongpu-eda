@@ -164,7 +164,7 @@ def route_const_nets(ctx, const_nets):
             vis = {sw}
             child = {}
             hit = None
-            while q and hit is None:
+            while q and hit is None and len(vis) < 4000:
                 cw = q.popleft()
                 if cw.endswith(suffix) and (ctx.checkWireAvail(cw) or cw in net.wires):
                     hit = cw
@@ -229,7 +229,7 @@ def route_const_nets(ctx, const_nets):
                     vis2 = {sw}
                     child2 = {}
                     hit2 = None
-                    while q2 and hit2 is None:
+                    while q2 and hit2 is None and len(vis2) < 4000:
                         cw = q2.popleft()
                         if (cw.endswith(suffix) and (ctx.checkWireAvail(cw) or cw in net.wires)) or (cw in net.wires):
                             hit2 = cw
@@ -347,6 +347,9 @@ def main(ctx):
             skip_nets.add(nname)
 
     # 2. Load cached GW2AR-18C CSR RRG (525,771 wires, 8,116,982 PIPs)
+    if not use_r1_finish:
+        route_const_nets(ctx, const_nets)
+
     with open(NAMES_CACHE, "rb") as f:
         wire_to_id, pip_names = pickle.load(f)
     n_wires = len(wire_to_id)
@@ -393,6 +396,7 @@ def main(ctx):
             # MUST still bind src_w so gowin_pack knows the dedicated carry/local wire is active!
             if src_w not in net.wires and ctx.checkWireAvail(src_w):
                 ctx.bindWire(src_w, net, STRENGTH_STRONG)
+            blocked[src_id] = 1
             continue
         blocked[src_id] = 0
         for uid in sinks:
@@ -486,7 +490,28 @@ def main(ctx):
         ctx.route()
         print(f"[IronGPU-FPGA] Residual router1 closure finished in {time.perf_counter()-t_r1:.2f}s")
     else:
-        route_const_nets(ctx, const_nets)
+        if missing_nets:
+            t_m = time.perf_counter()
+            m_ok = 0
+            for nname in missing_nets:
+                net = ctx.nets[nname]
+                if net.driver.cell is None or not net.driver.cell.bel:
+                    continue
+                src_w = ctx.getBelPinWire(net.driver.cell.bel, net.driver.port)
+                tgts = set()
+                for u in net.users:
+                    if u.cell.bel:
+                        tw = ctx.getBelPinWire(u.cell.bel, u.port)
+                        if tw != src_w:
+                            tgts.add(tw)
+                if not tgts:
+                    m_ok += 1
+                    continue
+                hit, _ = bfs_route_single(ctx, net, src_w, tgts, strength=STRENGTH_STRONG)
+                if hit == len(tgts):
+                    m_ok += 1
+            print(f"[IronGPU-FPGA] Residual strict-0-short BFS closed {m_ok}/{len(missing_nets)} nets in {time.perf_counter()-t_m:.2f}s")
+        # const_nets already 100% routed pre-GPU!
         # Export exact nextpnr ROUTING strings + NEXTPNR_BEL placements directly from ctx
         # (since --run without ctx.place()/ctx.route() does not set jsonwrite.cc's internal place/route flags!)
         t_exp = time.perf_counter()
