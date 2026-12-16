@@ -1,0 +1,10 @@
+name = "clotho"
+version = "0.1.0"
+defaultTargets = ["Clotho", "clotho-chk"]
+
+[[lean_lib]]
+name = "Clotho"
+
+[[lean_exe]]
+name = "clotho-chk"
+root = "Main"
