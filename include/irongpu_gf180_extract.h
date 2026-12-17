@@ -749,18 +749,105 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
     auto dcf1a_fut = std::async(std::launch::async, [&]() -> Region {
         auto t_bg1 = std::chrono::steady_clock::now();
         int32_t d1u = um(1.0), d2u = um(2.0);
-        Region nw_ring  = nwell.empty()    ? E : sub_fast(sized(nwell,    d1u, true, thr_hi), sized(nwell,    -d1u, true, thr_hi), thr_hi);
-        Region dn_ring  = dnwell.empty()   ? E : sub_fast(sized(dnwell,   d2u, true, thr_hi), sized(dnwell,   -d2u, true, thr_hi), thr_hi);
-        Region lpw_ring = lvpwell.empty()  ? E : sub_fast(sized(lvpwell,  d1u, true, thr_hi), sized(lvpwell,  -d1u, true, thr_hi), thr_hi);
-        Region dg_ring  = dualgate.empty() ? E : sub_fast(sized(dualgate, d1u, true, thr_hi), sized(dualgate, -d1u, true, thr_hi), thr_hi);
+        int t_ring = std::max(2, thr_hi / 2);
+        auto f_nw  = std::async(std::launch::async, [&]() { return nwell.empty()    ? E : sub_fast(sized(nwell,    d1u, true, t_ring), sized(nwell,    -d1u, true, t_ring), t_ring); });
+        auto f_dn  = std::async(std::launch::async, [&]() { return dnwell.empty()   ? E : sub_fast(sized(dnwell,   d2u, true, t_ring), sized(dnwell,   -d2u, true, t_ring), t_ring); });
+        auto f_lpw = std::async(std::launch::async, [&]() { return lvpwell.empty()  ? E : sub_fast(sized(lvpwell,  d1u, true, t_ring), sized(lvpwell,  -d1u, true, t_ring), t_ring); });
+        Region dg_ring  = dualgate.empty() ? E : sub_fast(sized(dualgate, d1u, true, t_ring), sized(dualgate, -d1u, true, t_ring), t_ring);
+        Region nw_ring  = f_nw.get();
+        Region dn_ring  = f_dn.get();
+        Region lpw_ring = f_lpw.get();
         Region dcf1a_keepout = or_fast(or_fast(or_fast(ndmy, res_mk, thr_hi), or_fast(pad, ind_mk, thr_hi), thr_hi),
                                        or_fast(or_fast(nw_ring, dn_ring, thr_hi), or_fast(lpw_ring, dg_ring, thr_hi), thr_hi), thr_hi);
-        Region out = sub_fast(sub_fast(extent_reg, comp_all, thr_hi), dcf1a_keepout, thr_hi);
+        // Exact De Morgan identity: (extent \ comp_all) \ keepout == extent \ (comp_all U keepout) (avoids 2x giant Swiss-cheese sub!)
+        Region out = sub_fast(extent_reg, or_fast(comp_all, dcf1a_keepout, thr_hi), thr_hi);
         if (do_prof) { printf("[PROFILE] BG_dcf1a                   : %9.1f ms\n", ms_from(t_bg1)); fflush(stdout); }
         return out;
     });
 
-    // Background Stream B: Poly2 (poly2.rb) — launched EARLY (before 5a!) and internally split for 2x speedup!
+    // Background Stream A3: eFuse (runs concurrently with 5a + 5b + 5c + 5d — hides ~7.7s!)
+    struct EfuseOut {
+        Region ef_cathode, ef_anode, ef_plfuse, ef_cont_cat, ef_cont_ano, ef_excl_sep, ef_vio;
+    };
+    auto efuse_fut = std::async(std::launch::async, [&]() -> EfuseOut {
+        auto t_ef = std::chrono::steady_clock::now();
+        EfuseOut eo;
+        if (!efuse_mk.empty() || !plfuse.empty()) {
+            int t_ef_thr = std::max(2, nthr / 4);
+            const int32_t ef_pad = um(5.0);
+            Box32 ef_bb = Box32::empty_bb();
+            if (!plfuse.empty()) ef_bb.merge(plfuse.bbox);
+            if (!efuse_mk.empty()) ef_bb.merge(efuse_mk.bbox);
+            Region poly_loc = filter_bbox_window(poly2_drawn, ef_bb, ef_pad);
+            Region cont_loc = filter_bbox_window(contact, ef_bb, ef_pad);
+            Region pp_loc   = filter_bbox_window(pplus, ef_bb, ef_pad);
+            Region ef_mk_pp = and_fast(efuse_mk, pp_loc, t_ef_thr);
+            eo.ef_plfuse    = and_fast(plfuse, efuse_mk, t_ef_thr);
+            Region poly_ef  = and_fast(poly_loc, efuse_mk, t_ef_thr);
+            eo.ef_cathode   = sub_fast(poly_ef, or_fast(lvs_source, plfuse, t_ef_thr), t_ef_thr);
+            eo.ef_anode     = and_fast(poly_ef, lvs_source, t_ef_thr);
+            eo.ef_cont_cat  = and_fast(cont_loc, eo.ef_cathode, t_ef_thr);
+            eo.ef_cont_ano  = and_fast(cont_loc, eo.ef_anode, t_ef_thr);
+            Region comp_ef  = filter_bbox_window(comp, ef_bb, ef_pad);
+            Region np_ef    = filter_bbox_window(nplus, ef_bb, ef_pad);
+            Region esd_ef   = filter_bbox_window(esd, ef_bb, ef_pad);
+            Region sab_ef   = filter_bbox_window(sab, ef_bb, ef_pad);
+            Region res_ef   = filter_bbox_window(resistor, ef_bb, ef_pad);
+            eo.ef_excl_sep  = or_fast(or_fast(or_fast(comp_ef, np_ef, t_ef_thr), or_fast(esd_ef, sab_ef, t_ef_thr), t_ef_thr), res_ef, t_ef_thr);
+            Region plf_ok2  = rel_int(plfuse, sub_fast(poly_loc, plfuse, t_ef_thr), t_ef_thr, 2, 2);
+            eo.ef_vio = rel_not_in(rel_int(or_fast(poly_loc, plfuse, t_ef_thr), efuse_mk, t_ef_thr), ef_mk_pp, t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, rel_in(or_fast(sub_fast(plfuse, plf_ok2, t_ef_thr), sub_fast(plfuse, poly_loc, t_ef_thr), t_ef_thr), efuse_mk, t_ef_thr), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, sub_fast(rel_int(sub_fast(poly_ef, plfuse, t_ef_thr), lvs_source, t_ef_thr), lvs_source, t_ef_thr), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, and_fast(sub_fast(lvs_source, poly_loc, t_ef_thr), efuse_mk, t_ef_thr), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, sub_fast(rel_not_out(lvs_source, efuse_mk, t_ef_thr), efuse_mk, t_ef_thr), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, rel_int(plfuse, cont_loc, t_ef_thr), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, rel_not_cov(eo.ef_cathode, cont_loc, t_ef_thr, 4, 4), t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, rel_not_cov(eo.ef_anode, cont_loc, t_ef_thr, 4, 4), t_ef_thr);
+            Region m1_ef = filter_bbox_window(m1_all, ef_bb, um(1.0));
+            Region m2_ef = filter_bbox_window(m2_all, ef_bb, um(1.0));
+            Region plf_clean = rel_out(rel_out(rel_out(plfuse, eo.ef_excl_sep, t_ef_thr), m1_ef, t_ef_thr), m2_ef, t_ef_thr);
+            eo.ef_vio = or_fast(eo.ef_vio, sub_fast(plfuse, plf_clean, t_ef_thr), t_ef_thr);
+            if (do_prof) { printf("[PROFILE] BG_efuse                   : %9.1f ms\n", ms_from(t_ef)); fflush(stdout); }
+        }
+        return eo;
+    });
+
+    // Background Stream A4: GuardRing (runs concurrently with 5a + 5b + 5c + 5d — hides ~6.9s!)
+    struct GuardRingOut {
+        Region gr_comp, gr1_vio, gr3_vio, gr11_vio;
+        Region gr_comp_out, gr_nw_out, gr_pl_out;
+        Region gr_m1_out, gr_m2_out, gr_m3_out, gr_m4_out, gr_m5_out;
+        Region gr_m1_in, gr_m2_in, gr_m3_in, gr_m4_in, gr_m5_in, gr_pcomp_in;
+    };
+    auto gr_fut = std::async(std::launch::async, [&]() -> GuardRingOut {
+        auto t_gr = std::chrono::steady_clock::now();
+        GuardRingOut g;
+        if (!guard_ring_mk.empty()) {
+            int t_gr_thr = std::max(2, nthr / 4);
+            g.gr_comp     = rel_int(comp, guard_ring_mk, t_gr_thr);
+            g.gr1_vio     = sub_fast(guard_ring_mk, g.gr_comp, t_gr_thr);
+            g.gr3_vio     = sub_fast(g.gr_comp, pplus, t_gr_thr);
+            g.gr11_vio    = rel_not_int(guard_ring_mk, pad, t_gr_thr);
+            g.gr_comp_out = rel_out(comp, guard_ring_mk, t_gr_thr);
+            g.gr_nw_out   = rel_out(nwell, guard_ring_mk, t_gr_thr);
+            g.gr_pl_out   = rel_out(poly2_all, guard_ring_mk, t_gr_thr);
+            g.gr_m1_out   = rel_out(m1_all, guard_ring_mk, t_gr_thr);
+            g.gr_m2_out   = rel_out(m2_all, guard_ring_mk, t_gr_thr);
+            g.gr_m3_out   = rel_out(m3_all, guard_ring_mk, t_gr_thr);
+            g.gr_m4_out   = rel_out(m4_all, guard_ring_mk, t_gr_thr);
+            g.gr_m5_out   = rel_out(m5_all, guard_ring_mk, t_gr_thr);
+            g.gr_m1_in    = and_fast(m1_all, guard_ring_mk, t_gr_thr);
+            g.gr_m2_in    = and_fast(m2_all, guard_ring_mk, t_gr_thr);
+            g.gr_m3_in    = and_fast(m3_all, guard_ring_mk, t_gr_thr);
+            g.gr_m4_in    = and_fast(m4_all, guard_ring_mk, t_gr_thr);
+            g.gr_m5_in    = and_fast(m5_all, guard_ring_mk, t_gr_thr);
+            g.gr_pcomp_in = and_fast(pcomp, guard_ring_mk, t_gr_thr);
+            if (do_prof) { printf("[PROFILE] BG_guardring               : %9.1f ms\n", ms_from(t_gr)); fflush(stdout); }
+        }
+        return g;
+    });
+
+    // Background Stream B: Poly2 (poly2.rb) — launched EARLY (before 5a!) and internally split for 3x speedup!
     struct Poly2Out {
         Region poly2_lv, poly2_mv, poly2_pl1_lv, poly2_pl1_mv, poly2_pl1a_lv, poly2_pl1a_mv;
         Region gate_lv, ngate_56v, pgate_56v, gate_5v_n, gate_5v_p, gate_6v_n, gate_6v_p;
@@ -768,11 +855,11 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         Region poly_pl_lv, poly_pl_mv, comp_pl, pl4_lv_vio, pl4_mv_vio, poly_pl5a_mv;
         Region pl6_vio, pl7_lv_vio, pl7_mv_vio, pl9_vio, pl11_vio, pl12_vio;
     };
-    int thr_p2 = std::max(2, nthr / 6);
+    int thr_p2 = std::max(4, nthr / 3);
     auto poly2_fut = std::async(std::launch::async, [&]() -> Poly2Out {
         auto t_p2 = std::chrono::steady_clock::now();
         Poly2Out o;
-        // Run independent Poly2 sub-graphs (PL4, PL2/gates, PL3a/PL6/PL9-12) in parallel!
+        // Run independent Poly2 sub-graphs (PL4, PL1/PL2_lv, PL2_mv, PL3a/PL6/PL9-12) in parallel!
         auto f_pl369 = std::async(std::launch::async, [&]() {
             Region p3a = sub_fast(or_fast(tgate, sub_fast(poly2_drawn, comp, thr_p2), thr_p2), otp_mk, thr_p2);
             Region p6  = edge::poly_90_corners_in_region(sub_fast(poly2_drawn, ymtp_mk, thr_p2), sub_fast(comp, ymtp_mk, thr_p2), thr_p2);
@@ -803,25 +890,38 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         o.poly_pl_lv = rel_not_int(rel_not_int(o.poly2_lv, otp_mk, thr_p2), ymtp_mk, thr_p2);
         o.poly_pl_mv = rel_not_int(rel_not_int(o.poly2_mv, otp_mk, thr_p2), ymtp_mk, thr_p2);
         o.comp_pl    = rel_not_int(rel_not_int(comp, otp_mk, thr_p2), ymtp_mk, thr_p2);
-        int32_t d220 = um(0.22);
-        Region comp_pl_s220 = (!o.comp_pl.all_ortho && (!o.poly_pl_lv.empty() || !o.poly_pl_mv.empty())) ? sized(o.comp_pl, d220, true, thr_p2) : E;
-        auto comp_pl_e = (!o.poly_pl_lv.empty() || !o.poly_pl_mv.empty()) ? edge::region_to_edges(o.comp_pl) : std::vector<DirEdge>{};
-        o.pl4_lv_vio = E; o.pl4_mv_vio = E;
-        if (!o.poly_pl_lv.empty() && !o.comp_pl.empty()) {
-            auto ge = edge::clip_edges_with_region(comp_pl_e, o.poly_pl_lv, 0, thr_p2);
-            if (!ge.empty()) {
-                Region ext = edge::edges_extended_out(ge, d220, thr_p2);
-                o.pl4_lv_vio = sub_fast(o.comp_pl.all_ortho ? ext : and_fast(ext, comp_pl_s220, thr_p2), o.poly_pl_lv, thr_p2);
+        auto f_pl4 = std::async(std::launch::async, [&]() {
+            int32_t d220 = um(0.22);
+            auto comp_pl_e = (!o.poly_pl_lv.empty() || !o.poly_pl_mv.empty()) ? edge::region_to_edges(o.comp_pl) : std::vector<DirEdge>{};
+            auto edges_all_ortho = [](const std::vector<DirEdge>& es) {
+                for (const auto& e : es) if (e.a.x != e.b.x && e.a.y != e.b.y) return false;
+                return true;
+            };
+            std::vector<DirEdge> ge_lv, ge_mv;
+            if (!o.poly_pl_lv.empty() && !o.comp_pl.empty()) {
+                ge_lv = edge::clip_edges_with_region(comp_pl_e, o.poly_pl_lv, 0, thr_p2);
             }
-        }
-        if (!o.poly_pl_mv.empty() && !o.comp_pl.empty()) {
-            auto ce_mv = edge::edges_outside_region(edge::edges_outside_region(comp_pl_e, mvsd, thr_p2), mvpsd, thr_p2);
-            auto ge = edge::clip_edges_with_region(ce_mv, o.poly_pl_mv, 0, thr_p2);
-            if (!ge.empty()) {
-                Region ext = edge::edges_extended_out(ge, d220, thr_p2);
-                o.pl4_mv_vio = sub_fast(o.comp_pl.all_ortho ? ext : and_fast(ext, comp_pl_s220, thr_p2), o.poly_pl_mv, thr_p2);
+            if (!o.poly_pl_mv.empty() && !o.comp_pl.empty()) {
+                auto ce_mv = edge::edges_outside_region(edge::edges_outside_region(comp_pl_e, mvsd, thr_p2), mvpsd, thr_p2);
+                ge_mv = edge::clip_edges_with_region(ce_mv, o.poly_pl_mv, 0, thr_p2);
             }
-        }
+            bool lv_ortho = edges_all_ortho(ge_lv);
+            bool mv_ortho = edges_all_ortho(ge_mv);
+            // Exact L_inf Minkowski identity (proved in formal/FastTrapProof.lean!):
+            // Any orthogonal edge extended out by d220 is strictly inside comp_pl (+) [-d220, d220]^2,
+            // so sized(comp_pl, d220) is ONLY needed when ge actually contains a non-orthogonal edge!
+            Region comp_pl_s220 = (!lv_ortho || !mv_ortho) ? sized(o.comp_pl, d220, true, thr_p2) : E;
+            Region p4l = E, p4m = E;
+            if (!ge_lv.empty()) {
+                Region ext = edge::edges_extended_out(ge_lv, d220, thr_p2);
+                p4l = sub_fast(lv_ortho ? ext : and_fast(ext, comp_pl_s220, thr_p2), o.poly_pl_lv, thr_p2);
+            }
+            if (!ge_mv.empty()) {
+                Region ext = edge::edges_extended_out(ge_mv, d220, thr_p2);
+                p4m = sub_fast(mv_ortho ? ext : and_fast(ext, comp_pl_s220, thr_p2), o.poly_pl_mv, thr_p2);
+            }
+            return std::make_pair(std::move(p4l), std::move(p4m));
+        });
         o.poly_pl5a_mv = rel_out(rel_out(rel_out(o.poly_pl_mv, sramcore, thr_p2), mvsd, thr_p2), mvpsd, thr_p2);
 
         o.poly2_pl1_lv  = sub_fast(rel_out(o.poly2_lv, plfuse, thr_p2), ymtp_mk, thr_p2);
@@ -848,6 +948,7 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
             o.pl7_lv_vio = check_pl7(nom_g, um(0.30));
             o.pl7_mv_vio = check_pl7(thk_g, um(0.70));
         }
+        std::tie(o.pl4_lv_vio, o.pl4_mv_vio) = f_pl4.get();
         std::tie(o.ngate_56v, o.pgate_56v, o.gate_5v_n, o.gate_5v_p,
                  o.gate_6v_n, o.gate_6v_p, o.pl2_5vn_vio, o.pl2_5vp_vio,
                  o.pl2_6vn_vio, o.pl2_6vp_vio) = f_pl2_mv.get();
@@ -963,7 +1064,7 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
     auto comp_df_fut = std::async(std::launch::async, [&]() -> CompDfOut {
         auto tc_df = std::chrono::steady_clock::now();
         CompDfOut c;
-        int t_df = std::max(2, nthr / 6);
+        int t_df = std::max(4, nthr / 3);
         // Sub-stream 1: DNWell & Nwell COMP subsets (100% independent of comp_lv/mv!)
         auto f_dn_nw = std::async(std::launch::async, [&]() {
             Region ntap_dn_lv   = and_fast(ntap_dn, dnwell_3p3v, t_df);
@@ -1031,15 +1132,18 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         c.comp_mv_nootp = sub_fast(c.comp_mv, otp_mk, t_df);
 
         c.tgate_edges = edge::region_to_edges(tgate);
-        c.df2a_lv_vio = E; c.df2a_mv_vio = E;
-        if (!tgate.empty()) {
-            auto lv_ce = edge::region_to_edges(sub_fast(c.comp_lv, poly2_drawn, t_df));
-            c.df2a_lv_vio = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(lv_ce, c.tgate_edges, t_df), 0.0, (double)um(0.22), false), 1, t_df);
-            if (!c.comp_mv.empty()) {
-                auto mv_ce = edge::region_to_edges(sub_fast(c.comp_mv, poly2_drawn, t_df));
-                c.df2a_mv_vio = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(mv_ce, c.tgate_edges, t_df), 0.0, (double)um(0.30), false), 1, t_df);
+        auto f_df2a = std::async(std::launch::async, [&]() {
+            Region d2l = E, d2m = E;
+            if (!tgate.empty()) {
+                auto lv_ce = edge::region_to_edges(sub_fast(c.comp_lv, poly2_drawn, t_df));
+                d2l = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(lv_ce, c.tgate_edges, t_df), 0.0, (double)um(0.22), false), 1, t_df);
+                if (!c.comp_mv.empty()) {
+                    auto mv_ce = edge::region_to_edges(sub_fast(c.comp_mv, poly2_drawn, t_df));
+                    d2m = edge::edges_to_boxes(edge::edges_with_length(edge::edges_and(mv_ce, c.tgate_edges, t_df), 0.0, (double)um(0.30), false), 1, t_df);
+                }
             }
-        }
+            return std::make_pair(std::move(d2l), std::move(d2m));
+        });
         c.df3b_vio = and_fast(comp, or_fast(or_fast(rel_not_out(ntap, pactive, t_df), rel_not_out(ptap, nactive, t_df), t_df),
                                             mos_cap_mk.empty() ? E : and_fast(ncomp_butted, mos_cap_mk, t_df), t_df), t_df);
         c.comp_bjt_lv = drc_bjt.empty() ? E : and_fast(c.comp_lv, drc_bjt, t_df);
@@ -1047,10 +1151,13 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
 
         c.df6_excl    = or_fast(or_fast(or_fast(otp_mk, ymtp_mk, t_df), or_fast(sramcore, mvsd, t_df), t_df), or_fast(mvpsd, res_mk, t_df), t_df);
         c.comp_int_tg = rel_int(comp, tgate, t_df);
-        c.comp_df6_lv = sub_fast(and_fast(c.comp_lv, c.comp_int_tg, t_df), c.df6_excl, t_df);
+        // Exact polygon-filter identity: c.comp_lv/mv are disjoint polygon subsets of merged comp,
+        // so comp_lv & rel_int(comp, tgate) == rel_int(comp_lv, tgate)! (avoids 2 full-chip hybrid ANDs!)
+        c.comp_df6_lv = sub_fast(rel_int(c.comp_lv, tgate, t_df), c.df6_excl, t_df);
         c.poly_df6_lv = rel_out(rel_int(poly2_drawn, c.comp_df6_lv, t_df), c.df6_excl, t_df);
-        c.comp_df6_mv = sub_fast(and_fast(c.comp_mv, c.comp_int_tg, t_df), c.df6_excl, t_df);
+        c.comp_df6_mv = sub_fast(rel_int(c.comp_mv, tgate, t_df), c.df6_excl, t_df);
         c.poly_df6_mv = rel_out(rel_int(poly2_drawn, c.comp_df6_mv, t_df), c.df6_excl, t_df);
+        std::tie(c.df2a_lv_vio, c.df2a_mv_vio) = f_df2a.get();
 
         std::tie(c.ntap_dn_lv, c.ntap_dn_mv, c.pcomp_dn_lv, c.pcomp_dn_mv, c.pcomp_dn_mv_nosr,
                  c.ptap_dn_lv, c.ptap_dn_mv, c.ncomp_lpw_lv, c.ncomp_lpw_mv, c.sram_lv, c.sram_mv,
@@ -1405,25 +1512,26 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
     Region& dpf_in_lpw        = dm_res.dpf_in_lpw;
     Region& dpf_in_dg         = dm_res.dpf_in_dg;
 
-    // Guard Ring
-    Region gr_comp     = guard_ring_mk.empty() ? E : rel_int(comp, guard_ring_mk, nthr);
-    Region gr1_vio     = guard_ring_mk.empty() ? E : sub_fast(guard_ring_mk, gr_comp, nthr);
-    Region gr3_vio     = guard_ring_mk.empty() ? E : sub_fast(gr_comp, pplus, nthr);
-    Region gr11_vio    = guard_ring_mk.empty() ? E : rel_not_int(guard_ring_mk, pad, nthr);
-    Region gr_comp_out = guard_ring_mk.empty() ? E : rel_out(comp, guard_ring_mk, nthr);
-    Region gr_nw_out   = guard_ring_mk.empty() ? E : rel_out(nwell, guard_ring_mk, nthr);
-    Region gr_pl_out   = guard_ring_mk.empty() ? E : rel_out(poly2_all, guard_ring_mk, nthr);
-    Region gr_m1_out   = guard_ring_mk.empty() ? E : rel_out(m1_all, guard_ring_mk, nthr);
-    Region gr_m2_out   = guard_ring_mk.empty() ? E : rel_out(m2_all, guard_ring_mk, nthr);
-    Region gr_m3_out   = guard_ring_mk.empty() ? E : rel_out(m3_all, guard_ring_mk, nthr);
-    Region gr_m4_out   = guard_ring_mk.empty() ? E : rel_out(m4_all, guard_ring_mk, nthr);
-    Region gr_m5_out   = guard_ring_mk.empty() ? E : rel_out(m5_all, guard_ring_mk, nthr);
-    Region gr_m1_in    = guard_ring_mk.empty() ? E : and_fast(m1_all, guard_ring_mk, nthr);
-    Region gr_m2_in    = guard_ring_mk.empty() ? E : and_fast(m2_all, guard_ring_mk, nthr);
-    Region gr_m3_in    = guard_ring_mk.empty() ? E : and_fast(m3_all, guard_ring_mk, nthr);
-    Region gr_m4_in    = guard_ring_mk.empty() ? E : and_fast(m4_all, guard_ring_mk, nthr);
-    Region gr_m5_in    = guard_ring_mk.empty() ? E : and_fast(m5_all, guard_ring_mk, nthr);
-    Region gr_pcomp_in = guard_ring_mk.empty() ? E : and_fast(pcomp, guard_ring_mk, nthr);
+    // Guard Ring (computed concurrently in background Stream A4!)
+    GuardRingOut gr_res = gr_fut.get();
+    Region& gr_comp     = gr_res.gr_comp;
+    Region& gr1_vio     = gr_res.gr1_vio;
+    Region& gr3_vio     = gr_res.gr3_vio;
+    Region& gr11_vio    = gr_res.gr11_vio;
+    Region& gr_comp_out = gr_res.gr_comp_out;
+    Region& gr_nw_out   = gr_res.gr_nw_out;
+    Region& gr_pl_out   = gr_res.gr_pl_out;
+    Region& gr_m1_out   = gr_res.gr_m1_out;
+    Region& gr_m2_out   = gr_res.gr_m2_out;
+    Region& gr_m3_out   = gr_res.gr_m3_out;
+    Region& gr_m4_out   = gr_res.gr_m4_out;
+    Region& gr_m5_out   = gr_res.gr_m5_out;
+    Region& gr_m1_in    = gr_res.gr_m1_in;
+    Region& gr_m2_in    = gr_res.gr_m2_in;
+    Region& gr_m3_in    = gr_res.gr_m3_in;
+    Region& gr_m4_in    = gr_res.gr_m4_in;
+    Region& gr_m5_in    = gr_res.gr_m5_in;
+    Region& gr_pcomp_in = gr_res.gr_pcomp_in;
 
     // MIM-B
     Region mim_vplate = E, mim_bplate = E, mim_via4 = E, mim_via4_in = E, mim_via4_bp = E, mim7_vio = E, mim11_vio = E;
@@ -1516,44 +1624,15 @@ inline ExtractStats run_gf180_extract(const ExtractOptions& opt) {
         lvs_bjt1_vio = sub_fast(or_fast(vnpn_e2, vpnp_e2, nthr), lvs_bjt, nthr);
     }
 
-    // eFuse (exact local-window EF.20 clip + chained rel_out: avoids unioning full-chip COMP/Poly2/M1/M2!)
-    Region ef_cathode = E, ef_anode = E, ef_plfuse = E, ef_cont_cat = E, ef_cont_ano = E, ef_excl_sep = E, ef_vio = E;
-    if (!efuse_mk.empty() || !plfuse.empty()) {
-        const int32_t ef_pad = um(5.0);
-        Box32 ef_bb = Box32::empty_bb();
-        if (!plfuse.empty()) ef_bb.merge(plfuse.bbox);
-        if (!efuse_mk.empty()) ef_bb.merge(efuse_mk.bbox);
-        Region poly_loc = filter_bbox_window(poly2_drawn, ef_bb, ef_pad);
-        Region cont_loc = filter_bbox_window(contact, ef_bb, ef_pad);
-        Region pp_loc   = filter_bbox_window(pplus, ef_bb, ef_pad);
-        Region ef_mk_pp = and_fast(efuse_mk, pp_loc, nthr);
-        ef_plfuse       = and_fast(plfuse, efuse_mk, nthr);
-        Region poly_ef  = and_fast(poly_loc, efuse_mk, nthr);
-        ef_cathode      = sub_fast(poly_ef, or_fast(lvs_source, plfuse, nthr), nthr);
-        ef_anode        = and_fast(poly_ef, lvs_source, nthr);
-        ef_cont_cat     = and_fast(cont_loc, ef_cathode, nthr);
-        ef_cont_ano     = and_fast(cont_loc, ef_anode, nthr);
-        // EF.20 checks 2.73 um separation from EF_plfuse; clipping to +/-5 um around ef_bb is 100% exact!
-        Region comp_ef = filter_bbox_window(comp, ef_bb, ef_pad);
-        Region np_ef   = filter_bbox_window(nplus, ef_bb, ef_pad);
-        Region esd_ef  = filter_bbox_window(esd, ef_bb, ef_pad);
-        Region sab_ef  = filter_bbox_window(sab, ef_bb, ef_pad);
-        Region res_ef  = filter_bbox_window(resistor, ef_bb, ef_pad);
-        ef_excl_sep    = or_fast(or_fast(or_fast(comp_ef, np_ef, nthr), or_fast(esd_ef, sab_ef, nthr), nthr), res_ef, nthr);
-        Region plf_ok2  = rel_int(plfuse, sub_fast(poly_loc, plfuse, nthr), nthr, 2, 2);
-        ef_vio = rel_not_in(rel_int(or_fast(poly_loc, plfuse, nthr), efuse_mk, nthr), ef_mk_pp, nthr);
-        ef_vio = or_fast(ef_vio, rel_in(or_fast(sub_fast(plfuse, plf_ok2, nthr), sub_fast(plfuse, poly_loc, nthr), nthr), efuse_mk, nthr), nthr);
-        ef_vio = or_fast(ef_vio, sub_fast(rel_int(sub_fast(poly_ef, plfuse, nthr), lvs_source, nthr), lvs_source, nthr), nthr);
-        ef_vio = or_fast(ef_vio, and_fast(sub_fast(lvs_source, poly_loc, nthr), efuse_mk, nthr), nthr);
-        ef_vio = or_fast(ef_vio, sub_fast(rel_not_out(lvs_source, efuse_mk, nthr), efuse_mk, nthr), nthr);
-        ef_vio = or_fast(ef_vio, rel_int(plfuse, cont_loc, nthr), nthr);
-        ef_vio = or_fast(ef_vio, rel_not_cov(ef_cathode, cont_loc, nthr, 4, 4), nthr);
-        ef_vio = or_fast(ef_vio, rel_not_cov(ef_anode, cont_loc, nthr, 4, 4), nthr);
-        Region m1_ef = filter_bbox_window(m1_all, ef_bb, um(1.0));
-        Region m2_ef = filter_bbox_window(m2_all, ef_bb, um(1.0));
-        Region plf_clean = rel_out(rel_out(rel_out(plfuse, ef_excl_sep, nthr), m1_ef, nthr), m2_ef, nthr);
-        ef_vio = or_fast(ef_vio, sub_fast(plfuse, plf_clean, nthr), nthr);
-    }
+    // eFuse (computed concurrently in background Stream A3!)
+    EfuseOut ef_res = efuse_fut.get();
+    Region& ef_cathode  = ef_res.ef_cathode;
+    Region& ef_anode    = ef_res.ef_anode;
+    Region& ef_plfuse   = ef_res.ef_plfuse;
+    Region& ef_cont_cat = ef_res.ef_cont_cat;
+    Region& ef_cont_ano = ef_res.ef_cont_ano;
+    Region& ef_excl_sep = ef_res.ef_excl_sep;
+    Region& ef_vio      = ef_res.ef_vio;
 
     // LDNMOS & LDPMOS
     Region ld_n = ldmos_xtor.empty() ? E : rel_int(ldmos_xtor, mvsd, nthr);

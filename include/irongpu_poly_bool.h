@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "irongpu_gds_reader.h"
+#include "irongpu_poly_bool_gpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -768,6 +769,68 @@ inline void reconstruct_rectilinear_region(std::vector<VEdge>& vedges, Region& o
     assemble_polys_from_loops(ccw_hulls, cw_holes, out, num_threads);
 }
 
+// Zero-reconstruction exact rectilinear containment test: returns true iff (pa \ B) is empty!
+// Avoids reconstruct_rectilinear_region & assemble_polys_from_loops when only .empty() is needed!
+inline bool rect_sub_is_empty(const Poly& pa, const Region& B) {
+    if (B.empty()) return false;
+    std::vector<VEdge> all_v;
+    all_v.reserve(64);
+    auto add_poly_v = [&](const Poly& p, uint16_t src) {
+        if (p.is_box) {
+            all_v.push_back({p.bbox.x0, p.bbox.y0, p.bbox.y1, +1, src});
+            all_v.push_back({p.bbox.x1, p.bbox.y0, p.bbox.y1, -1, src});
+            return;
+        }
+        auto add_ring = [&](const std::vector<Pt32>& ring) {
+            size_t n = ring.size();
+            for (size_t i = 0; i < n; ++i) {
+                Pt32 a = ring[i], b = ring[(i + 1) % n];
+                if (a.x == b.x && a.y != b.y) {
+                    if (a.y > b.y) all_v.push_back({a.x, b.y, a.y, +1, src});
+                    else           all_v.push_back({a.x, a.y, b.y, -1, src});
+                }
+            }
+        };
+        add_ring(p.hull);
+        for (const auto& h : p.holes) add_ring(h);
+    };
+    add_poly_v(pa, 0);
+    for (const auto& pb : B.polys) add_poly_v(pb, 1);
+    if (all_v.empty()) return true;
+    int32_t band_y0 = pa.bbox.y0, band_y1 = pa.bbox.y1;
+    std::vector<int32_t> ys;
+    ys.reserve(all_v.size() * 2);
+    for (const auto& e : all_v) {
+        int32_t y0 = std::max(e.y0, band_y0), y1 = std::min(e.y1, band_y1);
+        if (y1 > y0) { ys.push_back(y0); ys.push_back(y1); }
+    }
+    if (ys.size() < 2) return true;
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    if (ys.size() < 2) return true;
+    std::sort(all_v.begin(), all_v.end(), [](const VEdge& a, const VEdge& b) { return a.x < b.x; });
+    size_t n_slabs = ys.size() - 1;
+    for (size_t s = 0; s < n_slabs; ++s) {
+        int32_t sy0 = ys[s];
+        int wa = 0, wb = 0;
+        size_t i = 0, an = all_v.size();
+        while (i < an) {
+            int32_t cur_x = all_v[i].x;
+            bool any_act = false;
+            while (i < an && all_v[i].x == cur_x) {
+                const auto& e = all_v[i++];
+                if (e.y0 <= sy0 && e.y1 > sy0) {
+                    if (e.src == 0) wa += e.dir;
+                    else            wb += e.dir;
+                    any_act = true;
+                }
+            }
+            if (any_act && wa > 0 && wb <= 0) return false; // Found uncovered point in pa \ B!
+        }
+    }
+    return true;
+}
+
 inline Region rect_bool_parallel(const Region& A, const Region& B, BoolOp op, int num_threads = 0) {
     Region out;
     size_t total_polys = A.polys.size() + B.polys.size();
@@ -796,10 +859,14 @@ inline Region rect_bool_parallel(const Region& A, const Region& B, BoolOp op, in
     int64_t span_x = std::max<int64_t>(1, bb.width());
     int64_t span_y = std::max<int64_t>(1, bb.height());
 
-    // Choose 2D grid dimensions NX x NY (~500-2000 polys per tile -> O(1) active edges per slab!)
-    int target_tiles = std::max<int>(nthr * 4, (int)std::min<size_t>(4096, total_polys / 512));
-    int nx = std::max(1, std::min<int>(64, (int)std::sqrt((double)target_tiles * (double)span_x / (double)span_y)));
-    int ny = std::max(1, std::min<int>(64, (target_tiles + nx - 1) / nx));
+    // Choose 2D grid dimensions NX x NY (on GPU, finer 128x128 tiles keep >99% tiles <= 1024 edges!)
+    const bool use_gpu = irongpu::poly_gpu::gpu_poly_available();
+    int max_dim = (use_gpu && total_polys >= 65536) ? 128 : 64;
+    int target_tiles = use_gpu
+        ? std::max<int>(nthr * 8, (int)std::min<size_t>((size_t)max_dim * max_dim, total_polys / 128))
+        : std::max<int>(nthr * 4, (int)std::min<size_t>(4096, total_polys / 512));
+    int nx = std::max(1, std::min<int>(max_dim, (int)std::sqrt((double)target_tiles * (double)span_x / (double)span_y)));
+    int ny = std::max(1, std::min<int>(max_dim, (target_tiles + nx - 1) / nx));
     if (nx > span_x) nx = (int)span_x;
     if (ny > span_y) ny = (int)span_y;
 
@@ -951,28 +1018,101 @@ inline Region rect_bool_parallel(const Region& A, const Region& B, BoolOp op, in
         for (auto& th : wths) th.join();
     }
 
-    // Parallel sweep across all NX * NY 2D tiles!
+    // Parallel sweep across all NX * NY 2D tiles (GPU-accelerated when available!)
     int n_tiles = nx * ny;
-    std::vector<std::vector<VEdge>> tile_out(n_tiles);
-    std::atomic<int> next_t{0};
-    auto worker = [&]() {
-        while (true) {
-            int tid = next_t.fetch_add(1, std::memory_order_relaxed);
-            if (tid >= n_tiles) break;
-            int ty = tid / nx;
-            sweep_rect_strip(tiles[tid], ty_b[ty], ty_b[ty + 1], op, tile_out[tid]);
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(nthr);
-    for (int t = 0; t < nthr; ++t) threads.emplace_back(worker);
-    for (auto& th : threads) th.join();
-
-    size_t tot_v = 0;
-    for (const auto& v : tile_out) tot_v += v.size();
     std::vector<VEdge> res_v;
-    res_v.reserve(tot_v);
-    for (auto& v : tile_out) res_v.insert(res_v.end(), v.begin(), v.end());
+    bool gpu_done = false;
+    if (use_gpu && n_tiles >= 32) {
+        size_t tot_in = 0;
+        for (int t = 0; t < n_tiles; ++t) tot_in += tiles[t].size();
+        if (tot_in >= 4096) {
+            std::vector<irongpu::poly_gpu::GpuVEdge> flat_in;
+            flat_in.reserve(tot_in);
+            std::vector<uint32_t> t_off((size_t)n_tiles + 1, 0);
+            std::vector<int32_t>  t_y0((size_t)n_tiles), t_y1((size_t)n_tiles);
+            std::vector<uint8_t>  dir_overflow((size_t)n_tiles, 0);
+            for (int tid = 0; tid < n_tiles; ++tid) {
+                int ty = tid / nx;
+                t_y0[tid] = ty_b[ty];
+                t_y1[tid] = ty_b[ty + 1];
+                t_off[tid] = (uint32_t)flat_in.size();
+                bool bad_dir = false;
+                for (const auto& e : tiles[tid]) {
+                    if (e.dir < -32767 || e.dir > 32767) { bad_dir = true; break; }
+                }
+                if (bad_dir) {
+                    dir_overflow[tid] = 1;
+                } else {
+                    for (const auto& e : tiles[tid]) {
+                        flat_in.push_back({e.x, e.y0, e.y1, (int16_t)e.dir, e.src});
+                    }
+                }
+            }
+            t_off[n_tiles] = (uint32_t)flat_in.size();
+
+            std::vector<irongpu::poly_gpu::GpuVEdge> gpu_out;
+            std::vector<uint8_t> fb_flags;
+            int op_i = (op == BoolOp::OR) ? 0 : (op == BoolOp::AND) ? 1 : (op == BoolOp::SUB) ? 2 : 3;
+            if (!flat_in.empty() &&
+                irongpu::poly_gpu::gpu_rect_sweep_tiles(
+                    flat_in.data(), flat_in.size(),
+                    t_off.data(), t_y0.data(), t_y1.data(), (uint32_t)n_tiles, op_i,
+                    gpu_out, fb_flags
+                )) {
+                std::vector<int> fb_tids;
+                for (int tid = 0; tid < n_tiles; ++tid) {
+                    if (fb_flags[tid] || dir_overflow[tid]) fb_tids.push_back(tid);
+                }
+                std::vector<std::vector<VEdge>> fb_out(fb_tids.size());
+                if (!fb_tids.empty()) {
+                    std::atomic<size_t> next_fb{0};
+                    auto fb_w = [&]() {
+                        while (true) {
+                            size_t fi = next_fb.fetch_add(1, std::memory_order_relaxed);
+                            if (fi >= fb_tids.size()) break;
+                            int tid = fb_tids[fi];
+                            int ty = tid / nx;
+                            sweep_rect_strip(tiles[tid], ty_b[ty], ty_b[ty + 1], op, fb_out[fi]);
+                        }
+                    };
+                    if (nthr <= 1 || fb_tids.size() <= 1) fb_w();
+                    else {
+                        std::vector<std::thread> ths;
+                        for (int t = 0; t < std::min<int>(nthr, (int)fb_tids.size()); ++t) ths.emplace_back(fb_w);
+                        for (auto& th : ths) th.join();
+                    }
+                }
+                size_t tot_v = gpu_out.size();
+                for (const auto& fv : fb_out) tot_v += fv.size();
+                res_v.reserve(tot_v);
+                for (const auto& ge : gpu_out) res_v.push_back({ge.x, ge.y0, ge.y1, (int32_t)ge.dir, ge.src});
+                for (const auto& fv : fb_out) res_v.insert(res_v.end(), fv.begin(), fv.end());
+                gpu_done = true;
+            }
+        }
+    }
+
+    if (!gpu_done) {
+        std::vector<std::vector<VEdge>> tile_out(n_tiles);
+        std::atomic<int> next_t{0};
+        auto worker = [&]() {
+            while (true) {
+                int tid = next_t.fetch_add(1, std::memory_order_relaxed);
+                if (tid >= n_tiles) break;
+                int ty = tid / nx;
+                sweep_rect_strip(tiles[tid], ty_b[ty], ty_b[ty + 1], op, tile_out[tid]);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(nthr);
+        for (int t = 0; t < nthr; ++t) threads.emplace_back(worker);
+        for (auto& th : threads) th.join();
+
+        size_t tot_v = 0;
+        for (const auto& v : tile_out) tot_v += v.size();
+        res_v.reserve(tot_v);
+        for (auto& v : tile_out) res_v.insert(res_v.end(), v.begin(), v.end());
+    }
     reconstruct_rectilinear_region(res_v, out, num_threads);
     return out;
 }
@@ -1477,16 +1617,16 @@ inline Region merge_boxes_fast(const Region& A, int num_threads = 0) {
     out.is_merged = true;
     if (A.polys.empty()) return out;
 
-    // 1. Copy boxes, sort & exact-deduplicate
+    // 1. Copy boxes, parallel sort & exact-deduplicate
     std::vector<Box32> boxes;
     boxes.reserve(A.polys.size());
     for (const auto& p : A.polys) boxes.push_back(p.bbox);
-    std::sort(boxes.begin(), boxes.end(), [](const Box32& a, const Box32& b) {
+    parallel_sort_by_i32(boxes, [](const Box32& b) { return b.x0; }, [](const Box32& a, const Box32& b) {
         if (a.x0 != b.x0) return a.x0 < b.x0;
         if (a.y0 != b.y0) return a.y0 < b.y0;
         if (a.x1 != b.x1) return a.x1 < b.x1;
         return a.y1 < b.y1;
-    });
+    }, num_threads);
     boxes.erase(std::unique(boxes.begin(), boxes.end(), [](const Box32& a, const Box32& b) {
         return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
     }), boxes.end());
@@ -1541,42 +1681,57 @@ inline Region merge_boxes_fast(const Region& A, int num_threads = 0) {
     }
 
     std::vector<uint8_t> touches(boxes.size(), 0);
-    int nthr = (num_threads > 0) ? num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
-    std::atomic<size_t> next_b{0};
-    auto check_worker = [&]() {
-        while (true) {
-            size_t b0 = next_b.fetch_add(4096, std::memory_order_relaxed);
-            if (b0 >= boxes.size()) break;
-            size_t b1 = std::min(boxes.size(), b0 + 4096);
-            for (size_t i = b0; i < b1; ++i) {
-                const Box32& a = boxes[i];
-                int32_t cx0 = std::max(0, fdiv((int64_t)a.x0 - max_w - bb.x0, cell));
-                int32_t cx1 = std::min(gx - 1, fdiv((int64_t)a.x1 - bb.x0, cell));
-                int32_t cy0 = std::max(0, fdiv((int64_t)a.y0 - max_h - bb.y0, cell));
-                int32_t cy1 = std::min(gy - 1, fdiv((int64_t)a.y1 - bb.y0, cell));
-                bool hit = false;
-                for (int32_t cy = cy0; cy <= cy1 && !hit; ++cy) {
-                    for (int32_t cx = cx0; cx <= cx1 && !hit; ++cx) {
-                        size_t cid = (size_t)cy * gx + cx;
-                        for (uint32_t k = off[cid]; k < off[cid + 1]; ++k) {
-                            uint32_t j = idx[k];
-                            if (j == i) continue;
-                            const Box32& b = boxes[j];
-                            if (a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0) {
-                                hit = true; break;
+    bool gpu_touch_done = false;
+    if (irongpu::poly_gpu::gpu_poly_available() && boxes.size() >= 16384 && ncells <= (size_t)UINT32_MAX) {
+        std::vector<irongpu::poly_gpu::GpuBox32> gboxes(boxes.size());
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            gboxes[i] = {boxes[i].x0, boxes[i].y0, boxes[i].x1, boxes[i].y1};
+        }
+        gpu_touch_done = irongpu::poly_gpu::gpu_box_touch_csr(
+            gboxes.data(), (uint32_t)gboxes.size(),
+            off.data(), idx.data(), (uint32_t)ncells,
+            gx, gy, bb.x0, bb.y0, cell, (int32_t)max_w, (int32_t)max_h,
+            touches
+        );
+    }
+    if (!gpu_touch_done) {
+        int nthr = (num_threads > 0) ? num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
+        std::atomic<size_t> next_b{0};
+        auto check_worker = [&]() {
+            while (true) {
+                size_t b0 = next_b.fetch_add(4096, std::memory_order_relaxed);
+                if (b0 >= boxes.size()) break;
+                size_t b1 = std::min(boxes.size(), b0 + 4096);
+                for (size_t i = b0; i < b1; ++i) {
+                    const Box32& a = boxes[i];
+                    int32_t cx0 = std::max(0, fdiv((int64_t)a.x0 - max_w - bb.x0, cell));
+                    int32_t cx1 = std::min(gx - 1, fdiv((int64_t)a.x1 - bb.x0, cell));
+                    int32_t cy0 = std::max(0, fdiv((int64_t)a.y0 - max_h - bb.y0, cell));
+                    int32_t cy1 = std::min(gy - 1, fdiv((int64_t)a.y1 - bb.y0, cell));
+                    bool hit = false;
+                    for (int32_t cy = cy0; cy <= cy1 && !hit; ++cy) {
+                        for (int32_t cx = cx0; cx <= cx1 && !hit; ++cx) {
+                            size_t cid = (size_t)cy * gx + cx;
+                            for (uint32_t k = off[cid]; k < off[cid + 1]; ++k) {
+                                uint32_t j = idx[k];
+                                if (j == i) continue;
+                                const Box32& b = boxes[j];
+                                if (a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0) {
+                                    hit = true; break;
+                                }
                             }
                         }
                     }
+                    if (hit) touches[i] = 1;
                 }
-                if (hit) touches[i] = 1;
             }
+        };
+        if (nthr == 1 || boxes.size() < 8192) check_worker();
+        else {
+            std::vector<std::thread> ths;
+            for (int t = 0; t < nthr; ++t) ths.emplace_back(check_worker);
+            for (auto& th : ths) th.join();
         }
-    };
-    if (nthr == 1 || boxes.size() < 8192) check_worker();
-    else {
-        std::vector<std::thread> ths;
-        for (int t = 0; t < nthr; ++t) ths.emplace_back(check_worker);
-        for (auto& th : ths) th.join();
     }
 
     Region ov_in;

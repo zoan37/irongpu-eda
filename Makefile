@@ -50,7 +50,7 @@ else
   $(error Unsupported BACKEND='$(BACKEND)'; expected hip, cuda, or metal)
 endif
 
-SIGNOFF_SRCS := $(wildcard signoff/*.hip)
+SIGNOFF_SRCS := $(filter-out signoff/irongpu_poly_bool_gpu.hip,$(wildcard signoff/*.hip))
 SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract $(BUILD)/irongpu_gds_id
 
 SECURITY_SRCS := $(wildcard security/*.hip)
@@ -90,8 +90,19 @@ test: all
 	python3 tests/test_diff_equiv.py --backend $(BACKEND) --build-dir $(BUILD)
 
 CXX ?= c++
+ifeq ($(BACKEND),cuda)
+$(BUILD)/irongpu_poly_bool_gpu.o: signoff/irongpu_poly_bool_gpu.hip include/irongpu_poly_bool_gpu.h include/gpu_compat.h $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) -c $< -o $@
+
+$(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(BUILD)/irongpu_poly_bool_gpu.o $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -Iinclude -DIRONGPU_POLY_GPU=1 -Xcompiler -pthread $< $(BUILD)/irongpu_poly_bool_gpu.o -o $@
+else ifeq ($(BACKEND),hip)
+$(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp signoff/irongpu_poly_bool_gpu.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) -DIRONGPU_POLY_GPU=1 -pthread signoff/irongpu_extract.cpp signoff/irongpu_poly_bool_gpu.hip -o $@
+else
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(wildcard include/*.h) | $(BUILD)
 	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
+endif
 
 $(BUILD)/irongpu_gds_id: signoff/irongpu_gds_id.cpp | $(BUILD)
 	$(CXX) -O3 -std=c++17 $< -o $@

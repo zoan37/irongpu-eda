@@ -850,14 +850,21 @@ inline IRONGPU_NOINLINE Region fast_spatial_filter(
                     bidx.query_entries_for_box(pa.bbox, eids);
                     bool is_in = false;
                     if (!eids.empty()) {
-                        // O(1) fast accept: single box entry covers entire pa.bbox!
+                        // O(1) fast accept: single box or FastTrap entry covers entire pa.bbox!
                         for (uint32_t ei : eids) {
                             const auto& ent = bidx.entries[ei];
-                            if (ent.trap_idx == UINT32_MAX &&
-                                ent.box.x0 <= pa.bbox.x0 && ent.box.x1 >= pa.bbox.x1 &&
-                                ent.box.y0 <= pa.bbox.y0 && ent.box.y1 >= pa.bbox.y1) {
-                                is_in = true;
-                                break;
+                            if (ent.trap_idx == UINT32_MAX) {
+                                if (ent.box.x0 <= pa.bbox.x0 && ent.box.x1 >= pa.bbox.x1 &&
+                                    ent.box.y0 <= pa.bbox.y0 && ent.box.y1 >= pa.bbox.y1) {
+                                    is_in = true;
+                                    break;
+                                }
+                            } else if (bidx.fast_traps[ent.trap_idx].valid) {
+                                bool fcov = false;
+                                if (SpatialRegionIndex::fast_trap_test(bidx.fast_traps[ent.trap_idx], pa.bbox, false, fcov) && fcov) {
+                                    is_in = true;
+                                    break;
+                                }
                             }
                         }
                         if (!is_in) {
@@ -868,6 +875,10 @@ inline IRONGPU_NOINLINE Region fast_spatial_filter(
                                     local_b.polys.push_back(Poly::from_box(ent.box));
                                     local_b.bbox.merge(ent.box);
                                 } else {
+                                    if (bidx.fast_traps[ent.trap_idx].valid) {
+                                        bool fcov = false;
+                                        if (!SpatialRegionIndex::fast_trap_test(bidx.fast_traps[ent.trap_idx], pa.bbox, false, fcov)) continue;
+                                    }
                                     const Poly& tp = bidx.owned_traps[ent.trap_idx];
                                     local_b.polys.push_back(tp);
                                     local_b.bbox.merge(tp.bbox);
@@ -875,9 +886,15 @@ inline IRONGPU_NOINLINE Region fast_spatial_filter(
                                     local_b.all_boxes = false;
                                 }
                             }
-                            local_b.is_merged = (local_b.polys.size() <= 1);
-                            Region one_a; one_a.polys.push_back(pa); one_a.recompute_meta(); one_a.is_merged = true;
-                            is_in = poly::op_sub(one_a, local_b, 1).empty();
+                            if (!local_b.empty()) {
+                                if (pa.all_ortho && local_b.all_ortho) {
+                                    is_in = poly::rect_sub_is_empty(pa, local_b);
+                                } else {
+                                    local_b.is_merged = (local_b.polys.size() <= 1);
+                                    Region one_a; one_a.polys.push_back(pa); one_a.recompute_meta(); one_a.is_merged = true;
+                                    is_in = poly::op_sub(one_a, local_b, 1).empty();
+                                }
+                            }
                         }
                     }
                     ok = (rel == poly::RelOp::INSIDE) ? is_in : !is_in;
@@ -961,19 +978,25 @@ inline IRONGPU_NOINLINE Region box_array_bool_exact(const Region& A, const Regio
                 bool fully_covered = false;
                 for (uint32_t ei : eids) {
                     const auto& ent = bidx.entries[ei];
-                    if (ent.trap_idx == UINT32_MAX &&
-                        ent.box.x0 <= pa.bbox.x0 && ent.box.x1 >= pa.bbox.x1 &&
-                        ent.box.y0 <= pa.bbox.y0 && ent.box.y1 >= pa.bbox.y1) {
-                        fully_covered = true;
-                        break;
+                    if (ent.trap_idx == UINT32_MAX) {
+                        if (ent.box.x0 <= pa.bbox.x0 && ent.box.x1 >= pa.bbox.x1 &&
+                            ent.box.y0 <= pa.bbox.y0 && ent.box.y1 >= pa.bbox.y1) {
+                            fully_covered = true;
+                            break;
+                        }
+                    } else if (bidx.fast_traps[ent.trap_idx].valid) {
+                        bool fcov = false;
+                        if (SpatialRegionIndex::fast_trap_test(bidx.fast_traps[ent.trap_idx], pa.bbox, false, fcov) && fcov) {
+                            fully_covered = true;
+                            break;
+                        }
                     }
                 }
                 if (fully_covered) {
                     if (is_and) dst.push_back(pa);
                     continue;
                 }
-                // Partial straddle: exact local boolean against ONLY the overlapping decomposed entries of B!
-                Region one_a; one_a.polys.push_back(pa); one_a.recompute_meta(); one_a.is_merged = true;
+                // Filter out FastTraps with zero interior overlap with pa.bbox!
                 Region local_b;
                 for (uint32_t ei : eids) {
                     const auto& ent = bidx.entries[ei];
@@ -981,6 +1004,10 @@ inline IRONGPU_NOINLINE Region box_array_bool_exact(const Region& A, const Regio
                         local_b.polys.push_back(Poly::from_box(ent.box));
                         local_b.bbox.merge(ent.box);
                     } else {
+                        if (bidx.fast_traps[ent.trap_idx].valid) {
+                            bool fcov = false;
+                            if (!SpatialRegionIndex::fast_trap_test(bidx.fast_traps[ent.trap_idx], pa.bbox, false, fcov)) continue;
+                        }
                         const Poly& tp = bidx.owned_traps[ent.trap_idx];
                         local_b.polys.push_back(tp);
                         local_b.bbox.merge(tp.bbox);
@@ -988,6 +1015,33 @@ inline IRONGPU_NOINLINE Region box_array_bool_exact(const Region& A, const Regio
                         local_b.all_boxes = false;
                     }
                 }
+                if (local_b.empty()) {
+                    if (!is_and) dst.push_back(pa);
+                    continue;
+                }
+                // O(1) exact 1-box vs 1-box fast path (avoids millions of Region allocations & reconstructions!)
+                if (pa.is_box && local_b.polys.size() == 1 && local_b.polys[0].is_box) {
+                    const Box32& a = pa.bbox;
+                    const Box32& b = local_b.polys[0].bbox;
+                    if (is_and) {
+                        Box32 ib{std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1)};
+                        if (ib.x1 > ib.x0 && ib.y1 > ib.y0) dst.push_back(Poly::from_box(ib));
+                        continue;
+                    } else {
+                        if (b.y0 <= a.y0 && b.y1 >= a.y1) {
+                            if (b.x0 > a.x0) dst.push_back(Poly::from_box({a.x0, a.y0, b.x0, a.y1}));
+                            if (b.x1 < a.x1) dst.push_back(Poly::from_box({b.x1, a.y0, a.x1, a.y1}));
+                            continue;
+                        }
+                        if (b.x0 <= a.x0 && b.x1 >= a.x1) {
+                            if (b.y0 > a.y0) dst.push_back(Poly::from_box({a.x0, a.y0, a.x1, b.y0}));
+                            if (b.y1 < a.y1) dst.push_back(Poly::from_box({a.x0, b.y1, a.x1, a.y1}));
+                            continue;
+                        }
+                    }
+                }
+                // Partial straddle: exact local boolean against ONLY the overlapping decomposed entries of B!
+                Region one_a; one_a.polys.push_back(pa); one_a.recompute_meta(); one_a.is_merged = true;
                 local_b.is_merged = (local_b.polys.size() <= 1);
                 Region clipped = is_and ? poly::op_and(one_a, local_b, 1) : poly::op_sub(one_a, local_b, 1);
                 for (auto& cp : clipped.polys) dst.push_back(std::move(cp));

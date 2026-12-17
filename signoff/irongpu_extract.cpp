@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     }
 
     auto st = irongpu::gf180::run_gf180_extract(opt);
+    if (std::getenv("IRONGPU_PROFILE")) irongpu::poly_gpu::gpu_poly_print_stats();
     if (!st.ok) {
         fprintf(stderr, "[IronGPU-Extract ERROR] %s\n", st.error.c_str());
         return 1;
