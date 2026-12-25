@@ -16,17 +16,21 @@ Binary format (IGXT0001):
 """
 import os, re, struct, sys
 
-LAYER_MAP = {"Metal1": 1, "Metal2": 2, "Metal3": 3, "Metal4": 4, "Metal5": 5}
+LAYER_MAP = {
+    "Metal1": 1, "Metal2": 2, "Metal3": 3, "Metal4": 4, "Metal5": 5,
+    "met1":   1, "met2":   2, "met3":   3, "met4":   4, "met5":   5,
+}
 LOCKSTEP_KEYS = ("state_m", "state_s", "unlk_m", "unlk_s", "prov_m", "prov_s",
-                 "sess_m", "sess_s", "att_m", "att_s", "rel_auth_", "nvm_fail_", "cur_inner_op", "cur_op_s")
-RO_KEYS = ("u_trng.gen_ro", "u_puf.gen_puf_pair", "u_canary.u_canary_ro", "u_ro_mon", "ro_stage", "ro_raw")
+                 "sess_m", "sess_s", "att_m", "att_s", "rel_auth_", "nvm_fail_", "cur_inner_op", "cur_op_s",
+                 "ip_in_s", "ip_out_s", "kdev_s", "sq_s", "u_dom_", "u_ed3_", "u_ed4_", "x0_s", "x1_s", "x2_s", "x3_s", "x4_s")
+RO_KEYS = ("u_trng.gen_ro", "u_puf.gen_puf_pair", "u_canary.u_canary_ro", "u_ro_mon", "ro_stage", "ro_raw", "trng_ro", "glitch_ro")
 
 def classify_net(name):
-    if "clknet" in name or name == "clk_PAD" or "clk_PAD2CORE" in name:
+    if "clknet" in name or name in ("clk_PAD", "clk_i", "clk") or "clk_PAD2CORE" in name:
         return 3
     if any(k in name for k in RO_KEYS):
         return 2
-    if "u_vault." in name and any(k in name for k in LOCKSTEP_KEYS):
+    if any(k in name for k in LOCKSTEP_KEYS):
         return 1
     return 0
 
@@ -70,7 +74,7 @@ def main():
                     cur_layer = 0
                     continue
                 if cur_net < 0: continue
-                if "Metal" in s:
+                if "Metal" in s or "met" in s:
                     for lname, lid in LAYER_MAP.items():
                         if lname in s:
                             cur_layer = lid

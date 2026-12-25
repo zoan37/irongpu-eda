@@ -214,6 +214,46 @@ __global__ void k_stage_eval(
     if (vio) atomicAdd(out_vios, 1u);
 }
 
+__device__ __forceinline__ double sky130_pwl_limit(double d_um2, int kind) {
+    // Exact SkyWater sky130_fd_sc_hd__nom.tlef ANTENNADIFFSIDEAREARATIO / ANTENNADIFFAREARATIO PWL!
+    // kind: 0=li1 (75..10200), 1=mcon (3..408), 2=met1-5 (400..11600), 3=via1-4 (6..816)
+    double y0, y1, y2, y3;
+    if (kind == 0)      { y0 =  75.0; y1 =  75.0; y2 =   85.125; y3 = 10200.0; }
+    else if (kind == 1) { y0 =   3.0; y1 =   3.0; y2 =    3.405; y3 =   408.0; }
+    else if (kind == 2) { y0 = 400.0; y1 = 400.0; y2 = 2609.0;   y3 = 11600.0; }
+    else                { y0 =   6.0; y1 =   6.0; y2 =    6.81;  y3 =   816.0; }
+    if (d_um2 <= 0.0125) return y0;
+    if (d_um2 <= 0.0225) return y1 + (y2 - y1) * ((d_um2 - 0.0125) / (0.0225 - 0.0125));
+    if (d_um2 <= 22.5)   return y2 + (y3 - y2) * ((d_um2 - 0.0225) / (22.5 - 0.0225));
+    return y3;
+}
+
+__global__ void k_stage_eval_sky130(
+    uint32_t n_nodes,
+    const uint32_t* __restrict__ parent,
+    const unsigned long long* __restrict__ root_gate_lv,
+    const unsigned long long* __restrict__ root_gate_mv,
+    const unsigned long long* __restrict__ root_diode,
+    const unsigned long long* __restrict__ root_ant_nm2,
+    uint32_t base_limit,
+    int pwl_kind, // -1 = no diode (poly/licon), 0=li1, 1=mcon, 2=met1-5, 3=via1-4
+    uint32_t* __restrict__ out_vios,
+    uint32_t* __restrict__ out_max_ratio_bits
+) {
+    uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_nodes || parent[r] != r) return;
+    uint64_t ant = (uint64_t)root_ant_nm2[r];
+    if (ant == 0ULL) return;
+    uint64_t tg = (uint64_t)root_gate_lv[r] + (uint64_t)root_gate_mv[r];
+    if (tg <= 1ULL) return;
+    double ar = (double)ant / (double)tg;
+    double lim = (pwl_kind < 0) ? (double)base_limit
+                                : sky130_pwl_limit((double)root_diode[r] * 1e-6, pwl_kind);
+    float wf = (float)ar;
+    if (!isinf(wf) && wf >= 0.0f) atomicMax(out_max_ratio_bits, __float_as_uint(wf));
+    if (ar > lim) atomicAdd(out_vios, 1u);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Usage: %s <antenna_3d.bin> [gpu_id]\n", argv[0]);
@@ -233,10 +273,12 @@ int main(int argc, char** argv) {
     if (n_nodes == 0) {
         fprintf(stderr, "ERROR: 0 antenna nodes in %s (fail-closed)!\n", argv[1]); fclose(f); return 1;
     }
-    if (mode != 0u && mode != 6u && mode != 9u && mode != 11u && mode != 30u) {
-        fprintf(stderr, "ERROR: Unsupported metal_top mode %u in %s (expected 0/6/9/11/30)\n", mode, argv[1]);
+    if (mode != 0u && mode != 6u && mode != 9u && mode != 11u && mode != 30u && mode != 130u) {
+        fprintf(stderr, "ERROR: Unsupported metal_top/PDK mode %u in %s (expected 0/6/9/11/30 for GF180 or 130 for SKY130B)\n", mode, argv[1]);
         fclose(f); return 1;
     }
+    const bool is_sky130 = (mode == 130u);
+    const uint32_t max_stage = is_sky130 ? 14u : 12u;
     std::vector<Ant3NodeHost> h_nodes_d(n_nodes);
     std::vector<Ant3Link> links(n_links);
     if (fread(h_nodes_d.data(), sizeof(Ant3NodeHost), n_nodes, f) != n_nodes ||
@@ -248,7 +290,7 @@ int main(int argc, char** argv) {
     // Fail-closed host validation: reject OOB link indices, invalid stages/flags, or NaN/negative/overflow areas!
     std::vector<Ant3NodeGpu> nodes(n_nodes);
     for (uint32_t i = 0; i < n_nodes; ++i) {
-        if (h_nodes_d[i].stage > 12u || !std::isfinite(h_nodes_d[i].area_um2) || !std::isfinite(h_nodes_d[i].perim_um) ||
+        if (h_nodes_d[i].stage > max_stage || !std::isfinite(h_nodes_d[i].area_um2) || !std::isfinite(h_nodes_d[i].perim_um) ||
             h_nodes_d[i].area_um2 < 0.0 || h_nodes_d[i].perim_um < 0.0 ||
             h_nodes_d[i].area_um2 > 1e12 || h_nodes_d[i].perim_um > 1e12) {
             fprintf(stderr, "ERROR: Invalid/NaN node[%u] (stage=%u area=%g perim=%g) in %s\n",
@@ -268,7 +310,7 @@ int main(int argc, char** argv) {
         };
     }
     for (uint32_t i = 0; i < n_links; ++i) {
-        if (links[i].u >= n_nodes || links[i].v >= n_nodes || links[i].link_stage > 12) {
+        if (links[i].u >= n_nodes || links[i].v >= n_nodes || links[i].link_stage > max_stage) {
             fprintf(stderr, "ERROR: Out-of-bounds link[%u] (u=%u v=%u st=%u, n_nodes=%u) in %s\n",
                     i, links[i].u, links[i].v, links[i].link_stage, n_nodes, argv[1]);
             return 1;
@@ -301,11 +343,11 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMemcpy(d_nodes, nodes.data(), nodes.size() * sizeof(Ant3NodeGpu), hipMemcpyHostToDevice));
     if (n_links > 0) HIP_CHECK(hipMemcpy(d_links, links.data(), links.size() * sizeof(Ant3Link), hipMemcpyHostToDevice));
 
-    // Exact GF180MCU gf180mcuD 5LM thicknesses in nm from official gf180mcu.drc & antenna.rb
+    // Exact PDK thicknesses in nm & limits (GF180MCU antenna.rb OR SkyWater SKY130B nom.tlef)
     if (mode == 0u) mode = 11u;
     uint32_t top_thick_nm = (mode == 6u) ? 690u : (mode == 9u) ? 990u : (mode == 30u) ? 3035u : 1190u;
     struct StageSpec { uint32_t st; const char* name; uint32_t thick_nm; int is_cut; uint32_t lim; int diode; };
-    const StageSpec STAGES[11] = {
+    const StageSpec GF180_STAGES[11] = {
         { 2, "ANT.1  Poly2  ", 200u,         0, 200u, 0},
         { 3, "ANT.8  Contact",   0u,         1,  10u, 0},
         { 4, "ANT.16 Metal1 ", 540u,         0, 400u, 1},
@@ -318,9 +360,28 @@ int main(int argc, char** argv) {
         {11, "ANT.16 Via4   ",   0u,         1,  20u, 1},
         {12, "ANT.16 Metal5 ", top_thick_nm, 0, 400u, 1},
     };
+    // diode field for SKY130B encodes pwl_kind (-1=no diode, 0=li1, 1=mcon, 2=met1-5, 3=via1-4)
+    const StageSpec SKY130_STAGES[13] = {
+        { 2, "SKY130 poly   ",  180u, 0,  50u, -1},
+        { 3, "SKY130 licon  ",    0u, 1,   3u, -1},
+        { 4, "SKY130 li1    ",  100u, 0,  75u,  0},
+        { 5, "SKY130 mcon   ",    0u, 1,   3u,  1},
+        { 6, "SKY130 met1   ",  350u, 0, 400u,  2},
+        { 7, "SKY130 via1   ",    0u, 1,   6u,  3},
+        { 8, "SKY130 met2   ",  350u, 0, 400u,  2},
+        { 9, "SKY130 via2   ",    0u, 1,   6u,  3},
+        {10, "SKY130 met3   ",  800u, 0, 400u,  2},
+        {11, "SKY130 via3   ",    0u, 1,   6u,  3},
+        {12, "SKY130 met4   ",  800u, 0, 400u,  2},
+        {13, "SKY130 via4   ",    0u, 1,   6u,  3},
+        {14, "SKY130 met5   ", 1200u, 0, 400u,  2},
+    };
+    const StageSpec* STAGES = is_sky130 ? SKY130_STAGES : GF180_STAGES;
+    const int n_stages = is_sky130 ? 13 : 11;
 
     printf("==============================================================================\n");
-    printf("  IronGPU-Antenna3D: BOTTOM-UP PER-LAYER GPU UNION-FIND ANTENNA (GF180MCU)\n");
+    printf("  IronGPU-Antenna3D: BOTTOM-UP PER-LAYER GPU UNION-FIND ANTENNA (%s)\n",
+           is_sky130 ? "SKY130B" : "GF180MCU");
     printf("  Device %d: %s | Nodes: %u | Links: %u\n", gpu_id, prop.name, n_nodes, n_links);
     printf("==============================================================================\n");
 
@@ -330,7 +391,7 @@ int main(int argc, char** argv) {
 
     double tot_ms = 0.0;
     uint32_t tot_vios = 0;
-    for (int si = 0; si < 11; ++si) {
+    for (int si = 0; si < n_stages; ++si) {
         const auto& S = STAGES[si];
         auto t0 = std::chrono::high_resolution_clock::now();
         if (n_links > 0) {
@@ -363,8 +424,13 @@ int main(int argc, char** argv) {
         hipLaunchKernelGGL(k_stage_accum, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
                            d_nodes, n_nodes, d_par, S.st, S.thick_nm, S.is_cut, d_glv, d_gmv, d_mim, d_dio, d_ant);
         HIP_CHECK_LAUNCH();
-        hipLaunchKernelGGL(k_stage_eval, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
-                           n_nodes, d_par, d_glv, d_gmv, d_mim, d_dio, d_ant, S.lim, S.diode, d_vios, d_maxr);
+        if (is_sky130) {
+            hipLaunchKernelGGL(k_stage_eval_sky130, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
+                               n_nodes, d_par, d_glv, d_gmv, d_dio, d_ant, S.lim, S.diode, d_vios, d_maxr);
+        } else {
+            hipLaunchKernelGGL(k_stage_eval, dim3((n_nodes + 255) / 256), dim3(256), 0, 0,
+                               n_nodes, d_par, d_glv, d_gmv, d_mim, d_dio, d_ant, S.lim, S.diode, d_vios, d_maxr);
+        }
         HIP_CHECK_LAUNCH();
         HIP_CHECK(hipDeviceSynchronize());
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -380,8 +446,8 @@ int main(int argc, char** argv) {
     }
 
     printf("==============================================================================\n");
-    printf("  TOTAL 11-STAGE GPU TIME: %.2f ms | Total Violations: %u | VERDICT: %s\n",
-           tot_ms, tot_vios, tot_vios == 0 ? "CLEAN (0 ANTENNA VIOLATIONS)" : "VIOLATIONS FOUND!");
+    printf("  TOTAL %d-STAGE GPU TIME: %.2f ms | Total Violations: %u | VERDICT: %s\n",
+           n_stages, tot_ms, tot_vios, tot_vios == 0 ? "CLEAN (0 ANTENNA VIOLATIONS)" : "VIOLATIONS FOUND!");
     printf("==============================================================================\n");
 
     HIP_CHECK(hipFree(d_nodes)); HIP_CHECK(hipFree(d_links)); HIP_CHECK(hipFree(d_par)); HIP_CHECK(hipFree(d_par2));

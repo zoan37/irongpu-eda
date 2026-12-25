@@ -582,11 +582,19 @@ static BBox64 compute_cell_bbox(
     return bb;
 }
 
+__device__ __forceinline__ bool is_sky130_mask_layer(uint16_t l, uint16_t d) {
+    if (d == 20 && ((l >= 64 && l <= 75) || l == 94 || l == 95 || l == 201)) return true;
+    if (d == 44 && ((l >= 65 && l <= 71) || l == 78 || l == 93)) return true;
+    if (l == 64 && d == 18) return true; // dnwell
+    return false;
+}
+
 __global__ void gds_audit_kernel(
     const PolyMeta* __restrict__ polys,
     const Pt2i* __restrict__ pts,
     uint32_t n_polys,
     int64_t dbu_pm,
+    int pdk_sky130,
     uint32_t* __restrict__ out_zero_area,
     uint32_t* __restrict__ out_offgrid,
     uint32_t* __restrict__ out_acute,
@@ -609,7 +617,8 @@ __global__ void gds_audit_kernel(
     int64_t minx = ox, maxx = ox, miny = oy, maxy = oy;
     bool offgrid = false, acute = false;
 
-    bool is_mask_layer = is_gf180_mask_layer(pm.layer, pm.dtype);
+    bool is_mask_layer = pdk_sky130 ? is_sky130_mask_layer(pm.layer, pm.dtype)
+                                    : is_gf180_mask_layer(pm.layer, pm.dtype);
 
     for (uint32_t i = 0; i < m; ++i) {
         Pt2i p0 = pts[off + i];
@@ -624,7 +633,7 @@ __global__ void gds_audit_kernel(
         if (is_mask_layer) {
             if ((pm.flags & 2u) == 0 && ((((int64_t)p0.x * dbu_pm) % 5000LL) != 0 ||
                 (((int64_t)p0.y * dbu_pm) % 5000LL) != 0)) offgrid = true;
-            // Exact GF180MCU geom.rb ACUTE rule: edges must be 0, 45, 90, or -45 deg
+            // Exact 0/45/90/-45 deg angle check (GF180MCU geom.rb & SKY130B x.2/x.3a)
             int64_t dx = (int64_t)p1.x - p0.x, dy = (int64_t)p1.y - p0.y;
             int64_t adx = (dx < 0) ? -dx : dx;
             int64_t ady = (dy < 0) ? -dy : dy;
@@ -637,31 +646,56 @@ __global__ void gds_audit_kernel(
     if (offgrid)        atomicAdd(out_offgrid, 1u);
     if (acute)          atomicAdd(out_acute, 1u);
 
-    // Exact Contact/Via1-4 shape check (no blanket 10um exemption — exempts ONLY GUARD_RING_MK sealring cells!)
-    if (pm.dtype == 0 && (pm.flags & 1u) == 0 &&
-        (pm.layer == 33 || pm.layer == 35 || pm.layer == 38 || pm.layer == 40 || pm.layer == 41)) {
-        int64_t w_dbu = maxx - minx, h_dbu = maxy - miny;
-        int64_t w_pm = w_dbu * dbu_pm, h_pm = h_dbu * dbu_pm;
-        int64_t exp_pm = (pm.layer == 33) ? 220000LL : 260000LL;
-        if (w_pm != exp_pm || h_pm != exp_pm || abs_area2 != 2LL * w_dbu * h_dbu) {
-            atomicAdd(out_bad_via, 1u);
+    if (!pdk_sky130) {
+        // Exact GF180MCU Contact/Via1-4 shape check (exempts ONLY GUARD_RING_MK sealring cells!)
+        if (pm.dtype == 0 && (pm.flags & 1u) == 0 &&
+            (pm.layer == 33 || pm.layer == 35 || pm.layer == 38 || pm.layer == 40 || pm.layer == 41)) {
+            int64_t w_dbu = maxx - minx, h_dbu = maxy - miny;
+            int64_t w_pm = w_dbu * dbu_pm, h_pm = h_dbu * dbu_pm;
+            int64_t exp_pm = (pm.layer == 33) ? 220000LL : 260000LL;
+            if (w_pm != exp_pm || h_pm != exp_pm || abs_area2 != 2LL * w_dbu * h_dbu) {
+                atomicAdd(out_bad_via, 1u);
+            }
+        }
+    } else {
+        // Exact SkyWater SKY130B via cut shape check (mcon 170, via1 150/260, via2 200/280, via3 200, via4 800)
+        if (pm.dtype == 44 && (pm.layer >= 67 && pm.layer <= 71)) {
+            int64_t w_dbu = maxx - minx, h_dbu = maxy - miny;
+            int64_t w_pm = w_dbu * dbu_pm, h_pm = h_dbu * dbu_pm;
+            bool ok_v = (abs_area2 == 2LL * w_dbu * h_dbu);
+            if      (pm.layer == 67) ok_v = ok_v && (w_pm == 170000LL && h_pm == 170000LL);
+            else if (pm.layer == 68) ok_v = ok_v && ((w_pm == 150000LL && h_pm == 150000LL) || (w_pm == 260000LL && h_pm == 260000LL));
+            else if (pm.layer == 69) ok_v = ok_v && ((w_pm == 200000LL && h_pm == 200000LL) || (w_pm == 280000LL && h_pm == 280000LL));
+            else if (pm.layer == 70) ok_v = ok_v && (w_pm == 200000LL && h_pm == 200000LL);
+            else if (pm.layer == 71) ok_v = ok_v && (w_pm == 800000LL && h_pm == 800000LL);
+            if (!ok_v) atomicAdd(out_bad_via, 1u);
         }
     }
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Usage: %s <chip_top.gds> [gpu_id] [--gpu ID] [--top NAME] [--slot 1x1|1x0p5|0p5x1|0p5x0p5] [--cob-mask MASK.gds] [--wafer-space]\n", argv[0]);
+        printf("Usage: %s <chip_top.gds> [gpu_id] [--gpu ID] [--top NAME] [--pdk gf180|sky130B] [--slot 1x1|1x0p5|0p5x1|0p5x0p5|caravel] [--cob-mask MASK.gds] [--wafer-space]\n", argv[0]);
         return 1;
     }
     const char* gds_path = argv[1];
     int req_gpu = 0;
     std::string req_top, req_slot, cob_mask_path;
     bool wafer_space_mode = false;
+    bool sky130_mode = false;
     for (int a = 2; a < argc; ++a) {
         std::string s = argv[a];
         if (s == "--top" && a + 1 < argc) req_top = argv[++a];
-        else if (s == "--slot" && a + 1 < argc) { req_slot = argv[++a]; wafer_space_mode = true; }
+        else if (s == "--slot" && a + 1 < argc) {
+            req_slot = argv[++a];
+            if (req_slot == "caravel") sky130_mode = true;
+            else wafer_space_mode = true;
+        }
+        else if (s == "--pdk" && a + 1 < argc) {
+            std::string p = argv[++a];
+            if (p == "sky130" || p == "sky130B" || p == "sky130A") sky130_mode = true;
+        }
+        else if (s == "--sky130" || s == "--sky130B") sky130_mode = true;
         else if (s == "--cob-mask" && a + 1 < argc) { cob_mask_path = argv[++a]; }
         else if (s == "--gpu" && a + 1 < argc) req_gpu = atoi(argv[++a]);
         else if (s == "--wafer-space") wafer_space_mode = true;
@@ -1096,7 +1130,7 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipDeviceSynchronize());
         auto t_g0 = std::chrono::high_resolution_clock::now();
         hipLaunchKernelGGL(gds_audit_kernel, dim3(((uint32_t)polys.size() + 255) / 256), dim3(256), 0, 0,
-                           d_polys, d_pts, (uint32_t)polys.size(), dbu_pm_cur, d_za, d_og, d_ac, d_bv);
+                           d_polys, d_pts, (uint32_t)polys.size(), dbu_pm_cur, sky130_mode ? 1 : 0, d_za, d_og, d_ac, d_bv);
         HIP_CHECK_LAUNCH();
         HIP_CHECK(hipDeviceSynchronize());
         gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_g0).count();
@@ -1171,6 +1205,24 @@ int main(int argc, char** argv) {
         if (lcnt(24, 0) > 0) { fprintf(stderr, "[Layer FAIL] Forbidden ESD (24/0) present\n"); ws_errs++; }
         if (lcnt(96, 1) > 0 || lcnt(96, 0) > 0) { fprintf(stderr, "[Layer FAIL] Forbidden FuseWindow_D (96/1 or 96/0) present\n"); ws_errs++; }
         if (lcnt(167, 5) == 0) { fprintf(stderr, "[Layer FAIL] Required GUARD_RING_MK (167/5) missing\n"); ws_errs++; }
+    } else if (sky130_mode) {
+        if (dbu_pm_cur != 1000) {
+            fprintf(stderr, "[CheckSize FAIL] SKY130B DBU != 0.001 um (got %.3f nm)\n", dbu_pm_cur / 1000.0);
+            ws_errs++;
+        }
+        if (lcnt(74, 20) > 0) {
+            fprintf(stderr, "[Layer FAIL] SKY130B Prohibited RDL (74/20) present\n");
+            ws_errs++;
+        }
+        if (req_slot == "caravel" && top_bb.valid()) {
+            int64_t got_w_pm = (top_bb.x1 - top_bb.x0) * dbu_pm_cur;
+            int64_t got_h_pm = (top_bb.y1 - top_bb.y0) * dbu_pm_cur;
+            if (got_w_pm != 2920000000LL || got_h_pm != 3520000000LL) {
+                fprintf(stderr, "[CheckSize FAIL] Caravel user_project_wrapper %.3fx%.3f um != 2920.0x3520.0 um\n",
+                        width_um, height_um);
+                ws_errs++;
+            }
+        }
     }
 
     uint32_t cob_mask_errs = 0;
@@ -1239,9 +1291,15 @@ int main(int argc, char** argv) {
            origin_x_um, origin_y_um, width_um, height_um);
     printf("  Hierarchy Parsed:    %zu/%u reachable cells | %u SREFs | %u AREFs | %zu polys | %u PATHs\n",
            reachable.size(), n_structs, n_srefs, n_arefs, polys.size(), n_paths);
-    printf("  wafer.space Layers:  GUARD_RING_MK(167/5)=%llu | PAD(37/0)=%llu | ws_ip__id=%s | CoBMask=%u/%u | Errs=%u\n",
-           (unsigned long long)lcnt(167, 5), (unsigned long long)lcnt(37, 0),
-           has_ws_id ? "YES" : "NO", cob_mask_pads - cob_mask_errs, cob_mask_pads, ws_errs);
+    if (sky130_mode) {
+        printf("  SKY130B Layers:      RDL(74/20)=%llu | HVI(75/20)=%llu | ReRAM(201/20)=%llu | prBnd(235/4)=%llu | Errs=%u\n",
+               (unsigned long long)lcnt(74, 20), (unsigned long long)lcnt(75, 20),
+               (unsigned long long)lcnt(201, 20), (unsigned long long)lcnt(235, 4), ws_errs);
+    } else {
+        printf("  wafer.space Layers:  GUARD_RING_MK(167/5)=%llu | PAD(37/0)=%llu | ws_ip__id=%s | CoBMask=%u/%u | Errs=%u\n",
+               (unsigned long long)lcnt(167, 5), (unsigned long long)lcnt(37, 0),
+               has_ws_id ? "YES" : "NO", cob_mask_pads - cob_mask_errs, cob_mask_pads, ws_errs);
+    }
     printf("  Timings (ZERO Python/KLayout!): Disk+Parse=%.1f ms | GPU Audit=%.3f ms | TOTAL=%.1f ms!\n",
            parse_ms, gpu_ms, tot_ms);
     printf("  ----------------------------------------------------------------------------\n");

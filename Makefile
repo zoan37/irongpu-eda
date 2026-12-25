@@ -51,7 +51,7 @@ else
 endif
 
 SIGNOFF_SRCS := $(filter-out signoff/irongpu_poly_bool_gpu.hip,$(wildcard signoff/*.hip))
-SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract $(BUILD)/irongpu_gds_id
+SIGNOFF_BINS := $(patsubst signoff/%.hip,$(BUILD)/%,$(SIGNOFF_SRCS)) $(BUILD)/irongpu_extract $(BUILD)/irongpu_extract_sky130 $(BUILD)/irongpu_gds_id
 
 SECURITY_SRCS := $(wildcard security/*.hip)
 SECURITY_BINS := $(patsubst security/%.hip,$(BUILD)/%,$(SECURITY_SRCS))
@@ -103,6 +103,9 @@ else
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(wildcard include/*.h) | $(BUILD)
 	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
 endif
+
+$(BUILD)/irongpu_extract_sky130: signoff/irongpu_extract_sky130.cpp $(wildcard include/*.h) | $(BUILD)
+	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
 
 $(BUILD)/irongpu_gds_id: signoff/irongpu_gds_id.cpp | $(BUILD)
 	$(CXX) -O3 -std=c++17 $< -o $@

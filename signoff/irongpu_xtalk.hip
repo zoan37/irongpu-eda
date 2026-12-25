@@ -38,6 +38,7 @@ __global__ void k_xtalk_scan(
     const uint32_t* __restrict__ cell_off,
     const uint32_t* __restrict__ cell_idx,
     int GX, int GY, float die_w, float die_h,
+    float c_coeff, float min_sp,
     float* __restrict__ seg_max_cc_fF,
     float* __restrict__ seg_ro_cc_fF,
     uint32_t* __restrict__ pair_checks
@@ -76,7 +77,7 @@ __global__ void k_xtalk_scan(
                     dist = fabsf(0.5f*(s.x0+s.x1) - 0.5f*(t.x0+t.x1));
                 }
                 if (ov > 0.2f && dist <= 1.2f && dist > 0.05f) {
-                    float cc = 0.048f * ov / fmaxf(dist - 0.28f, 0.28f); // fF
+                    float cc = c_coeff * ov / fmaxf(dist - min_sp, min_sp); // fF
                     if (cc > max_cc) max_cc = cc;
                     if (s.cls == 2 && (t.cls == 2 || t.cls == 3) && cc > ro_cc) ro_cc = cc;
                 }
@@ -89,8 +90,20 @@ __global__ void k_xtalk_scan(
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: %s <xtalk_segs.bin> [gpu_id]\n", argv[0]); return 1; }
-    int gpu_id = gpu_select_device((argc > 2) ? atoi(argv[2]) : 0);
+    if (argc < 2) { fprintf(stderr, "Usage: %s <xtalk_segs.bin> [gpu_id] [--pdk gf180|sky130B]\n", argv[0]); return 1; }
+    int req_gpu = 0;
+    bool is_sky130 = false;
+    for (int a = 2; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--sky130" || s == "--sky130B") is_sky130 = true;
+        else if (s == "--pdk" && a + 1 < argc) {
+            std::string p = argv[++a];
+            if (p == "sky130" || p == "sky130B" || p == "sky130A") is_sky130 = true;
+        }
+        else if (s == "--gpu" && a + 1 < argc) req_gpu = atoi(argv[++a]);
+        else if (a == 2 && s[0] != '-') req_gpu = atoi(s.c_str());
+    }
+    int gpu_id = gpu_select_device(req_gpu);
     (void)gpu_id;
 
     std::ifstream f(argv[1], std::ios::binary);
@@ -137,9 +150,14 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMalloc(&d_chk, num_segs * 4));
     HIP_CHECK(hipDeviceSynchronize());
 
+    // Exact lateral coupling coeff:
+    //   GF180MCU: 0.048 * L / max(gap, 0.28) -> ~0.17 fF/um at min 0.28 um gap
+    //   SKY130B:  0.014 * L / max(gap, 0.14) -> ~0.10 fF/um at min 0.14 um gap (matches nom.tlef/OpenRCX!)
+    const float c_coeff = is_sky130 ? 0.014f : 0.048f;
+    const float min_sp  = is_sky130 ? 0.14f  : 0.28f;
     auto t0 = std::chrono::high_resolution_clock::now();
     hipLaunchKernelGGL(k_xtalk_scan, dim3((num_segs+255)/256), dim3(256), 0, 0,
-                       d_segs, num_segs, d_off, d_idx, GX, GY, die_w, die_h, d_cc, d_ro, d_chk);
+                       d_segs, num_segs, d_off, d_idx, GX, GY, die_w, die_h, c_coeff, min_sp, d_cc, d_ro, d_chk);
     HIP_CHECK_LAUNCH();
     HIP_CHECK(hipDeviceSynchronize());
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -162,28 +180,37 @@ int main(int argc, char** argv) {
         if (h_segs[i].cls == 2 && h_cc[i] > max_ro_any) max_ro_any = h_cc[i];
         if (h_ro[i] > max_ro_ro) max_ro_ro = h_ro[i];
     }
-    // Active-driver CMOS crosstalk peak noise model (GF180MCU 3.3V: R_drv ~ 1.2 kOhm, t_rise ~ 300 ps,
-    // wire self-capacitance to substrate/ground C_gnd ~ 25 fF + 0.12 fF/um * seg_len):
-    auto bump_mv = [](float cc_fF, float seg_len_um) {
-        float c_gnd = 25.0f + 0.12f * seg_len_um;
+    // Active-driver CMOS crosstalk peak noise model:
+    //   GF180MCU 3.3V: R_drv~1.2 kOhm, t_rise~300 ps, C_gnd~25+0.12*L fF
+    //   SKY130B  1.8V: R_drv~0.8 kOhm, t_rise~150 ps, C_gnd~15+0.10*L fF
+    const float vdd_mv    = is_sky130 ? 1800.0f : 3300.0f;
+    const float r_drv     = is_sky130 ? 0.8f    : 1.2f;
+    const float t_rise    = is_sky130 ? 150.0f  : 300.0f;
+    const float c_base    = is_sky130 ? 15.0f   : 25.0f;
+    const float c_per_um  = is_sky130 ? 0.10f   : 0.12f;
+    const float lim_glob  = is_sky130 ? 600.0f  : 1100.0f;
+    const float lim_ls    = is_sky130 ? 180.0f  : 330.0f;
+    auto bump_mv = [&](float cc_fF, float seg_len_um) {
+        float c_gnd = c_base + c_per_um * seg_len_um;
         float c_tot = cc_fF + c_gnd;
-        float tau_ps = 1.2f * c_tot; // kOhm * fF = ps
-        float x = 300.0f / fmaxf(tau_ps, 1.0f);
+        float tau_ps = r_drv * c_tot; // kOhm * fF = ps
+        float x = t_rise / fmaxf(tau_ps, 1.0f);
         float atten = (1.0f - expf(-x)) / x;
-        return 3300.0f * (cc_fF / c_tot) * atten;
+        return vdd_mv * (cc_fF / c_tot) * atten;
     };
 
     float global_mv = bump_mv(max_all, max_all_len);
     float ls_mv     = bump_mv(max_ls, max_ls_len);
-    bool pass = (global_mv <= 1100.0f && ls_mv <= 330.0f && max_ro_ro <= 50.0f);
+    bool pass = (global_mv <= lim_glob && ls_mv <= lim_ls && max_ro_ro <= 50.0f);
 
     printf("\n==============================================================================\n");
-    printf("  IronGPU-XTalk (Tool #17): GPU METAL1-5 CAPACITIVE CROSSTALK & RO LOCK AUDIT\n");
+    printf("  IronGPU-XTalk (Tool #17): GPU METAL1-5 CAPACITIVE CROSSTALK & RO LOCK (%s)\n",
+           is_sky130 ? "SKY130B 1.8V" : "GF180MCU 3.3V");
     printf("==============================================================================\n");
     printf("  Routed Segments:        %u Metal1-5 wires across %u nets\n", num_segs, num_nets);
     printf("  Spatial Pair Checks:    %.2f MILLION wire-pair comparisons in %.2f ms!\n", tot_chk / 1e6, ms);
-    printf("  Global Max Coupling:    %.2f fF (peak bump ~%.0f mV vs 1100 mV limit)\n", max_all, global_mv);
-    printf("  Lockstep 66-FF Max Cc:  %.2f fF (peak bump ~%.0f mV vs 330 mV limit)\n", max_ls, ls_mv);
+    printf("  Global Max Coupling:    %.2f fF (peak bump ~%.0f mV vs %.0f mV limit)\n", max_all, global_mv, lim_glob);
+    printf("  Security/LS Max Cc:     %.2f fF (peak bump ~%.0f mV vs %.0f mV limit)\n", max_ls, ls_mv, lim_ls);
     printf("  RO-to-Any Max Coupling: %.2f fF | RO-to-RO/Clk Coupling: %.2f fF (limit 50.0 fF)\n", max_ro_any, max_ro_ro);
     printf("  VERDICT:                %s\n", pass ? "PASS (WITHIN CROSSTALK NOISE LIMITS)" : "FAIL (CROSSTALK LIMIT EXCEEDED!)");
     printf("==============================================================================\n");

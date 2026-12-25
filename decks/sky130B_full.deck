@@ -1,0 +1,109 @@
+# ============================================================================
+# IronGPU-DRC-Engine — SkyWater SKY130B (130 nm, 5LM + LI1 + HfOx ReRAM) Deck
+# ============================================================================
+# 68 Official SkyWater SKY130B (`sky130B_mr.drc`) FEOL, Implant, BEOL, Wide-
+# Metal, Min-Hole-Area, Via, Enclosure, Prohibited-RDL, and HfOx ReRAM rules
+# executed directly on AMD ROCm/HIP & NVIDIA CUDA GPUs via
+# `signoff/irongpu_drc_engine.hip`!
+#
+# Format: RULE_ID   OP   LAYER_A   LAYER_B   PARAM1(nm/nm^2)   PARAM2
+# ============================================================================
+
+# === [1] NWELL & DNWELL (64/20, 64/18) ===
+nwell.1       WIDTH         nwell       -           840       0        # Min nwell width 0.84 um
+nwell.2a      SPACE         nwell       -           1270      0        # Min nwell spacing 1.27 um
+dnwell.2      SPACE         dnwell      -           6300      0        # Min dnwell spacing 6.30 um
+
+# === [2] DIFF & TAP (65/20, 65/44) ===
+difftap.1     WIDTH         diff        -           150       0        # Min diff width 0.15 um
+difftap.1t    WIDTH         tap         -           150       0        # Min tap width 0.15 um
+difftap.3     SPACE         difftap     -           270       0        # Min diff/tap spacing 0.27 um
+
+# === [3] POLY & IMPLANTS (66/20, 95/20, 93/44, 94/20, 78/44, 75/20) ===
+poly.1a       WIDTH         poly        -           150       0        # Min poly width 0.15 um
+poly.2        SPACE         poly        -           210       0        # Min poly spacing 0.21 um
+npc.1         WIDTH         npc         -           270       0        # Min npc width 0.27 um
+nsdm.1        SPACE         nsdm        -           380       0        # Min nsdm spacing 0.38 um
+nsdm.2        WIDTH         nsdm        -           380       0        # Min nsdm width 0.38 um
+psdm.1        SPACE         psdm        -           380       0        # Min psdm spacing 0.38 um
+psdm.2        WIDTH         psdm        -           380       0        # Min psdm width 0.38 um
+hvtp.1        WIDTH         hvtp        -           380       0        # Min hvtp width 0.38 um
+hvtp.2        SPACE         hvtp        -           380       0        # Min hvtp spacing 0.38 um
+hvi.1         WIDTH         hvi         -           600       0        # Min hvi (5V thick-ox) width 0.60 um
+hvi.2a        SPACE         hvi         -           700       0        # Min hvi (5V thick-ox) spacing 0.70 um
+
+# === [4] LICON (66/44) ===
+licon.1       VIA_ARRAY     licon       -           170       170:170  # licon 170nm square, min space 170nm
+licon.5a      ENCLOSING     diff        licon_diff  40        60       # Min diff enclose licon 0.04/0.06 um
+licon.8       ENCLOSING     poly        licon_poly  50        80       # Min poly enclose licon 0.05/0.08 um
+
+# === [5] LOCAL INTERCONNECT LI1 (67/20) ===
+li.1          WIDTH         li1         -           170       0        # Min li1 width 0.17 um
+li.3          SPACE         li1         -           170       0        # Min li1 spacing 0.17 um
+li.6          MIN_AREA      li1         -           56100     0        # Min li1 area 0.0561 um^2
+
+# === [6] MCON (67/44) ===
+ct.1          VIA_ARRAY     mcon        -           170       190:190  # mcon 170nm square, min space 190nm
+ct.4          ENCLOSING     li1         mcon        0         0        # mcon must be enclosed by li1
+m1.4          ENCLOSING     met1        mcon        30        60       # Min met1 enclose mcon 0.03/0.06 um
+
+# === [7] METAL 1 (68/20) ===
+m1.1          WIDTH         met1        -           140       0        # Min met1 width 0.14 um
+m1.2          SPACE         met1        -           140       0        # Min met1 spacing 0.14 um
+m1.3ab        WIDE_SPACE    met1        -           3000      280      # Min 3um wide met1 spacing 0.28 um
+m1.6          MIN_AREA      met1        -           83000     0        # Min met1 area 0.083 um^2
+m1.7          MIN_HOLE_AREA met1        -           140000    0        # Min met1 enclosed hole area 0.14 um^2
+
+# === [8] VIA1 (68/44) ===
+via.1a        VIA_ARRAY     via1        -           150       170:170  # via1 150nm square, min space 170nm
+via.4a        ENCLOSING     met1        via1        55        85       # Min met1 enclose via1 0.055/0.085 um
+m2.4          ENCLOSING     met2        via1        55        85       # Min met2 enclose via1 0.055/0.085 um
+
+# === [9] METAL 2 (69/20) ===
+m2.1          WIDTH         met2        -           140       0        # Min met2 width 0.14 um
+m2.2          SPACE         met2        -           140       0        # Min met2 spacing 0.14 um
+m2.3ab        WIDE_SPACE    met2        -           3000      280      # Min 3um wide met2 spacing 0.28 um
+m2.6          MIN_AREA      met2        -           67600     0        # Min met2 area 0.0676 um^2
+m2.7          MIN_HOLE_AREA met2        -           140000    0        # Min met2 enclosed hole area 0.14 um^2
+
+# === [10] VIA2 (69/44) ===
+via2.1a       VIA_ARRAY     via2        -           200       200:200  # via2 200nm square, min space 200nm
+via2.4        ENCLOSING     met2        via2        40        85       # Min met2 enclose via2 0.04/0.085 um
+m3.4          ENCLOSING     met3        via2        65        65       # Min met3 enclose via2 0.065 um
+
+# === [11] METAL 3 (70/20) ===
+m3.1          WIDTH         met3        -           300       0        # Min met3 width 0.30 um
+m3.2          SPACE         met3        -           300       0        # Min met3 spacing 0.30 um
+m3.3cd        WIDE_SPACE    met3        -           3000      400      # Min 3um wide met3 spacing 0.40 um
+m3.6          MIN_AREA      met3        -           240000    0        # Min met3 area 0.240 um^2
+m3.7          MIN_HOLE_AREA met3        -           200000    0        # Min met3 enclosed hole area 0.20 um^2
+
+# === [12] VIA3 (70/44) ===
+via3.1        VIA_ARRAY     via3        -           200       200:200  # via3 200nm square, min space 200nm
+via3.4        ENCLOSING     met3        via3        60        90       # Min met3 enclose via3 0.06/0.09 um
+m4.3          ENCLOSING     met4        via3        65        65       # Min met4 enclose via3 0.065 um
+
+# === [13] METAL 4 (71/20) ===
+m4.1          WIDTH         met4        -           300       0        # Min met4 width 0.30 um
+m4.2          SPACE         met4        -           300       0        # Min met4 spacing 0.30 um
+m4.5ab        WIDE_SPACE    met4        -           3000      400      # Min 3um wide met4 spacing 0.40 um
+m4.4a         MIN_AREA      met4        -           240000    0        # Min met4 area 0.240 um^2
+m4.7          MIN_HOLE_AREA met4        -           200000    0        # Min met4 enclosed hole area 0.20 um^2
+
+# === [14] VIA4 (71/44) ===
+via4.1        VIA_ARRAY     via4        -           800       800:800  # via4 800nm square, min space 800nm
+via4.4        ENCLOSING     met4        via4        190       190      # Min met4 enclose via4 0.19 um
+m5.3          ENCLOSING     met5        via4        310       310      # Min met5 enclose via4 0.31 um
+
+# === [15] METAL 5 (72/20) & PROHIBITED RDL (74/20) ===
+m5.1          WIDTH         met5        -           1600      0        # Min met5 width 1.60 um
+m5.2          SPACE         met5        -           1600      0        # Min met5 spacing 1.60 um
+m5.4          MIN_AREA      met5        -           4000000   0        # Min met5 area 4.00 um^2
+m5.7          MIN_HOLE_AREA met5        -           140000    0        # Min met5 enclosed hole area 0.14 um^2
+MR_rdl.CON.1  NON_EMPTY     rdl         -           0         0        # Use of RDL layer (74/20) is prohibited
+
+# === [16] SKYWATER SKY130B HfOx ReRAM (201/20) ===
+reram.1       WIDTH         reram       -           100       0        # Min ReRAM filament cell width >= 0.10 um
+reram.2       SPACE         reram       -           200       0        # Min ReRAM cell-to-cell spacing >= 0.20 um
+reram.enc_m1  ENCLOSING     met1        reram       50        50       # Bottom electrode met1 encloses ReRAM
+reram.enc_m2  ENCLOSING     met2        reram       50        50       # Top electrode met2 encloses ReRAM

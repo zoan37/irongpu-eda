@@ -46,6 +46,24 @@ Write GPU EDA kernels once with `include/gpu_compat.h` (HIP/CUDA) plus our nativ
 
 ---
 
+## SkyWater `sky130B` (130 nm, 5LM + LI1 + HfOx ReRAM) Native GPU Signoff Suite
+
+Benchmarked on the real **`IronSE-04` (`203.3 MB` GDSII, `937,384` routed `met1–met5` segments, `11.80M` antenna islands, `sky130B` + 256-cell 1T1R ReRAM)** tapeout on 1× AMD Radeon AI PRO R9700 (`gfx1201`):
+
+| Engine | SkyWater `sky130B` Workload | AMD Radeon AI PRO R9700 (`HIP`) | Verification |
+| :--- | :--- | :---: | :--- |
+| **`irongpu_gds_audit --pdk sky130B`** | Zero-dep `203.3 MB` raw binary GDSII stream audit (`1 nm` DBU, `5 nm` grid, zero-area, `45°` angles, `mcon`/`via1–4` cut shapes, prohibited RDL `74/20`, optional `--slot caravel` `2920×3520 µm`) | **`3.53 ms`** GPU (`0.58 s` total) | `0/0/0/0` PASS (`1,881,844` polys) |
+| **`irongpu_render --mode sky130`** | 10-layer `sky130B` optical die-shot (`diff`, `poly`, `li1`, `met1–met5`, `reram`, `pad`), **4K `3×3` SSAA** (`150.1M` subpixels, `22.19M` prims) | **`844.71 ms`** GPU (`2.78 s` total, overlapped) | Zero KLayout / Zero Python |
+| **`irongpu_extract_sky130 --antenna3d`** | Zero-KLayout native C++17 flattener + parallel merger → **27 edge + 6 via layers** + **13-stage `IG3A0001` (`mode=130`) 3D Antenna graph** (`11.80M` islands, `14.98M` links) | **`12.92 s`** CPU (overlapped w/ GPU render) | Zero KLayout / Zero Python |
+| **`irongpu_drc_engine decks/sky130B_full.deck`** | **67 official `sky130B_mr.drc` rules** (FEOL, implants `npc`/`nsdm`/`psdm`/`hvtp`/`hvi`, wide-metal `m1.3ab`/`m2.3ab`/`m3.3cd`/`m4.5ab`, `MIN_HOLE_AREA` `m1.7..m5.7`, vias, prohibited RDL, HfOx ReRAM) w/ exact KLayout `angle_limit(90)` | **`3.70 s`** GPU (**`67/67 CLEAN`, `0` vios**) | Matches Magic & KLayout `0`-error GDSII + `12/12` bug-injection tests |
+| **`irongpu_antenna_3d` (`mode=130`)** | **13-stage bottom-up GPU Union-Find 3D plasma antenna** (`poly → licon → li1 → mcon → met1–met5`) with exact `sky130_fd_sc_hd__nom.tlef` PWL diode protection curves | **`46.06 ms`** GPU (`11.80M` islands) | Live-validated against OpenROAD `check_antennas` (`46` `met3` pins!) + synthetic PWL tests |
+| **`irongpu_density --pdk sky130B`** | 8-layer (`diff`, `poly`, `li1`, `met1–met5`) Green's-Theorem exact global + `400×400 µm` window CMP density | **`34.25 ms`** GPU | Exact `50.0000%` analytical check across `8/8` layers |
+| **`irongpu_xtalk --pdk sky130B` & `irongpu_fib --pdk sky130B`** | 1.8V lateral capacitive crosstalk (`351.36M` pairs, `sky130B` `nom.tlef` cap) + 3D Ga+ FIB microprobe ray-tracer (`418.37B` ray-cone tests) | **`12.48 ms`** XTalk / **`583.08 ms`** FIB | `RO-to-RO = 0.43 fF < 50 fF`, `94.8%` @ `2 µm` FIB occlusion |
+| **`irongpu_place --laser-disperse UM`** | Lean-4-proved 2D Euclidean pair-repulsion force (`k_laser_disperse_grad`) inside GPU Nesterov electrostatic placer | `< 1 ms/iter` | Separates sensitive DOM/`IronCQ-16` pairs strictly beyond laser spot diameter |
+| **`precheck/irongpu_sky130_precheck.py`** | One-command 8-stage 100% GPU-native `sky130B` signoff orchestrator (`tests/test_sky130_gpu.py`: **`12/12 PASS`**; GF180 `tests/test_diff_equiv.py`: **`68/68 PASS`**) | **`27.34 s`** cold E2E (`203.3 MB` GDS + DEF) | Complete drop-in pre-flight suite |
+
+---
+
 ## End-to-End GPU ASIC Implementation & Side-Channel Frontier (AMD Radeon AI PRO R9700 `gfx1201`)
 
 Benchmarked on the real **`IronSE-03` (`188,163` routed nets, `2,005,147` metal wire segments, `31.54 m` wirelength)** and **`IronSE-02` Rev 2.7 (`139.9 MB` GDSII)** chips:

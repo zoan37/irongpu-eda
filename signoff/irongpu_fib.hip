@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <string>
 #include <chrono>
 
 
@@ -52,6 +53,7 @@ __global__ void fib_raytrace_kernel(
     int n_all,
     const int* __restrict__ target_idx,
     int n_targets,
+    float half_wire_um,
     uint32_t* __restrict__ out_mask // bit0: occluded @ 0.5um, bit1: @ 1.0um, bit2: @ 2.0um, bits[15:8]: upper hits @ 1.0um
 ) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -62,11 +64,11 @@ __global__ void fib_raytrace_kernel(
     float my = 0.5f * (t.y0 + t.y1);
     uint16_t t_layer = t.layer;
 
-    // Crater radii + half-wire width (~0.14 um on GF180MCU)
-    const float r05_2 = (0.25f + 0.14f) * (0.25f + 0.14f);
-    const float r10_2 = (0.50f + 0.14f) * (0.50f + 0.14f);
-    const float r20_2 = (1.00f + 0.14f) * (1.00f + 0.14f);
-    const float bound = 1.20f;
+    // Crater radii + half-wire width (~0.14 um on GF180MCU, ~0.07 um on SKY130B)
+    const float r05_2 = (0.25f + half_wire_um) * (0.25f + half_wire_um);
+    const float r10_2 = (0.50f + half_wire_um) * (0.50f + half_wire_um);
+    const float r20_2 = (1.00f + half_wire_um) * (1.00f + half_wire_um);
+    const float bound = 1.05f + half_wire_um;
 
     uint32_t flags = 0;
     uint32_t hits_10 = 0;
@@ -92,10 +94,21 @@ __global__ void fib_raytrace_kernel(
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Usage: %s <xtalk.bin> [gpu_id]\n", argv[0]);
+        printf("Usage: %s <xtalk.bin> [gpu_id] [--pdk gf180|sky130B]\n", argv[0]);
         return 1;
     }
-    int gpu_id = (argc >= 3) ? atoi(argv[2]) : 0;
+    int gpu_id = 0;
+    bool is_sky130 = false;
+    for (int a = 2; a < argc; ++a) {
+        std::string s = argv[a];
+        if (s == "--sky130" || s == "--sky130B") is_sky130 = true;
+        else if (s == "--pdk" && a + 1 < argc) {
+            std::string p = argv[++a];
+            if (p == "sky130" || p == "sky130B" || p == "sky130A") is_sky130 = true;
+        }
+        else if (s == "--gpu" && a + 1 < argc) gpu_id = atoi(argv[++a]);
+        else if (a == 2 && s[0] != '-') gpu_id = atoi(s.c_str());
+    }
     HIP_CHECK(hipSetDevice(gpu_id));
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
@@ -140,10 +153,11 @@ int main(int argc, char** argv) {
     int threads = 128;
     int blocks = ((int)targets.size() + threads - 1) / threads;
 
+    const float half_wire_um = is_sky130 ? 0.07f : 0.14f;
     HIP_CHECK(hipDeviceSynchronize());
     auto t0 = std::chrono::high_resolution_clock::now();
     hipLaunchKernelGGL(fib_raytrace_kernel, dim3(blocks), dim3(threads), 0, 0,
-                       d_segs, (int)n_segs, d_tidx, (int)targets.size(), d_out);
+                       d_segs, (int)n_segs, d_tidx, (int)targets.size(), half_wire_um, d_out);
     HIP_CHECK(hipDeviceSynchronize());
     auto t1 = std::chrono::high_resolution_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -166,17 +180,19 @@ int main(int argc, char** argv) {
     }
 
     double ray_checks = (double)targets.size() * (double)n_segs;
+    auto pct = [](int a, int b) { return b > 0 ? 100.0 * a / b : 0.0; };
     printf("\n==============================================================================\n");
-    printf("  IronGPU-FIB (Tool #22): FOCUSED ION BEAM (FIB) 3D MICROPROBE RAY-TRACER\n");
+    printf("  IronGPU-FIB (Tool #22): FOCUSED ION BEAM (FIB) 3D MICROPROBE RAY-TRACER (%s)\n",
+           is_sky130 ? "SKY130B" : "GF180MCU");
     printf("==============================================================================\n");
     printf("  GPU Device:         %s | Routed Wire Stack: %u Metal1-5 segments\n", prop.name, n_segs);
     printf("  3D Ray-Seg Checks:  %.2f BILLION segment-cone tests in %.2f ms!\n", ray_checks / 1e9, ms);
-    printf("  [1] Dual-Rail Lockstep (66 FFs, %d segs | M1:%d M2:%d M3:%d M4:%d M5:%d):\n",
+    printf("  [1] Security/Masked Nets (%d segs | M1:%d M2:%d M3:%d M4:%d M5:%d):\n",
            tot[1], layer_cnt[1][1], layer_cnt[1][2], layer_cnt[1][3], layer_cnt[1][4], layer_cnt[1][5]);
     printf("      Blocked by upper metal: 0.5um=%.1f%% | 1.0um=%.1f%% | 2.0um=%.1f%% (avg %.2f wires/1um cone)\n",
-           100.0 * occ05[1] / tot[1], 100.0 * occ10[1] / tot[1], 100.0 * occ20[1] / tot[1], sum_hits10[1] / tot[1]);
-    printf("      Exposed top-metal M5 segs: %d / %d (%.1f%%) -> Gen-1 natural depth + dual-rail lockstep!\n",
-           top_m5[1], tot[1], 100.0 * top_m5[1] / tot[1]);
+           pct(occ05[1], tot[1]), pct(occ10[1], tot[1]), pct(occ20[1], tot[1]), tot[1] > 0 ? sum_hits10[1] / tot[1] : 0.0);
+    printf("      Exposed top-metal M5 segs: %d / %d (%.1f%%)\n",
+           top_m5[1], tot[1], pct(top_m5[1], tot[1]));
     printf("  [2] 42 Physical Ring Oscillators (%d segs | M1:%d M2:%d M3:%d M4:%d M5:%d):\n",
            tot[2], layer_cnt[2][1], layer_cnt[2][2], layer_cnt[2][3], layer_cnt[2][4], layer_cnt[2][5]);
     printf("      Blocked by upper metal: 0.5um=%.1f%% | 1.0um=%.1f%% | 2.0um=%.1f%% (avg %.2f wires/1um cone)\n",

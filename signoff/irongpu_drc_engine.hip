@@ -413,6 +413,10 @@ __global__ void k_width_space(
                     double vx = pbx - pax, vy = pby - pay;
                     double sa = vx * nax + vy * nay;
                     double sb = (-vx) * nbx + (-vy) * nby;
+                    // Exact KLayout angle_limit(90): same-polygon edges only interact in WIDTH/SPACE
+                    // when their inward normals oppose (angle < 90 deg, i.e. na · nb < 0), excluding
+                    // legal 90-deg perpendicular staircase jogs inside standard cells.
+                    if (nax * nbx + nay * nby >= 0.0) continue;
                     if (check_width && sa > 0.0 && sb > 0.0 && d2 < (double)min_w2) {
                         double mx = 0.5 * (pax + pbx), my = 0.5 * (pay + pby);
                         double dl = sqrt(d2);

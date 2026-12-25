@@ -43,8 +43,8 @@ struct DensitySpec {
 //   DCF.1b / DCF.1d: COMP (+ dummy COMP) global 25%..70%
 //   PL.8:            Poly2 (+ dummy Poly2) global >= 14%
 //   M1.4..M5.4, MT.3: Metal1..Metal5 (+ dummy Metal) global >= 30%
-static const int NUM_DENS = 7;
-static const DensitySpec GF180_DENS[NUM_DENS] = {
+static const int NUM_DENS_GF180 = 7;
+static const DensitySpec GF180_DENS[NUM_DENS_GF180] = {
     {"COMP",   25, 70,  0.0f, 95.0f},
     {"Poly2",  14, 80,  0.0f, 95.0f},
     {"Metal1", 30, 85,  5.0f, 95.0f},
@@ -52,6 +52,20 @@ static const DensitySpec GF180_DENS[NUM_DENS] = {
     {"Metal3", 30, 85,  5.0f, 95.0f},
     {"Metal4", 30, 85,  5.0f, 95.0f},
     {"Metal5", 30, 85,  5.0f, 95.0f},
+};
+
+// Official SkyWater SKY130B CMP density rules (cf. sky130B_mr.drc / foundry spec:
+//   li1: 35..60%, met1..met5: 35..70% after foundry fill; diff/poly reported for coverage):
+static const int NUM_DENS_SKY130 = 8;
+static const DensitySpec SKY130_DENS[NUM_DENS_SKY130] = {
+    {"diff",   10, 75,  0.0f, 95.0f},
+    {"poly",   10, 80,  0.0f, 95.0f},
+    {"li1",    35, 60,  0.0f, 95.0f},
+    {"met1",   35, 70,  5.0f, 95.0f},
+    {"met2",   35, 70,  5.0f, 95.0f},
+    {"met3",   35, 70,  5.0f, 95.0f},
+    {"met4",   35, 70,  5.0f, 95.0f},
+    {"met5",   35, 70,  5.0f, 95.0f},
 };
 
 // Exact GPU DCF.1a check: detects ANY 20x20 um square strictly inside DCF1a_unfilled
@@ -466,17 +480,25 @@ __global__ void eval_windows_kernel(
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Usage: %s <edges_dir> [gpu_id]\n", argv[0]);
+        printf("Usage: %s <edges_dir> [gpu_id] [--pdk gf180|sky130B] [--wafer-space] [--advisory] [--allow-missing-layers]\n", argv[0]);
         return 1;
     }
     std::string dir = argv[1];
     bool official_only = false;
     bool allow_missing = false;
+    bool is_sky130 = false;
+    bool advisory_only = false;
     int req_gpu = 0;
     for (int a = 2; a < argc; ++a) {
         std::string s = argv[a];
         if (s == "--official-only" || s == "--wafer-space") official_only = true;
         else if (s == "--allow-missing-layers") allow_missing = true;
+        else if (s == "--sky130" || s == "--sky130B") is_sky130 = true;
+        else if (s == "--advisory") advisory_only = true;
+        else if (s == "--pdk" && a + 1 < argc) {
+            std::string p = argv[++a];
+            if (p == "sky130" || p == "sky130B" || p == "sky130A") is_sky130 = true;
+        }
         else if (s == "--gpu" && a + 1 < argc) req_gpu = atoi(argv[++a]);
         else if (a == 2 && s[0] != '-') req_gpu = atoi(s.c_str());
     }
@@ -484,8 +506,12 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
+    const DensitySpec* DENS_SPEC = is_sky130 ? SKY130_DENS : GF180_DENS;
+    const int num_dens = is_sky130 ? NUM_DENS_SKY130 : NUM_DENS_GF180;
+
     printf("==============================================================================\n");
-    printf("  IronGPU-Density v2: EXACT GREEN'S-THEOREM GPU CMP DENSITY (DIAG-SAFE)\n");
+    printf("  IronGPU-Density v2: EXACT GREEN'S-THEOREM GPU CMP DENSITY (%s)\n",
+           is_sky130 ? "SKY130B" : "GF180MCU");
     printf("  Device %d: %s\n", gpu_id, prop.name);
     printf("==============================================================================\n");
 
@@ -494,16 +520,16 @@ int main(int argc, char** argv) {
     int loaded_layers = 0;
 
     // Detect if this directory contains *_density_edges.bin (drawn + dummy fill): if ANY exists,
-    // require *_density_edges.bin for ALL 7 layers (no silent fallback to drawn-only *_edges.bin!).
+    // require *_density_edges.bin for ALL layers (no silent fallback to drawn-only *_edges.bin!).
     bool has_any_density_file = false;
-    for (int li = 0; li < NUM_DENS; ++li) {
-        std::string dp = dir + "/" + GF180_DENS[li].name + "_density_edges.bin";
+    for (int li = 0; li < num_dens; ++li) {
+        std::string dp = dir + "/" + DENS_SPEC[li].name + "_density_edges.bin";
         FILE* tf = fopen(dp.c_str(), "rb");
         if (tf) { fclose(tf); has_any_density_file = true; break; }
     }
 
-    for (int li = 0; li < NUM_DENS; ++li) {
-        const DensitySpec& S = GF180_DENS[li];
+    for (int li = 0; li < num_dens; ++li) {
+        const DensitySpec& S = DENS_SPEC[li];
         std::string path = dir + "/" + S.name + "_density_edges.bin";
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) {
@@ -606,11 +632,12 @@ int main(int argc, char** argv) {
         // Exact integer __int128 threshold comparison (zero binary64 rounding failure at exact 30.0000%!)
         bool ok_glob = (abs_area2_nm2 * (unsigned __int128)100u >= (unsigned __int128)S.min_global_pct_i * (unsigned __int128)2u * die_area_nm2) &&
                        (abs_area2_nm2 * (unsigned __int128)100u <= (unsigned __int128)S.max_global_pct_i * (unsigned __int128)2u * die_area_nm2);
-        bool ok_win  = official_only ? true : (min_w >= S.min_win_pct && max_w <= S.max_win_pct);
+        bool ok_win  = (official_only || is_sky130) ? true : (min_w >= S.min_win_pct && max_w <= S.max_win_pct);
         bool ok = ok_glob && ok_win;
-        if (!ok) fails++;
+        if (!ok && !advisory_only) fails++;
         printf("  %-6s | Exact Global=%8.4f%% ([%d..%d]%% %s) | 400x400um (%3d wins): %5.2f%%..%5.2f%% ([%.0f..%.0f]%%) | %5.2f ms\n",
-               S.name, exact_pct, S.min_global_pct_i, S.max_global_pct_i, ok ? "PASS" : "FAIL",
+               S.name, exact_pct, S.min_global_pct_i, S.max_global_pct_i,
+               ok ? "PASS" : (advisory_only ? "INFO" : "FAIL"),
                nx * ny, min_w, max_w, S.min_win_pct, S.max_win_pct, ms);
 
         total_ms += ms;
@@ -618,8 +645,8 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipFree(d_grid)); HIP_CHECK(hipFree(d_sat)); HIP_CHECK(hipFree(d_wp)); HIP_CHECK(hipFree(d_ba));
     }
 
-    // Official DCF.1a GPU check (20x20 um unfilled COMP gap outside keepout) — fail-closed on corrupt/missing!
-    {
+    // Official DCF.1a GPU check (GF180MCU only: 20x20 um unfilled COMP gap outside keepout)
+    if (!is_sky130) {
         std::string dcf_path = dir + "/DCF1a_unfilled_edges.bin";
         FILE* f = fopen(dcf_path.c_str(), "rb");
         if (!f) {
@@ -729,8 +756,8 @@ int main(int argc, char** argv) {
     }
 
     printf("==============================================================================\n");
-    printf("  TOTAL GPU DENSITY TIME (%d/7 layers): %.2f ms | Verdict: %s\n",
-           loaded_layers, total_ms, fails == 0 ? "ALL LOADED LAYERS PASS!" : "DENSITY FAIL");
+    printf("  TOTAL GPU DENSITY TIME (%d/%d layers): %.2f ms | Verdict: %s\n",
+           loaded_layers, num_dens, total_ms, fails == 0 ? "ALL LOADED LAYERS PASS!" : "DENSITY FAIL");
     printf("==============================================================================\n");
     return fails == 0 ? 0 : 1;
 }

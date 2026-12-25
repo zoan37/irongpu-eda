@@ -314,6 +314,21 @@ int main(int argc, char** argv) {
             {"Pad",    37, 0, -1, 0xC0, 0xC0, 0xC0, 1.00f},
         };
         bg_r = 0.03f; bg_g = 0.04f; bg_b = 0.05f;
+    } else if (mode == "sky130") {
+        // Vibrant optical multi-layer render for SkyWater SKY130B (+ HfOx ReRAM 201/20!)
+        styles = {
+            {"diff",   65, 20, -1, 0x1F, 0x8A, 0x4C, 0.60f},
+            {"poly",   66, 20, -1, 0xC8, 0x37, 0x37, 0.68f},
+            {"li1",    67, 20, -1, 0x63, 0x4B, 0xB8, 0.62f},
+            {"met1",   68, 20, -1, 0x2B, 0x6C, 0xD6, 0.72f},
+            {"met2",   69, 20, -1, 0x9C, 0x3D, 0xB8, 0.75f},
+            {"met3",   70, 20, -1, 0x18, 0xB5, 0xB8, 0.78f},
+            {"met4",   71, 20, -1, 0xE8, 0x83, 0x2A, 0.84f},
+            {"met5",   72, 20, -1, 0xF2, 0xD1, 0x4E, 0.90f},
+            {"reram", 201, 20, -1, 0xFF, 0x2A, 0xD4, 1.00f},
+            {"pad",    76, 20, -1, 0xD8, 0xDE, 0xE9, 1.00f},
+        };
+        bg_r = 0.035f; bg_g = 0.043f; bg_b = 0.067f;
     } else {
         styles = {
             {"COMP",   22, 0,  4, 0x1F, 0x8A, 0x4C, 0.65f},
@@ -335,9 +350,10 @@ int main(int argc, char** argv) {
         wanted.insert(irongpu::gds::layer_key(s.gds_layer, s.gds_dtype));
         if (s.dummy_dtype >= 0) wanted.insert(irongpu::gds::layer_key(s.gds_layer, s.dummy_dtype));
     }
-    // Include PR_bndry (0/0) and GUARD_RING_MK (167/5) to ensure exact die bbox
+    // Include GF180 PR_bndry (0/0), GUARD_RING_MK (167/5) and SKY130 prBoundary (235/4)
     wanted.insert(irongpu::gds::layer_key(0, 0));
     wanted.insert(irongpu::gds::layer_key(167, 5));
+    wanted.insert(irongpu::gds::layer_key(235, 4));
 
     auto fg = irongpu::gds::read_and_flatten_gds(gds_path, top_override, wanted, num_threads);
     if (!fg.ok || !fg.die_bbox.valid()) {
