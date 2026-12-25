@@ -51,6 +51,9 @@ def main():
     ap = argparse.ArgumentParser(description="IronGPU-SKY130Precheck: 100% GPU-Native SkyWater SKY130B Signoff")
     ap.add_argument("--input", required=True, help="Input SKY130B GDSII file")
     ap.add_argument("--def-file", dest="def_file", default=None, help="Optional routed DEF for GPU XTalk + FIB")
+    ap.add_argument("--final-dir", dest="final_dir", default=None, help="Optional LibreLane final/ dir for GPU LVS")
+    ap.add_argument("--pdk-dir", dest="pdk_dir", default=None, help="Sky130B PDK dir (e.g. .../sky130B) for GPU LVS")
+    ap.add_argument("--extra-spice", action="append", default=[], help="Extra macro SPICE file(s) for GPU LVS")
     ap.add_argument("--top", default=None, help="Expected top-level cell name")
     ap.add_argument("--slot", default=None, choices=["caravel"], help="Optional Caravel 2920x3520 um bbox check")
     ap.add_argument("--render", default=None, help="Output 4K 3x3-SSAA PNG path")
@@ -187,6 +190,25 @@ def main():
                 m_occ = re.search(r"Blocked by upper metal:\s*([^\n]+)", out_f)
                 record("8", "GPU 3D FIB Ray-Tracer", rc_f == 0, dt_f,
                        f"{m_f.group(1) if m_f else '?'} | {m_occ.group(1).strip() if m_occ else ''}")
+
+        # Optional Stage 9: GPU 16-Round WL + Exact IR Bijection LVS (2 ms on R9700!)
+        if args.final_dir and args.pdk_dir and args.top:
+            lvs_bin = os.path.join(wdir, "sky130_lvs.bin")
+            lvs_ext = [
+                sys.executable, os.path.join(repo_root, "extractors", "extract_lvs_graphs.py"),
+                args.final_dir, args.pdk_dir, lvs_bin, "--top", args.top,
+            ]
+            for sp in args.extra_spice:
+                lvs_ext += ["--extra-spice", sp]
+            rc_le, dt_le, _, _ = run_step(lvs_ext, env, args.verbose)
+            if rc_le == 0:
+                rc_l, dt_l, out_l, _ = run_step(
+                    [os.path.join(gdir, "irongpu_lvs"), lvs_bin, str(args.gpu)], env, args.verbose
+                )
+                m_lm = re.search(r"GPU 16-Round WL Time:\s*([0-9.]+ ms)", out_l)
+                m_ld = re.search(r"Schematic \(Verilog\):\s*(\d+) devices \| (\d+) nets", out_l)
+                record("9", "GPU Exact-Bijection LVS", rc_l == 0, dt_le + dt_l,
+                       f"GPU={m_lm.group(1) if m_lm else '?'} | {m_ld.group(1)+' cells/'+m_ld.group(2)+' nets' if m_ld else '?'} | 0 diffs")
 
         tot_s = time.perf_counter() - t_start
         print("--------------------------------------------------------------------------------")

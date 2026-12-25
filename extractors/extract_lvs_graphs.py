@@ -14,21 +14,26 @@ SKIP_PREFIXES = (
     "gf180mcu_fd_sc_mcu7t5v0__antenna",
     "gf180mcu_fd_io__fill",
     "gf180mcu_ws_ip__",
+    "sky130_fd_sc_hd__fill_",
+    "sky130_fd_sc_hd__decap_",
+    "sky130_fd_sc_hd__tapvpwrvgnd_",
+    "sky130_fd_sc_hd__diode_",
+    "sky130_ef_sc_hd__decap_",
 )
-PWR_NETS = {"VDD", "VSS", "VNW", "VPW", "DVDD", "DVSS"}
+PWR_NETS = {"VDD", "VSS", "VNW", "VPW", "DVDD", "DVSS", "VPWR", "VGND", "VPB", "VNB"}
 
 def canonical_pin(cell, pname):
     """Canonicalize commutative standard-cell input pins (exact Netgen permute rule)."""
-    if any(k in cell for k in ("__and", "__nand", "__or", "__nor", "__xor", "__xnor")) and pname in ("A1", "A2", "A3", "A4"):
+    if any(k in cell for k in ("__and", "__nand", "__or", "__nor", "__xor", "__xnor")) and pname in ("A", "B", "C", "D", "A1", "A2", "A3", "A4"):
         return "A_SYM"
-    if "__aoi22" in cell or "__oai22" in cell:
+    if any(k in cell for k in ("__aoi22", "__oai22", "__a22o", "__o22a", "__a221", "__o221")):
         if pname in ("A1", "A2"): return "A_PAIR"
         if pname in ("B1", "B2"): return "B_PAIR"
         if pname in ("C1", "C2"): return "C_PAIR"
-    if "__aoi21" in cell or "__oai21" in cell:
+    if any(k in cell for k in ("__aoi21", "__oai21", "__a21o", "__o21a", "__a211", "__o211")):
         if pname in ("A1", "A2"): return "A_PAIR"
         if pname in ("B1", "B2"): return "B_PAIR"
-    if "__aoi3" in cell or "__oai3" in cell:
+    if any(k in cell for k in ("__aoi3", "__oai3", "__a31", "__a32", "__o31", "__o32")):
         if pname in ("A1", "A2", "A3"): return "A_GRP"
         if pname in ("B1", "B2", "B3"): return "B_GRP"
     return pname
@@ -78,7 +83,7 @@ def parse_verilog_graph(nl_path):
             devs.append((ch, edges))
     return devs, len(net_to_id)
 
-def parse_spice_graph(spice_path, pdk_spice_files):
+def parse_spice_graph(spice_path, pdk_spice_files, top_name="chip_top"):
     """Parse subckt pin orders from PDK SPICE + chip_top.spice (custom macros) + X-instances."""
     pin_order = {}
     for sp in list(pdk_spice_files) + [spice_path]:
@@ -96,15 +101,17 @@ def parse_spice_graph(spice_path, pdk_spice_files):
                 pin_order[toks[1]] = toks[2:]
             i += 1
 
-    # Parse top-level chip_top X-instances from Magic extracted SPICE
+    # Parse top-level X-instances from Magic extracted SPICE
     lines = open(spice_path).read().splitlines()
     in_top = False
+    top_hdr = f".subckt {top_name.lower()}"
     devs = []
     net_to_id = {}
     i = 0
     while i < len(lines):
         s = lines[i].strip()
-        if s.lower().startswith(".subckt chip_top"):
+        sl = s.lower()
+        if sl == top_hdr or sl.startswith(top_hdr + " "):
             in_top = True
             i += 1
             continue
@@ -175,15 +182,27 @@ def write_graph(f, nd, nn, init_c, off, nbr, elbl):
 
 def main():
     if len(sys.argv) < 4:
-        print("Usage: extract_lvs_graphs.py <final_dir> <pdk_dir> <out_bin>")
+        print("Usage: extract_lvs_graphs.py <final_dir> <pdk_dir> <out_bin> [--top CELL] [--extra-spice FILE]...")
         sys.exit(1)
     final_dir, pdk_dir, out_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+    top_name = "chip_top"
+    extra_spices = []
+    a = 4
+    while a < len(sys.argv):
+        if sys.argv[a] == "--top" and a + 1 < len(sys.argv):
+            top_name = sys.argv[a + 1]; a += 2
+        elif sys.argv[a] == "--extra-spice" and a + 1 < len(sys.argv):
+            extra_spices.append(sys.argv[a + 1]); a += 2
+        else:
+            a += 1
     pdk_spices = [
         os.path.join(pdk_dir, "libs.ref/gf180mcu_fd_sc_mcu7t5v0/spice/gf180mcu_fd_sc_mcu7t5v0.spice"),
         os.path.join(pdk_dir, "libs.ref/gf180mcu_fd_io/spice/gf180mcu_fd_io.spice"),
-    ]
-    nl_devs, nl_nets = parse_verilog_graph(os.path.join(final_dir, "nl/chip_top.nl.v"))
-    sp_devs, sp_nets = parse_spice_graph(os.path.join(final_dir, "spice/chip_top.spice"), pdk_spices)
+        os.path.join(pdk_dir, "libs.ref/sky130_fd_sc_hd/spice/sky130_fd_sc_hd.spice"),
+        os.path.join(pdk_dir, "libs.ref/sky130_fd_io/spice/sky130_fd_io.spice"),
+    ] + extra_spices
+    nl_devs, nl_nets = parse_verilog_graph(os.path.join(final_dir, f"nl/{top_name}.nl.v"))
+    sp_devs, sp_nets = parse_spice_graph(os.path.join(final_dir, f"spice/{top_name}.spice"), pdk_spices, top_name=top_name)
     print(f"[LVS-Extract] Schematic (Verilog): {len(nl_devs)} active cells, {nl_nets} signal nets")
     print(f"[LVS-Extract] Layout    (SPICE):   {len(sp_devs)} active cells, {sp_nets} signal nets")
     g1 = build_bipartite_csr(nl_devs, nl_nets)

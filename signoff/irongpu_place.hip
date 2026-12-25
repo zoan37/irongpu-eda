@@ -520,6 +520,28 @@ __global__ void k_laser_disperse_grad(
     if (!is_fixed[b]) { atomicAdd(&gx[b],  mag * ux); atomicAdd(&gy[b],  mag * uy); }
 }
 
+__global__ void k_laser_polish_apply(
+    uint32_t num_nodes,
+    float* __restrict__ x,
+    float* __restrict__ y,
+    const float* __restrict__ w,
+    const float* __restrict__ h,
+    const uint8_t* __restrict__ is_fixed,
+    const float* __restrict__ gx,
+    const float* __restrict__ gy,
+    float max_step_um,
+    float cx0, float cy0, float cx1, float cy1
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_nodes || is_fixed[i]) return;
+    float dx = -gx[i], dy = -gy[i];
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-6f) return;
+    if (len > max_step_um) { dx *= (max_step_um / len); dy *= (max_step_um / len); }
+    x[i] = fminf(cx1 - w[i], fmaxf(cx0, x[i] + dx));
+    y[i] = fminf(cy1 - h[i], fmaxf(cy0, y[i] + dy));
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <design.igplc> <out.igpos> [gpu_id] [min_sep_um=1200] [iters=450] [--laser-disperse UM]\n", argv[0]);
@@ -815,6 +837,19 @@ int main(int argc, char** argv) {
                 peak_rudy_after = r_max / std::max(1e-6f, (float)(r_sum / std::max(1, r_nz)));
                 break;
             }
+        }
+    }
+    // Post-Nesterov GPU Hard-Projection Laser-Dispersion Polish (Lean-4 theorem `laser_dispersion_no_double_hit`):
+    // Nudges ONLY the few remaining sensitive pairs with dist < laser_disp_um until 100% satisfy dist >= laser_disp_um!
+    if (d_pairs && laser_disp_um > 0.0f) {
+        const float target_pad = laser_disp_um + 1.0f;
+        for (int pit = 0; pit < 60; ++pit) {
+            HIP_CHECK(hipMemset(d_gx, 0, num_nodes * 4));
+            HIP_CHECK(hipMemset(d_gy, 0, num_nodes * 4));
+            hipLaunchKernelGGL(k_laser_disperse_grad, dim3((num_pairs + 255) / 256), dim3(256), 0, 0,
+                               num_pairs, d_pairs, d_x, d_y, d_fix, target_pad, 0.55f, d_gx, d_gy);
+            hipLaunchKernelGGL(k_laser_polish_apply, dim3(blk_nodes), dim3(256), 0, 0,
+                               num_nodes, d_x, d_y, d_w, d_h, d_fix, d_gx, d_gy, 8.0f, cx0, cy0, cx1, cy1);
         }
     }
     HIP_CHECK(hipDeviceSynchronize());

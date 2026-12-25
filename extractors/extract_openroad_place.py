@@ -64,7 +64,7 @@ def extract_place(odb_in: str, out_path: str):
         is_fixed = 1 if (
             st in ("FIRM", "LOCKED", "COVER")
             or mtype in ("BLOCK", "PAD", "PAD_SPACER", "ENDCAP", "CORE_WELLTAP", "CORE_SPACER", "RING")
-            or any(k in mname for k in ("filltie", "endcap", "fillcap", "fill_", "ws_ip__", "fd_io__", "ironse03_"))
+            or any(k in mname for k in ("filltie", "endcap", "fillcap", "fill_", "decap_", "tapvpwrvgnd_", "ws_ip__", "fd_io__", "ironse03_", "ironse04_"))
         ) else 0
 
         bb = inst.getBBox()
@@ -110,6 +110,44 @@ def extract_place(odb_in: str, out_path: str):
         for bit in bits:
             if (a, bit) in rail_locs and (b, bit) in rail_locs:
                 pairs.append((rail_locs[(a, bit)], rail_locs[(b, bit)]))
+
+    # Also emit IronSE-04 / ED3 / ED4 physical laser-dispersion pairs:
+    #   (1) DOM data<->tag pairs, (2) same-mod-16 IronCQ-16 codeword FFs, (3) multi-share siblings!
+    dom_data, dom_tag = {}, {}
+    cq_groups = {}
+    share_groups = {}
+    for idx, inst in enumerate(insts):
+        if nodes[idx][4]:  # fixed
+            continue
+        mname = inst.getMaster().getName().lower()
+        if "dff" not in mname and "dfxtp" not in mname and "dfrtp" not in mname:
+            continue
+        for it in inst.getITerms():
+            if it.getMTerm().getName() in ("Q", "QN") and it.getNet():
+                qn = it.getNet().getName().replace("\\[", "[").replace("\\]", "]")
+                md = re.search(r"u_dom_data\.(.+)", qn)
+                mt = re.search(r"u_dom_tag\.(.+)", qn)
+                if md: dom_data[md.group(1)] = idx
+                elif mt: dom_tag[mt.group(1)] = idx
+                mc = re.search(r"^(.*?(?:x[0-4]_s[0-4]|ip_in_s[0-4]|ip_out_s[0-4]))\[(\d+)\]$", qn)
+                if mc:
+                    base, bit = mc.group(1), int(mc.group(2))
+                    cq_groups.setdefault((base, bit % 16), []).append(idx)
+                    ms = re.match(r"^(.*)_s([0-4])$", base)
+                    if ms:
+                        share_groups.setdefault((ms.group(1), bit), []).append(idx)
+                break
+    for k, a_idx in dom_data.items():
+        if k in dom_tag:
+            pairs.append((a_idx, dom_tag[k]))
+    for lst in cq_groups.values():
+        for i in range(len(lst)):
+            for j in range(i + 1, len(lst)):
+                pairs.append((lst[i], lst[j]))
+    for lst in share_groups.values():
+        for i in range(len(lst)):
+            for j in range(i + 1, len(lst)):
+                pairs.append((lst[i], lst[j]))
 
     # Extract signal nets (skip power/ground and mega-fanout nets > 256 pins like clk/reset!)
     net_pin_offs = []
