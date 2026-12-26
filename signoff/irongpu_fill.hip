@@ -54,6 +54,13 @@ static const LayerSpec GF180_FILL_LAYERS[5] = {
     {"Metal4", 46, 4, 2500, 2000, 3200},
     {"Metal5", 81, 4, 2500, 2400, 3800},
 };
+static const LayerSpec SKY130_FILL_LAYERS[5] = {
+    {"met1", 68, 20, 1500, 1200, 2200},
+    {"met2", 69, 20, 1500, 1200, 2200},
+    {"met3", 70, 20, 2000, 1600, 2800},
+    {"met4", 71, 20, 2000, 1600, 2800},
+    {"met5", 72, 20, 3000, 2400, 4200},
+};
 static constexpr int32_t DM_KEEPOUT_NM = 6500; // Strictly > GF180MCU DM*.8 6.0 um (+0.5 um grid safety)!
 
 static constexpr int32_t PIX_NM = 500; // 0.5 um grid resolution
@@ -279,16 +286,27 @@ static bool write_gds_fill(const char* path, const std::vector<FillRect> rects[5
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <irongpu_extract_dir> [out_fill.gds] [gpu_id]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <irongpu_extract_dir> [out_fill.gds] [gpu_id] [--pdk gf180mcu|sky130B]\n", argv[0]);
         return 1;
     }
     std::string dir = argv[1];
-    const char* out_gds = (argc > 2 && argv[2][0] != '-') ? argv[2] : nullptr;
+    const char* out_gds = nullptr;
+    int gpu_id_arg = -1;
+    bool is_sky130 = false;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--pdk") == 0 && i + 1 < argc) {
+            is_sky130 = (strstr(argv[++i], "sky130") != nullptr);
+        } else if (argv[i][0] != '-') {
+            if (!out_gds && (strstr(argv[i], ".gds") || argv[i][0] < '0' || argv[i][0] > '9')) out_gds = argv[i];
+            else if (gpu_id_arg < 0) gpu_id_arg = atoi(argv[i]);
+        }
+    }
+    const LayerSpec* FILL_LAYERS = is_sky130 ? SKY130_FILL_LAYERS : GF180_FILL_LAYERS;
 
     int dev_cnt = 0;
     HIP_CHECK(hipGetDeviceCount(&dev_cnt));
     int gpu_id = 0;
-    if (argc > 3) { gpu_id = atoi(argv[3]); if (gpu_id >= dev_cnt) gpu_id = 0; }
+    if (gpu_id_arg >= 0) { gpu_id = gpu_id_arg; if (gpu_id >= dev_cnt) gpu_id = 0; }
     else {
         int best_cus = -1;
         for (int d = 0; d < dev_cnt; ++d) {
@@ -300,7 +318,7 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop; HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
 
     printf("\n==============================================================================\n");
-    printf("  IronGPU-Fill: GPU FOUNDRY-COMPLIANT GF180MCU DUMMY METAL FILL ENGINE\n");
+    printf("  IronGPU-Fill: GPU FOUNDRY-COMPLIANT %s DUMMY METAL FILL ENGINE\n", is_sky130 ? "SKY130B" : "GF180MCU");
     printf("  GPU #%d: %s (%d CUs)\n", gpu_id, prop.name, prop.multiProcessorCount);
     printf("==============================================================================\n");
 
@@ -335,7 +353,7 @@ int main(int argc, char** argv) {
     }
 
     for (int li = 0; li < 5; ++li) {
-        const LayerSpec& S = GF180_FILL_LAYERS[li];
+        const LayerSpec& S = FILL_LAYERS[li];
         std::string path = dir + "/" + S.name + "_edges.bin";
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) { fprintf(stderr, "  [SKIP] missing %s\n", path.c_str()); continue; }

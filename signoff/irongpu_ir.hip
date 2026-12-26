@@ -21,6 +21,7 @@
 #include "gpu_compat.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cmath>
 #include <vector>
@@ -77,23 +78,37 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::string em_path = argv[1];
-    int gpu_id = gpu_select_device((argc > 2) ? atoi(argv[2]) : 0);
+    int gpu_id_arg = 0;
+    bool is_sky130 = false;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--pdk") == 0 && i + 1 < argc) {
+            is_sky130 = (strstr(argv[++i], "sky130") != nullptr);
+        } else if (argv[i][0] != '-') {
+            gpu_id_arg = atoi(argv[i]);
+        }
+    }
+    int gpu_id = gpu_select_device(gpu_id_arg);
     (void)gpu_id;
 
-    std::ifstream jf(em_path);
-    if (!jf.is_open()) { fprintf(stderr, "ERROR: Cannot open %s\n", em_path.c_str()); return 1; }
-    std::ostringstream ss; ss << jf.rdbuf();
-    std::string js = ss.str();
-    auto mean_em = parse_json_array(js, "mean_em");
-    if (mean_em.size() != 640) { fprintf(stderr, "Expected 640 EM bins, got %zu\n", mean_em.size()); return 1; }
+    std::vector<double> mean_em;
+    if (em_path == "uniform") {
+        mean_em.assign(640, 1.0);
+    } else {
+        std::ifstream jf(em_path);
+        if (!jf.is_open()) { fprintf(stderr, "ERROR: Cannot open %s\n", em_path.c_str()); return 1; }
+        std::ostringstream ss; ss << jf.rdbuf();
+        std::string js = ss.str();
+        mean_em = parse_json_array(js, "mean_em");
+        if (mean_em.size() != 640) { fprintf(stderr, "Expected 640 EM bins, got %zu\n", mean_em.size()); return 1; }
+    }
 
-    // 256 x 160 = 40,960 power-grid nodes across the 3.048 x 1.642 mm core (~11.9 x 10.3 um pitch)
     const int NX = 256, NY = 160, N = NX * NY;
-    const float VDD_NOM = 3.300f;
-    // GF180MCU Metal3/Metal4/Metal5 parallel power-grid effective sheet resistance:
-    // Dual 25 um rings + Metal4/Metal5 stripes (1.6 um wide @ 35 um pitch -> R_sq_eff ~ 0.12 ohm/sq)
-    // Conductance g = 1 / R_eff_node (~8.33 S)
-    const float gx = 8.33f, gy = 8.33f;
+    const float VDD_NOM = is_sky130 ? 1.800f : 3.300f;
+    // Parallel power-grid effective sheet conductance (GF180 5LM vs SKY130B met4/met5 PDN)
+    const float gx = is_sky130 ? 10.50f : 8.33f;
+    const float gy = is_sky130 ? 10.50f : 8.33f;
+    const double I_AVG_A  = is_sky130 ? 0.01231 : 0.01181; // 22.16 mW @ 1.8V (SKY130B) vs 38.96 mW @ 3.3V
+    const double I_PEAK_A = I_AVG_A * 5.0;
 
     // Normalize switching weights from IronGPU-EM to total core current:
     // Average dynamic current = 38.96 mW / 3.3V = 11.81 mA; Peak 5x SHA-256 + clock surge = 59.0 mA!
@@ -111,8 +126,8 @@ int main(int argc, char** argv) {
             int by = (y * 20) / NY;
             double w = (mean_em[by * 32 + bx] + 0.25) / sum_em; // fraction of chip power in this 32x20 bin
             double per_node = w / ((NX / 32.0) * (NY / 20.0));
-            h_I_avg[idx]  = (float)(0.01181 * per_node); // 11.81 mA average
-            h_I_peak[idx] = (float)(0.05905 * per_node); // 59.05 mA (5x peak clock+SHA surge!)
+            h_I_avg[idx]  = (float)(I_AVG_A * per_node);
+            h_I_peak[idx] = (float)(I_PEAK_A * per_node);
         }
     }
 
@@ -167,11 +182,11 @@ int main(int argc, char** argv) {
     for (int x = 1; x < NX - 1; ++x) h_pad_deg[(NY - 1) * NX + x] = 0;
     float w3 = solve_case("3. 5x Surge + Open Top VDD Ring",    h_I_peak, h_pad_deg, 3000);
 
-    const float LIMIT_MV = 165.0f;
+    const float LIMIT_MV = is_sky130 ? 90.0f : 165.0f;
     float worst_all = std::max(w1, std::max(w2, w3));
     bool pass = (worst_all <= LIMIT_MV);
-    printf("  Signoff Limit: <= %.1f mV (5.0%% of 3.3V) | Worst=%.3f mV -> %s\n",
-           LIMIT_MV, worst_all, pass ? "PASS" : "FAIL (IR-DROP EXCEEDED!)");
+    printf("  Signoff Limit: <= %.1f mV (5.0%% of %.1fV %s) | Worst=%.3f mV -> %s\n",
+           LIMIT_MV, VDD_NOM, is_sky130 ? "SKY130B" : "GF180MCU", worst_all, pass ? "PASS" : "FAIL (IR-DROP EXCEEDED!)");
     printf("==============================================================================\n");
 
     HIP_CHECK(hipFree(d_V)); HIP_CHECK(hipFree(d_I)); HIP_CHECK(hipFree(d_pad));

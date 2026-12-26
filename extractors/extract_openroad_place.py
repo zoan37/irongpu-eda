@@ -112,15 +112,16 @@ def extract_place(odb_in: str, out_path: str):
                 pairs.append((rail_locs[(a, bit)], rail_locs[(b, bit)]))
 
     # Also emit IronSE-04 / ED3 / ED4 physical laser-dispersion pairs:
-    #   (1) DOM data<->tag pairs, (2) same-mod-16 IronCQ-16 codeword FFs, (3) multi-share siblings!
+    #   (1) DOM data<->tag pairs, (2) shadow *_inv FFs, (3) same-mod-16 IronCQ-16 FFs, (4) multi-share siblings!
     dom_data, dom_tag = {}, {}
+    shadow_pri, shadow_inv = {}, {}
     cq_groups = {}
     share_groups = {}
     for idx, inst in enumerate(insts):
         if nodes[idx][4]:  # fixed
             continue
         mname = inst.getMaster().getName().lower()
-        if "dff" not in mname and "dfxtp" not in mname and "dfrtp" not in mname:
+        if "dff" not in mname and "dfxtp" not in mname and "dfrtp" not in mname and "dfstp" not in mname:
             continue
         for it in inst.getITerms():
             if it.getMTerm().getName() in ("Q", "QN") and it.getNet():
@@ -129,6 +130,11 @@ def extract_place(odb_in: str, out_path: str):
                 mt = re.search(r"u_dom_tag\.(.+)", qn)
                 if md: dom_data[md.group(1)] = idx
                 elif mt: dom_tag[mt.group(1)] = idx
+                mi = re.search(r"^(.*)_inv(\[\d+\])?$", qn)
+                if mi:
+                    shadow_inv[mi.group(1) + (mi.group(2) or "")] = idx
+                else:
+                    shadow_pri[qn] = idx
                 mc = re.search(r"^(.*?(?:x[0-4]_s[0-4]|ip_in_s[0-4]|ip_out_s[0-4]))\[(\d+)\]$", qn)
                 if mc:
                     base, bit = mc.group(1), int(mc.group(2))
@@ -140,6 +146,9 @@ def extract_place(odb_in: str, out_path: str):
     for k, a_idx in dom_data.items():
         if k in dom_tag:
             pairs.append((a_idx, dom_tag[k]))
+    for k, a_idx in shadow_inv.items():
+        if k in shadow_pri:
+            pairs.append((shadow_pri[k], a_idx))
     for lst in cq_groups.values():
         for i in range(len(lst)):
             for j in range(i + 1, len(lst)):
