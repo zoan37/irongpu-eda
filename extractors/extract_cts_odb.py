@@ -19,7 +19,7 @@ import struct
 import time
 import odb
 
-FF_PREFIXES = ("dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq")
+FF_PREFIXES = ("dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq", "__df", "__sdf")
 
 
 def inst_center_um(inst, dbu):
@@ -51,7 +51,7 @@ def main():
         m = inst.getMaster()
         mtype = m.getType()
         mname = m.getName()
-        if mtype == "BLOCK" or "ironse03_" in mname or "ws_ip__" in mname:
+        if mtype == "BLOCK" or "ironse03_" in mname or "ironse04_" in mname or "ws_ip__" in mname:
             bb = inst.getBBox()
             bx0, by0, bx1, by1 = bb.xMin() / dbu, bb.yMin() / dbu, bb.xMax() / dbu, bb.yMax() / dbu
             if bx1 > cx0 and bx0 < cx1 and by1 > cy0 and by0 < cy1:

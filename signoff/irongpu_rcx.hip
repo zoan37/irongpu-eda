@@ -283,14 +283,34 @@ __global__ void k_add_vias(
     net_r_nom[nid] += rv;
 }
 
+static const TechLayer h_TECH_SKY130[5] = {
+    // Official SKY130B 5LM BEOL (sky130_fd_sc_hd__nom.tlef): met1..met5
+    {0.125f, 0.360f, 1.38f, 0.36f, 25.8f, 40.6f},
+    {0.125f, 0.360f, 2.01f, 0.36f, 17.5f, 37.8f},
+    {0.047f, 0.845f, 2.79f, 0.42f, 12.4f, 41.0f},
+    {0.047f, 0.845f, 4.02f, 0.39f,  8.4f, 36.7f},
+    {0.029f, 1.260f, 5.37f, 1.00f,  6.3f, 38.9f},
+};
+static const float h_RVIA_SKY130[4] = {4.50f, 3.41f, 3.41f, 0.38f}; // via..via4 Ohm/cut
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <input.rcxbin> [out.spef] [gpu_id]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <input.rcxbin> [out.spef] [gpu_id] [--pdk gf180mcu|sky130B]\n", argv[0]);
         return 1;
     }
     std::string in_path = argv[1];
-    std::string spef_path = (argc >= 3 && argv[2][0] != '-') ? argv[2] : "";
-    int gpu_id = (argc >= 4) ? atoi(argv[3]) : 0;
+    std::string spef_path = "";
+    int gpu_id = 0;
+    bool is_sky130 = false;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--pdk") == 0 && i + 1 < argc) {
+            is_sky130 = (strstr(argv[++i], "sky130") != nullptr);
+        } else if (argv[i][0] != '-') {
+            if (spef_path.empty() && strstr(argv[i], ".spef")) spef_path = argv[i];
+            else if (spef_path.empty() && (argv[i][0] < '0' || argv[i][0] > '9')) spef_path = argv[i];
+            else gpu_id = atoi(argv[i]);
+        }
+    }
 
     FILE* fp = fopen(in_path.c_str(), "rb");
     if (!fp) { fprintf(stderr, "Failed to open %s\n", in_path.c_str()); return 1; }
@@ -336,6 +356,10 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipSetDevice(gpu_id));
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, gpu_id));
+    if (is_sky130) {
+        HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_TECH), h_TECH_SKY130, sizeof(h_TECH_SKY130)));
+        HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_RVIA), h_RVIA_SKY130, sizeof(h_RVIA_SKY130)));
+    }
 
     int nx = std::max(1, (int)ceilf(die_w / BIN_UM));
     int ny = std::max(1, (int)ceilf(die_h / BIN_UM));
@@ -417,7 +441,7 @@ int main(int argc, char** argv) {
 
     double ctot_nom_pf = tot_cg_pf + tot_cl_pf + tot_co_pf;
     printf("\n==============================================================================\n");
-    printf("  IronGPU-RCX: GPU 2.5D PARASITIC R+C EXTRACTOR (GF180MCU 5LM 11K)\n");
+    printf("  IronGPU-RCX: GPU 2.5D PARASITIC R+C EXTRACTOR (%s)\n", is_sky130 ? "SKY130B 5LM" : "GF180MCU 5LM 11K");
     printf("  GPU #%d: %s (%d CUs) | Grid: 5 x %dx%d (%.0f um bins)\n", gpu_id, prop.name, prop.multiProcessorCount, nx, ny, BIN_UM);
     printf("==============================================================================\n");
     printf("  Design:             %u routed nets | %u metal segments | %.3f m wirelength\n", n_nets, n_segs, tot_wl_m);

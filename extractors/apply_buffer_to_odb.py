@@ -17,10 +17,15 @@ import struct
 import time
 import odb
 
-BUF_MASTERS = [
+BUF_MASTERS_GF180 = [
     "gf180mcu_fd_sc_mcu7t5v0__buf_4",
     "gf180mcu_fd_sc_mcu7t5v0__buf_8",
     "gf180mcu_fd_sc_mcu7t5v0__buf_12",
+]
+BUF_MASTERS_SKY130 = [
+    "sky130_fd_sc_hd__buf_4",
+    "sky130_fd_sc_hd__buf_8",
+    "sky130_fd_sc_hd__buf_12",
 ]
 
 
@@ -53,8 +58,12 @@ def main():
     masters = {}
     for lib in db.getLibs():
         for m in lib.getMasters():
-            if m.getName() in BUF_MASTERS:
-                masters[m.getName()] = m
+            nm = m.getName()
+            if nm in BUF_MASTERS_GF180 or nm in BUF_MASTERS_SKY130:
+                masters[nm] = m
+    is_sky130 = all(nm in masters for nm in BUF_MASTERS_SKY130)
+    BUF_MASTERS = BUF_MASTERS_SKY130 if is_sky130 else BUF_MASTERS_GF180
+    in_pin, out_pin = ("A", "X") if is_sky130 else ("I", "Z")
     buf_m = [masters[nm] for nm in BUF_MASTERS]
 
     # Step 1: Create all new buffer dbInsts and their output dbNets!
@@ -67,15 +76,15 @@ def main():
         inst.setLocation(int(round(bx * dbu)), int(round(by * dbu)))
         inst.setPlacementStatus("PLACED")
         out_net = odb.dbNet_create(block, f"igbuf_net_{ni}_{bid}")
-        inst.findITerm("Z").connect(out_net)
+        inst.findITerm(out_pin).connect(out_net)
         buf_insts[bid] = inst
         buf_out_nets[bid] = out_net
 
-    # Step 2: Wire each buffer's input pin `I` to its parent (either original net or parent buffer's out_net)
+    # Step 2: Wire each buffer's input pin to its parent (either original net or parent buffer's out_net)
     orig_nets = [block.findNet(nm) for nm in net_names]
     for bid, (ni, parent_b, bx, by, dcls) in enumerate(bufs):
         pnet = orig_nets[ni] if parent_b < 0 else buf_out_nets[parent_b]
-        buf_insts[bid].findITerm("I").connect(pnet)
+        buf_insts[bid].findITerm(in_pin).connect(pnet)
 
     # Step 3: Reconnect every reassigned sink pin to its leaf buffer's output net!
     reconnected = 0

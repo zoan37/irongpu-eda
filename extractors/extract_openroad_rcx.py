@@ -16,8 +16,12 @@ Binary format (IGRC0001):
 """
 import os, re, struct, sys, time
 
-LAYER_MAP = {"Metal1": 1, "Metal2": 2, "Metal3": 3, "Metal4": 4, "Metal5": 5}
-DEFAULT_W_NM = {1: 280, 2: 280, 3: 280, 4: 280, 5: 440}
+LAYER_MAP = {
+    "Metal1": 1, "Metal2": 2, "Metal3": 3, "Metal4": 4, "Metal5": 5,
+    "met1": 1, "met2": 2, "met3": 3, "met4": 4, "met5": 5,
+}
+DEFAULT_W_NM_GF180 = {1: 280, 2: 280, 3: 280, 4: 280, 5: 440}
+DEFAULT_W_NM_SKY130 = {1: 140, 2: 140, 3: 300, 4: 300, 5: 1600}
 VIA_MAP = {"Via1": 0, "Via2": 1, "Via3": 2, "Via4": 3}
 
 def extract_from_def(def_path):
@@ -74,20 +78,23 @@ def extract_from_def(def_path):
                 for ci, clause in enumerate(clauses):
                     if ci > 0 or "+ ROUTED" in clause or clause.strip().startswith("ROUTED"):
                         px = py = None
+                    is_sky_line = False
                     for lname, lid in LAYER_MAP.items():
-                        if lname in clause:
+                        if re.search(rf"\b{lname}\b", clause):
                             cur_layer = lid
+                            if lname.startswith("met"):
+                                is_sky_line = True
                             break
                     for tok in clause.split():
-                        if "Via1" in tok or "via1" in tok or "M2_M1" in tok: vias[cur_net][0] += 1
-                        elif "Via2" in tok or "via2" in tok or "M3_M2" in tok: vias[cur_net][1] += 1
-                        elif "Via3" in tok or "via3" in tok or "M4_M3" in tok: vias[cur_net][2] += 1
-                        elif "Via4" in tok or "via4" in tok or "M5_M4" in tok: vias[cur_net][3] += 1
+                        if "Via1" in tok or "via1" in tok or "M2_M1" in tok or "M1M2" in tok or tok.startswith("via_"): vias[cur_net][0] += 1
+                        elif "Via2" in tok or "via2" in tok or "M3_M2" in tok or "M2M3" in tok: vias[cur_net][1] += 1
+                        elif "Via3" in tok or "via3" in tok or "M4_M3" in tok or "M3M4" in tok: vias[cur_net][2] += 1
+                        elif "Via4" in tok or "via4" in tok or "M5_M4" in tok or "M4M5" in tok: vias[cur_net][3] += 1
                     if cur_layer == 0:
                         continue
                     pts = pt_re.findall(clause)
                     if pts:
-                        w_nm = DEFAULT_W_NM[cur_layer]
+                        w_nm = DEFAULT_W_NM_SKY130[cur_layer] if (is_sky_line or dbu == 1000.0) else DEFAULT_W_NM_GF180[cur_layer]
                         for tx, ty in pts:
                             if tx == "*" and px is None: continue
                             if ty == "*" and py is None: continue

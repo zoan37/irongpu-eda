@@ -1080,14 +1080,16 @@ static void emit_openroad_guides(
     const std::vector<std::string>& net_names, const std::vector<NetMeta>& metas,
     const std::vector<PinRec>& pins, const std::vector<uint32_t>& net_seg_off,
     const std::vector<uint32_t>& net_seg_cnt, const std::vector<Seg2D>& segs,
-    const std::vector<Seg3D>& s3d, uint64_t& out_total_boxes
+    const std::vector<Seg3D>& s3d, uint64_t& out_total_boxes, bool is_sky130 = false
 ) {
     FILE* fp = fopen(out_path, "wb");
     if (!fp) { fprintf(stderr, "ERROR: cannot open %s\n", out_path); exit(1); }
     static char io_buf[16 * 1024 * 1024];
     setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
 
-    static const char* LNAME[6] = {"", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"};
+    static const char* LNAME_GF[6]  = {"", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"};
+    static const char* LNAME_SKY[6] = {"", "met1",   "met2",   "met3",   "met4",   "met5"};
+    const char* const* LNAME = is_sky130 ? LNAME_SKY : LNAME_GF;
     std::vector<GuideBox> boxes; boxes.reserve(64);
     struct TileSpan { uint16_t gx, gy; uint8_t lmin, lmax; };
     std::vector<TileSpan> spans; spans.reserve(32);
@@ -1202,14 +1204,25 @@ static void emit_openroad_guides(
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: %s <design.iggr> [out.guide] [gpu_id]\n", argv[0]); return 1; }
+    if (argc < 2) { fprintf(stderr, "Usage: %s <design.iggr> [out.guide] [gpu_id] [--pdk gf180mcu|sky130B]\n", argv[0]); return 1; }
     const char* in_path = argv[1];
-    const char* out_guide = (argc > 2 && argv[2][0] != '-') ? argv[2] : nullptr;
+    const char* out_guide = nullptr;
+    int gpu_id_arg = -1;
+    int force_sky130 = -1; // -1=auto from tile_dbu, 0=gf180mcu, 1=sky130B
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--pdk") == 0 && i + 1 < argc) {
+            ++i;
+            force_sky130 = (strstr(argv[i], "sky130") != nullptr) ? 1 : 0;
+        } else if (argv[i][0] != '-') {
+            if (!out_guide) out_guide = argv[i];
+            else if (gpu_id_arg < 0) gpu_id_arg = atoi(argv[i]);
+        }
+    }
 
     int dev_cnt = 0;
     HIP_CHECK(hipGetDeviceCount(&dev_cnt));
     int gpu_id = 0;
-    if (argc > 3) { gpu_id = atoi(argv[3]); if (gpu_id >= dev_cnt) gpu_id = 0; }
+    if (gpu_id_arg >= 0) { gpu_id = gpu_id_arg; if (gpu_id >= dev_cnt) gpu_id = 0; }
     else {
         int best_cus = -1;
         for (int d = 0; d < dev_cnt; ++d) {
@@ -1639,7 +1652,8 @@ int main(int argc, char** argv) {
     stats_layer(h_uh, h_cap_h2d, r2h, d2h, o2h, m2h, z2h);
     stats_layer(h_uv, h_cap_v2d, r2v, d2v, o2v, m2v, z2v);
 
-    double tile_um = tile_dbu / 2000.0;
+    bool is_sky130 = (force_sky130 >= 0) ? (force_sky130 == 1) : (tile_dbu <= 10000);
+    double tile_um = tile_dbu / (is_sky130 ? 1000.0 : 2000.0);
     double wl_um = (double)(d2 + d3 + d4 + d5) * tile_um;
     long long tot_ovf = o2 + o3 + o4 + o5;
     long long tot_c0  = z2 + z3 + z4 + z5;
@@ -1650,7 +1664,7 @@ int main(int argc, char** argv) {
         auto tg0 = std::chrono::high_resolution_clock::now();
         emit_openroad_guides(out_guide, tile_dbu, die_x0, die_y0, die_x1, die_y1,
                              net_names, h_metas, h_pins, net_seg_off, net_seg_cnt,
-                             h_segs, h_s3d, total_boxes);
+                             h_segs, h_s3d, total_boxes, is_sky130);
         ms_guide = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tg0).count();
     }
 

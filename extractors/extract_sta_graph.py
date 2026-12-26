@@ -52,13 +52,18 @@ MOD_NAMES = [
 
 MAX_FANIN = 6
 
-COMB_OUT_PINS = {"Z", "ZN", "CO", "S"}
-FF_TYPES = ("dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq")
+COMB_OUT_PINS = {"Z", "ZN", "CO", "S", "X", "Y", "COUT", "SUM"}
+FF_TYPES = (
+    "dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq",
+    "dfxtp", "dfrtp", "dfstp", "dfbbp", "dfrbp", "dfsbp", "dfxbp",
+    "sdfxtp", "sdfrtp", "sdfstp", "sdfbbp", "sdfrbp", "sdfsbp",
+)
 
 PASSIVE_PREFIXES = (
-    "filltie", "fill", "endcap", "antenna",
+    "filltie", "fill", "endcap", "antenna", "decap", "tapvpwrvgnd", "diode", "conb",
     "gf180mcu_fd_io__fill", "gf180mcu_fd_io__dvdd", "gf180mcu_fd_io__dvss",
     "gf180mcu_fd_io__cor", "gf180mcu_fd_io__asig", "gf180mcu_ws_ip__",
+    "ironse04_reram_",
 )
 
 LOCKSTEP_SUBSTRS = (
@@ -124,7 +129,7 @@ def parse_netlist(nl_path):
     with open(nl_path, "r") as f:
         text = f.read()
     text = re.sub(r"//[^\n]*", "", text)
-    inst_re = re.compile(r"(gf180mcu_\S+)\s+(\\[^\s]+\s+|\S+)\s*\(([^;]*?)\)\s*;", re.S)
+    inst_re = re.compile(r"((?:gf180mcu_|sky130_)\S+)\s+(\\[^\s]+\s+|\S+)\s*\(([^;]*?)\)\s*;", re.S)
     port_re = re.compile(r"\.(\w+)\s*\(\s*([^)]*?)\s*\)")
 
     cells = {}       # inst -> (cell_type, base, ports_dict)
@@ -257,20 +262,21 @@ def trace_clk_tree(cells, net_driver, wire_dly, cell_iopath, clk_inst):
             return (0.0, 0.0)
         ctype, base, ports = cells[drv_inst]
         # Only trace pure clock buffers/inverters
-        if base in ("clkbuf", "clkinv", "buf", "inv"):
-            in_net = ports.get("I", "")
+        if base in ("clkbuf", "clkinv", "buf", "inv", "clkdlybuf4s15"):
+            in_pin = "A" if "A" in ports else "I"
+            in_net = ports.get(in_pin, "")
             parr = get_net_arr(in_net, depth + 1)
             if parr is None:
                 memo[net] = None
                 return None
             pmin, pmax = parr
-            wmin, wmax = wire_dly.get((drv_inst, "I"), (0.0, 0.0))
-            cmin, cmax = cell_iopath.get((drv_inst, "I"), (0.0, 0.0))
+            wmin, wmax = wire_dly.get((drv_inst, in_pin), (0.0, 0.0))
+            cmin, cmax = cell_iopath.get((drv_inst, in_pin), (0.0, 0.0))
             res = (pmin + wmin + cmin, pmax + wmax + cmax)
             memo[net] = res
             return res
         memo[net] = None
-        return None  # Async / RO-driven clock, not clk_PAD!
+        return None  # Async / RO-driven clock, not primary clk!
 
     ff_clk = {}
     for inst, (ctype, base, ports) in cells.items():
@@ -291,10 +297,14 @@ def main():
         "~/ironse02-tapeout/gpu_sim/sta_graph_rev24"
     )
 
-    nl_path = os.path.join(run_dir, "final/nl/chip_top.nl.v")
-    def_path = os.path.join(run_dir, "final/def/chip_top.def")
+    import glob as _glob
+    nl_cands = sorted(_glob.glob(os.path.join(run_dir, "final/nl/*.nl.v")))
+    def_cands = sorted(_glob.glob(os.path.join(run_dir, "final/def/*.def")))
+    nl_path = os.path.join(run_dir, "final/nl/chip_top.nl.v") if os.path.exists(os.path.join(run_dir, "final/nl/chip_top.nl.v")) else nl_cands[0]
+    def_path = os.path.join(run_dir, "final/def/chip_top.def") if os.path.exists(os.path.join(run_dir, "final/def/chip_top.def")) else def_cands[0]
+    top_name = os.path.basename(nl_path).replace(".nl.v", "")
 
-    print(f"[STA-Extract] Parsing netlist: {nl_path}")
+    print(f"[STA-Extract] Parsing netlist: {nl_path} (top={top_name})")
     cells, net_driver = parse_netlist(nl_path)
     print(f"  Parsed {len(cells)} active cells, {len(net_driver)} driven nets ({time.time()-t0:.2f}s)")
 
@@ -302,18 +312,23 @@ def main():
     pos = parse_def_positions(def_path)
     print(f"  Parsed {len(pos)} cell coordinates ({time.time()-t0:.2f}s)")
 
-    # Identify all clk_PAD synchronous FFs using a quick clock-net trace
+    has_clk_pad = "clk_pad" in cells
+    # Identify all primary-clock synchronous FFs (either driven by clk_pad or top-level 'clk' port!)
     sync_ff_insts = []
     async_ff_insts = []
     def is_clk_pad_net(net, depth=0):
-        if depth > 40 or net not in net_driver:
+        if depth > 40:
+            return False
+        if not has_clk_pad and net == "clk":
+            return True
+        if net not in net_driver:
             return False
         drv, _ = net_driver[net]
         if drv == "clk_pad":
             return True
         _, base, ports = cells[drv]
-        if base in ("clkbuf", "clkinv", "buf", "inv"):
-            return is_clk_pad_net(ports.get("I", ""), depth + 1)
+        if base in ("clkbuf", "clkinv", "buf", "inv", "clkdlybuf4s15"):
+            return is_clk_pad_net(ports.get("A", ports.get("I", "")), depth + 1)
         return False
 
     for inst, (ctype, base, ports) in sorted(cells.items()):
@@ -462,8 +477,18 @@ def main():
     node_x = [(x - cx) / rx for x in all_x]
     node_y = [(y - cy) / ry for y in all_y]
 
-    # Parse all 6 SDF corners
-    N_CORNERS = len(CORNERS)
+    # Auto-detect SDF corners (6 GF180MCU corners or up to 6 SKY130B corners — matching irongpu_sta.hip!)
+    sdf_root = os.path.join(run_dir, "final/sdf")
+    if all(os.path.exists(os.path.join(sdf_root, c, f"{top_name}__{c}.sdf")) for c in CORNERS):
+        active_corners = list(CORNERS)
+    else:
+        avail = sorted(d for d in os.listdir(sdf_root) if os.path.isdir(os.path.join(sdf_root, d)))
+        # Prioritize nominal/max-SS/min-FF extremes (6 corners max for irongpu_sta.hip compatibility)
+        pref = ["nom_tt_025C_1v80", "max_ss_100C_1v60", "min_ff_n40C_1v95",
+                "nom_ss_100C_1v60", "nom_ff_n40C_1v95", "max_tt_025C_1v80"]
+        active_corners = [c for c in pref if c in avail] + [c for c in avail if c not in pref]
+        active_corners = active_corners[:6]
+    N_CORNERS = len(active_corners)
     # Arrays per corner:
     # ff_clk_min/max[c][fi], ff_clk2q_min/max[c][fi], ff_setup[c][fi], ff_hold[c][fi], ff_dw_min/max[c][fi]
     # gate_arc_min/max[c][gi*MAX_FANIN + p]
@@ -478,11 +503,11 @@ def main():
     c_gate_d_min  = []
     c_gate_d_max  = []
 
-    for ci_idx, cname in enumerate(CORNERS):
+    for ci_idx, cname in enumerate(active_corners):
         tc = time.time()
-        sdf_path = os.path.join(run_dir, f"final/sdf/{cname}/chip_top__{cname}.sdf")
+        sdf_path = os.path.join(run_dir, f"final/sdf/{cname}/{top_name}__{cname}.sdf")
         wire_dly, cell_iopath, ff_su, ff_hd = parse_sdf_corner(sdf_path)
-        ff_clk = trace_clk_tree(cells, net_driver, wire_dly, cell_iopath, "clk_pad")
+        ff_clk = trace_clk_tree(cells, net_driver, wire_dly, cell_iopath, "clk_pad" if has_clk_pad else "__TOP_CLK__")
 
         f_cmin, f_cmax = [], []
         f_qmin, f_qmax = [], []
@@ -550,7 +575,7 @@ def main():
     json_path = out_prefix + ".json"
     with open(json_path, "w") as f:
         json.dump({
-            "corners": CORNERS,
+            "corners": active_corners,
             "mod_names": MOD_NAMES,
             "n_ff": N_FF,
             "n_gate": N_GATE,

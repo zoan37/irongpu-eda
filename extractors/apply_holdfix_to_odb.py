@@ -82,8 +82,9 @@ def main():
             inst.setLocation(int(round(fx * dbu)), int(round(fy * dbu)))
             inst.setPlacementStatus("PLACED")
             nxt_net = odb.dbNet_create(block, nname)
-            inst.findITerm("I").connect(cur_net)
-            inst.findITerm("Z").connect(nxt_net)
+            in_pin, out_pin = ("A", "X") if "sky130_" in dm[cid].getName() else ("I", "Z")
+            inst.findITerm(in_pin).connect(cur_net)
+            inst.findITerm(out_pin).connect(nxt_net)
             cur_net = nxt_net
             total_cells += 1
         d_iterm.connect(cur_net)

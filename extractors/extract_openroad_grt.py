@@ -18,21 +18,17 @@ import sys
 import odb
 
 
-def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 16800, adjust_pct: float = 20.0):
+def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_pct: float = 20.0):
     db = odb.dbDatabase.create()
     odb.read_db(db, odb_path)
     chip = db.getChip()
     block = chip.getBlock()
     tech = db.getTech()
 
-    die = block.getDieArea()
-    die_x0, die_y0, die_x1, die_y1 = die.xMin(), die.yMin(), die.xMax(), die.yMax()
-    gx_n = (die_x1 - die_x0 + tile_dbu - 1) // tile_dbu
-    gy_n = (die_y1 - die_y0 + tile_dbu - 1) // tile_dbu
-
-    # Layer name -> index (1=Metal1 .. 5=Metal5)
+    # Layer name -> index (supports both GF180MCU Metal1..5 and SKY130B met1..5!)
     layer_idx = {}
     layer_pitch = {}
+    is_sky130 = False
     for lyr in tech.getLayers():
         if lyr.getType() == "ROUTING":
             name = lyr.getName()
@@ -43,13 +39,35 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 16800, adju
                     layer_pitch[idx] = max(1, lyr.getPitch())
                 except ValueError:
                     pass
+            elif name == "li1":
+                layer_idx[name] = 1
+                is_sky130 = True
+            elif name.startswith("met") and name[3:].isdigit():
+                idx = int(name[3:])
+                layer_idx[name] = idx
+                layer_pitch[idx] = max(1, lyr.getPitch())
+                is_sky130 = True
+
+    if tile_dbu <= 0:
+        # Match OpenROAD FastRoute 15-track G-cell pitch: 16800 DBU (GF180) / 6900 DBU (SKY130B 15*460)
+        tile_dbu = 6900 if is_sky130 else 16800
+
+    die = block.getDieArea()
+    die_x0, die_y0, die_x1, die_y1 = die.xMin(), die.yMin(), die.xMax(), die.yMax()
+    gx_n = (die_x1 - die_x0 + tile_dbu - 1) // tile_dbu
+    gy_n = (die_y1 - die_y0 + tile_dbu - 1) // tile_dbu
 
     # Base track capacities per G-cell (with global adjustment, e.g. 20%)
+    # Note: On SKY130B, stdcell pins are on li1 so met1 (340nm H) provides substantial extra H tracks!
     scale = (100.0 - adjust_pct) / 100.0
     base_cap = {}
     for l in (2, 3, 4, 5):
-        p = layer_pitch.get(l, 1120 if l < 5 else 1800)
+        default_p = (460 if l == 2 else 680 if l == 3 else 920 if l == 4 else 3400) if is_sky130 else (1120 if l < 5 else 1800)
+        p = layer_pitch.get(l, default_p)
         base_cap[l] = max(1, int((tile_dbu // p) * scale))
+    if is_sky130:
+        m1_p = layer_pitch.get(1, 340)
+        base_cap[3] += max(1, int((tile_dbu // m1_p) * scale * 0.65))
 
     n_grid = gx_n * gy_n
     cap = {l: bytearray([base_cap[l]] * n_grid) for l in (2, 3, 4, 5)}
@@ -400,7 +418,7 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 16800, adju
         f.write(name_blob)
 
     print(
-        f"[IronGPU-GR Extract] {odb_path} -> {out_bin}\n"
+        f"[IronGPU-GR Extract] {odb_path} -> {out_bin} (PDK={'sky130B' if is_sky130 else 'gf180mcu'})\n"
         f"  Grid: {gx_n}x{gy_n} tiles ({tile_dbu} DBU), Macros: {macro_count}\n"
         f"  Base track caps/tile: M2(V)={base_cap[2]} M3(H)={base_cap[3]} M4(V)={base_cap[4]} M5(H)={base_cap[5]}\n"
         f"  Nets: {len(net_names)} | Pins: {len(all_pins)} | 2-pin RMST edges: {len(all_edges)}"
@@ -409,6 +427,7 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 16800, adju
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: openroad -python extract_openroad_grt.py <chip_top.odb> <out.iggr>")
+        print("Usage: openroad -python extract_openroad_grt.py <chip_top.odb> <out.iggr> [tile_dbu]")
         sys.exit(1)
-    extract_odb_to_iggr(sys.argv[1], sys.argv[2])
+    td = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    extract_odb_to_iggr(sys.argv[1], sys.argv[2], tile_dbu=td)

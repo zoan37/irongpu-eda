@@ -24,7 +24,7 @@ import sys
 import time
 import odb
 
-CORNERS = [
+CORNERS_GF180 = [
     ("nom_tt_025C_3v30", "gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib"),
     ("max_ss_125C_3v00", "gf180mcu_fd_sc_mcu7t5v0__ss_125C_3v00.lib"),
     ("min_ff_n40C_3v60", "gf180mcu_fd_sc_mcu7t5v0__ff_n40C_3v60.lib"),
@@ -32,16 +32,30 @@ CORNERS = [
     ("max_ss_125C_4v50", "gf180mcu_fd_sc_mcu7t5v0__ss_125C_4v50.lib"),
     ("min_ff_n40C_5v50", "gf180mcu_fd_sc_mcu7t5v0__ff_n40C_5v50.lib"),
 ]
+CORNERS_SKY130 = [
+    ("nom_tt_025C_1v80", "sky130_fd_sc_hd__tt_025C_1v80.lib"),
+    ("max_ss_100C_1v60", "sky130_fd_sc_hd__ss_100C_1v60.lib"),
+    ("min_ff_n40C_1v95", "sky130_fd_sc_hd__ff_n40C_1v95.lib"),
+    ("nom_tt_100C_1v80", "sky130_fd_sc_hd__tt_100C_1v80.lib"),
+    ("max_ss_n40C_1v60", "sky130_fd_sc_hd__ss_n40C_1v60.lib"),
+    ("min_ff_100C_1v95", "sky130_fd_sc_hd__ff_100C_1v95.lib"),
+]
+CORNERS = CORNERS_GF180
 
 MAX_FANIN = 6
 N_LUT = 10
-COMB_OUT_PINS = ("Z", "ZN", "CO", "S")
-FF_PREFIXES = ("dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq")
+COMB_OUT_PINS = ("Z", "ZN", "CO", "S", "X", "Y", "COUT", "SUM")
+FF_PREFIXES = (
+    "dffq", "dffnq", "dffrnq", "dffsnq", "dffrsnq",
+    "dfxtp", "dfrtp", "dfstp", "dfbbp", "dfrbp", "dfsbp", "dfxbp",
+    "sdfxtp", "sdfrtp", "sdfstp", "sdfbbp", "sdfrbp", "sdfsbp",
+)
 PASSIVE_KEYS = (
     "filltie", "fillcap", "fill_", "endcap", "antenna", "tieh", "tiel",
-    "fd_io__", "ws_ip__", "ironse03_",
+    "conb", "decap", "tapvpwrvgnd", "diode",
+    "fd_io__", "ws_ip__", "ironse03_", "ironse04_",
 )
-UNRESIZABLE_BASES = ("dly", "icgtp", "icgtn", "latq", "addf", "addh")
+UNRESIZABLE_BASES = ("dly", "icgtp", "icgtn", "dlclkp", "latq", "addf", "addh", "fa", "ha")
 
 
 def _extract_brace_block(txt, start_brace):
@@ -113,12 +127,12 @@ def parse_liberty_file(lib_path):
     re_cell = re.compile(r"\bcell\s*\(\s*\"?([A-Za-z0-9_]+)\"?\s*\)\s*\{")
     re_area = re.compile(r"\barea\s*:\s*([-+]?[0-9.eE+-]+)\s*;")
     re_pin = re.compile(r"\bpin\s*\(\s*\"?([A-Za-z0-9_]+)\"?\s*\)\s*\{")
-    re_dir = re.compile(r"\bdirection\s*:\s*(\w+)\s*;")
+    re_dir = re.compile(r"\bdirection\s*:\s*\"?(\w+)\"?\s*;")
     re_cap = re.compile(r"\bcapacitance\s*:\s*([-+]?[0-9.eE+-]+)\s*;")
     re_maxcap = re.compile(r"\bmax_capacitance\s*:\s*([-+]?[0-9.eE+-]+)\s*;")
     re_timing = re.compile(r"\btiming\s*\(\s*\)\s*\{")
     re_relpin = re.compile(r"\brelated_pin\s*:\s*\"([^\"]+)\"\s*;")
-    re_ttype = re.compile(r"\btiming_type\s*:\s*(\w+)\s*;")
+    re_ttype = re.compile(r"\btiming_type\s*:\s*\"?(\w+)\"?\s*;")
     re_tbl = re.compile(
         r"\b(cell_rise|cell_fall|rise_transition|fall_transition|rise_constraint|fall_constraint)\s*\([^)]*\)\s*\{"
     )
@@ -192,7 +206,7 @@ def parse_liberty_file(lib_path):
                                             setup_ns = max(setup_ns, val)
                                         else:
                                             hold_ns = max(hold_ns, val)
-            elif pdir == "output" and pname in ("Z", "ZN", "Q", "QN", "CO", "S"):
+            elif pdir == "output" and pname in ("Z", "ZN", "Q", "QN", "CO", "S", "X", "Y", "COUT", "SUM"):
                 mmc = re_maxcap.search(pbody)
                 if mmc:
                     max_cap = float(mmc.group(1))
@@ -386,14 +400,16 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
-    print(f"[IronGPU-Sizer Extract] Parsing 6 GF180MCU Liberty corners from {args.lib_dir}...")
+    is_sky130 = os.path.exists(os.path.join(args.lib_dir, CORNERS_SKY130[0][1]))
+    active_corners = CORNERS_SKY130 if is_sky130 else CORNERS_GF180
+    print(f"[IronGPU-Sizer Extract] Parsing {len(active_corners)} {'SKY130B' if is_sky130 else 'GF180MCU'} Liberty corners from {args.lib_dir}...")
     corner_libs = []
-    for cname, fname in CORNERS:
+    for cname, fname in active_corners:
         lp = os.path.join(args.lib_dir, fname)
         if not os.path.exists(lp):
             raise FileNotFoundError(lp)
         corner_libs.append(parse_liberty_file(lp))
-    print(f"  Parsed 6 corners ({len(corner_libs[0])} std cells) in {time.time() - t0:.2f}s")
+    print(f"  Parsed {len(active_corners)} corners ({len(corner_libs[0])} std cells) in {time.time() - t0:.2f}s")
 
     # Build canonical variant & drive-strength family tables
     all_masters = sorted(corner_libs[0].keys())
@@ -489,7 +505,7 @@ def main():
                                 clk_nets.add(nn)
                                 changed = True
 
-    buf4_vid = var_id.get("gf180mcu_fd_sc_mcu7t5v0__buf_4", 0)
+    buf4_vid = var_id.get("sky130_fd_sc_hd__buf_4" if is_sky130 else "gf180mcu_fd_sc_mcu7t5v0__buf_4", 0)
     for inst in block.getInsts():
         mname = inst.getMaster().getName()
         iname = inst.getName()
@@ -864,8 +880,14 @@ def main():
             lut_dmin.extend(cd["dmin"])
             lut_smax.extend(cd["smax"])
 
-    # Pack 5 GF180MCU hold-delay variant IDs into hdr[14..15] for IronGPU-HoldFix!
+    # Pack 5 hold-delay variant IDs into hdr[14..15] for IronGPU-HoldFix!
     dly_names = [
+        "sky130_fd_sc_hd__buf_1",
+        "sky130_fd_sc_hd__dlygate4sd1_1",
+        "sky130_fd_sc_hd__dlygate4sd2_1",
+        "sky130_fd_sc_hd__dlygate4sd3_1",
+        "sky130_fd_sc_hd__dlymetal6s2s_1",
+    ] if is_sky130 else [
         "gf180mcu_fd_sc_mcu7t5v0__buf_1",
         "gf180mcu_fd_sc_mcu7t5v0__dlya_1",
         "gf180mcu_fd_sc_mcu7t5v0__dlyb_1",
@@ -936,7 +958,7 @@ def main():
             "n_gate": n_gate,
             "ff_xy": ff_xy,
             "dly_masters": dly_names,
-            "corners": [c[0] for c in CORNERS],
+            "corners": [c[0] for c in active_corners],
             "clk_ns": args.clk_ns,
         }, jf)
 

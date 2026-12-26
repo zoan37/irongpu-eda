@@ -18,10 +18,15 @@ import struct
 import time
 import odb
 
-CLK_MASTERS = [
+CLK_MASTERS_GF180 = [
     "gf180mcu_fd_sc_mcu7t5v0__clkbuf_4",
     "gf180mcu_fd_sc_mcu7t5v0__clkbuf_8",
     "gf180mcu_fd_sc_mcu7t5v0__clkbuf_16",
+]
+CLK_MASTERS_SKY130 = [
+    "sky130_fd_sc_hd__clkbuf_4",
+    "sky130_fd_sc_hd__clkbuf_8",
+    "sky130_fd_sc_hd__clkbuf_16",
 ]
 
 
@@ -53,8 +58,12 @@ def main():
     masters = {}
     for lib in db.getLibs():
         for m in lib.getMasters():
-            if m.getName() in CLK_MASTERS:
-                masters[m.getName()] = m
+            nm = m.getName()
+            if nm in CLK_MASTERS_GF180 or nm in CLK_MASTERS_SKY130:
+                masters[nm] = m
+    is_sky130 = all(nm in masters for nm in CLK_MASTERS_SKY130)
+    CLK_MASTERS = CLK_MASTERS_SKY130 if is_sky130 else CLK_MASTERS_GF180
+    in_pin, out_pin = ("A", "X") if is_sky130 else ("I", "Z")
     cm = [masters[nm] for nm in CLK_MASTERS]
 
     root_net = block.findNet(clk_net_name)
@@ -71,14 +80,14 @@ def main():
         inst.setPlacementStatus("PLACED")
         cnet = odb.dbNet_create(block, f"igcts_net_L{lv}_{nid}")
         cnet.setSigType("CLOCK")
-        inst.findITerm("Z").connect(cnet)
+        inst.findITerm(out_pin).connect(cnet)
         buf_insts[nid] = inst
         buf_nets[nid] = cnet
 
-    # Step 2: Wire each buffer input `I` to its parent (root_net if parent == -1, else parent buffer's net)
+    # Step 2: Wire each buffer input to its parent (root_net if parent == -1, else parent buffer's net)
     for nid, (parent, bx, by, sub_d, sub_c, dcls, lv) in enumerate(nodes):
         pnet = root_net if parent < 0 else buf_nets[parent]
-        buf_insts[nid].findITerm("I").connect(pnet)
+        buf_insts[nid].findITerm(in_pin).connect(pnet)
 
     # Step 3: Reconnect every FF CLK/CLKN sink to its balanced leaf clock buffer!
     reconn = 0

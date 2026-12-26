@@ -750,11 +750,13 @@ int main(int argc, char** argv) {
     std::ifstream f(in_path, std::ios::binary);
     if (!f) { fprintf(stderr, "ERROR: cannot open %s\n", in_path); return 1; }
     char magic[8]; f.read(magic, 8);
-    if (memcmp(magic, "IGDRT001", 8) != 0) { fprintf(stderr, "ERROR: bad magic\n"); return 1; }
+    bool is_v2 = (memcmp(magic, "IGDRT002", 8) == 0);
+    if (!is_v2 && memcmp(magic, "IGDRT001", 8) != 0) { fprintf(stderr, "ERROR: bad magic\n"); return 1; }
 
-    uint32_t hdr[17];
-    f.read((char*)hdr, sizeof(hdr));
+    uint32_t hdr[18] = {0};
+    f.read((char*)hdr, (is_v2 ? 18 : 17) * sizeof(uint32_t));
     uint32_t NX = hdr[0], NY = hdr[1], X0 = hdr[2], Y0 = hdr[3], PITCH = hdr[4];
+    uint32_t PITCH_Y = is_v2 ? hdr[17] : PITCH;
     uint32_t M5_Y0 = hdr[5], M5_NY = hdr[6], M5_PITCH = hdr[7];
     (void)M5_NY;
     uint32_t num_nets = hdr[12], num_pins = hdr[13], num_obs = hdr[14], num_guides = hdr[15];
@@ -1379,7 +1381,7 @@ int main(int argc, char** argv) {
 
     auto tx_to_dbu = [&](uint16_t tx) -> int32_t { return (int32_t)(X0 + (uint32_t)tx * PITCH); };
     auto ty_to_dbu = [&](uint16_t ty, uint8_t lyr) -> int32_t {
-        int32_t y = (int32_t)(Y0 + (uint32_t)ty * PITCH);
+        int32_t y = (int32_t)(Y0 + (uint32_t)ty * PITCH_Y);
         if (lyr == 5) {
             int32_t k = (y - (int32_t)M5_Y0 + (int32_t)(M5_PITCH / 2)) / (int32_t)M5_PITCH;
             if (k < 0) k = 0;

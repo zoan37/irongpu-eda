@@ -27,17 +27,23 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
     block = db.getChip().getBlock()
     da = block.getDieArea()
 
-    # Uniform physical track grid on Metal1..Metal4 (GF180MCU: origin=560, pitch=1120 DBU)
-    # Metal5 maps cleanly onto every 2nd Y track (2240 DBU >= 1800 DBU pitch, snapped on export).
-    layer_names = ["", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"]
+    # Auto-detect PDK: GF180MCU (Metal1..5) vs SKY130B (li1 + met1..5)
+    is_sky130 = tech.findLayer("met2") is not None
+    layer_names = ["", "met1", "met2", "met3", "met4", "met5"] if is_sky130 else ["", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"]
     layer_idx = {name: i for i, name in enumerate(layer_names) if i > 0}
+    if is_sky130:
+        # SKY130B stdcell pins live on li1 (accessed on met1 via mcon)
+        layer_idx["li1"] = 1
 
-    tg_m2 = block.findTrackGrid(tech.findLayer("Metal2"))
-    x0, nx, pitch = tg_m2.getGridPatternX(0)
+    tg_m2 = block.findTrackGrid(tech.findLayer(layer_names[2]))
+    x0, nx, pitch_x = tg_m2.getGridPatternX(0)
     y0, ny, pitch_y = tg_m2.getGridPatternY(0)
-    assert pitch == pitch_y, f"Non-square pitch {pitch} != {pitch_y}"
+    # On SKY130B, met2 X pitch (460 DBU) != met2/met1 Y pitch (340 DBU); support both cleanly!
+    tg_m3 = block.findTrackGrid(tech.findLayer(layer_names[3]))
+    if is_sky130 and tg_m3 is not None and tg_m3.getNumGridPatternsY() > 0:
+        y0, ny, pitch_y = tg_m3.getGridPatternY(0)
 
-    tg_m5 = block.findTrackGrid(tech.findLayer("Metal5"))
+    tg_m5 = block.findTrackGrid(tech.findLayer(layer_names[5]))
     m5_y0, m5_ny, m5_pitch = tg_m5.getGridPatternY(0)
 
     layer_width = {}
@@ -49,28 +55,28 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
 
     def to_tx_lo(x_dbu: int) -> int:
         # Lowest track index whose center >= x_dbu
-        v = (x_dbu - x0 + pitch - 1) // pitch
+        v = (x_dbu - x0 + pitch_x - 1) // pitch_x
         return 0 if v < 0 else (nx - 1 if v >= nx else v)
 
     def to_tx_hi(x_dbu: int) -> int:
         # Highest track index whose center <= x_dbu
-        v = (x_dbu - x0) // pitch
+        v = (x_dbu - x0) // pitch_x
         return 0 if v < 0 else (nx - 1 if v >= nx else v)
 
     def to_ty_lo(y_dbu: int) -> int:
-        v = (y_dbu - y0 + pitch - 1) // pitch
+        v = (y_dbu - y0 + pitch_y - 1) // pitch_y
         return 0 if v < 0 else (ny - 1 if v >= ny else v)
 
     def to_ty_hi(y_dbu: int) -> int:
-        v = (y_dbu - y0) // pitch
+        v = (y_dbu - y0) // pitch_y
         return 0 if v < 0 else (ny - 1 if v >= ny else v)
 
     def nearest_tx(x_dbu: int) -> int:
-        v = (x_dbu - x0 + pitch // 2) // pitch
+        v = (x_dbu - x0 + pitch_x // 2) // pitch_x
         return 0 if v < 0 else (nx - 1 if v >= nx else v)
 
     def nearest_ty(y_dbu: int) -> int:
-        v = (y_dbu - y0 + pitch // 2) // pitch
+        v = (y_dbu - y0 + pitch_y // 2) // pitch_y
         return 0 if v < 0 else (ny - 1 if v >= ny else v)
 
     # 1. Collect physical obstacles (bloated by wire_half_width + spacing so any unblocked track is DRC-clean!)
@@ -81,9 +87,14 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
         # Conservative bloat: half-width of wire + min spacing (+ optional wide-metal spacing margin)
         w_box = min(bx1 - bx0, by1 - by0)
         spc = layer_spc[li]
-        # GF180MCU wide-metal spacing (> 10 um = 20000 DBU -> 600 nm = 1200 DBU)
-        if w_box > 20000 and spc < 1200:
-            spc = 1200
+        if is_sky130:
+            # SKY130B wide-metal spacing (> 3 um = 3000 DBU -> 280/400 nm)
+            if w_box > 3000 and spc < (400 if li >= 3 else 280):
+                spc = 400 if li >= 3 else 280
+        else:
+            # GF180MCU wide-metal spacing (> 10 um = 20000 DBU -> 600 nm = 1200 DBU)
+            if w_box > 20000 and spc < 1200:
+                spc = 1200
         bloat = (layer_width[li] // 2) + spc + extra_margin
         # Any track center inside (bx0 - bloat, bx1 + bloat) violates spacing!
         tx0 = to_tx_lo(bx0 - bloat + 1)
@@ -242,8 +253,8 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
                 # Score: prefer on-grid X & Y intersection, higher layer (M2/M3 macro pins), larger box
                 score = (1000 if on_x else 0) + (1000 if on_y else 0) + li * 50 + min(500, (ax1 - ax0) // 10)
                 # Snap exact pin point inside [ax0, ax1] x [ay0, ay1] closest to (tx, ty)
-                gx_dbu = x0 + tx * pitch
-                gy_dbu = y0 + ty * pitch
+                gx_dbu = x0 + tx * pitch_x
+                gy_dbu = y0 + ty * pitch_y
                 px = max(ax0, min(ax1, gx_dbu))
                 py = max(ay0, min(ay1, gy_dbu))
                 if score > best_score:
@@ -306,18 +317,29 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
             guide_boxes.append((nid, tx0, ty0, tx1, ty1, li))
         net_guide_off_cnt.append((goff, len(glist)))
 
-    # 4. Write binary IGDRT001
+    # 4. Write binary IGDRT001 (square pitch) or IGDRT002 (explicit pitch_x + pitch_y for sky130B)
     name_blob = b"\0".join(net_names) + b"\0"
     with open(out_path, "wb") as f:
-        f.write(b"IGDRT001")
-        f.write(struct.pack(
-            "<IIIIIIIIIIIIIIII",
-            nx, ny, x0, y0, pitch,
-            m5_y0, m5_ny, m5_pitch,
-            da.xMin(), da.yMin(), da.xMax(), da.yMax(),
-            len(net_names), len(all_pins), len(obs_rects), len(guide_boxes),
-        ))
-        f.write(struct.pack("<I", len(name_blob)))
+        if pitch_x == pitch_y:
+            f.write(b"IGDRT001")
+            f.write(struct.pack(
+                "<IIIIIIIIIIIIIIII",
+                nx, ny, x0, y0, pitch_x,
+                m5_y0, m5_ny, m5_pitch,
+                da.xMin(), da.yMin(), da.xMax(), da.yMax(),
+                len(net_names), len(all_pins), len(obs_rects), len(guide_boxes),
+            ))
+            f.write(struct.pack("<I", len(name_blob)))
+        else:
+            f.write(b"IGDRT002")
+            f.write(struct.pack(
+                "<IIIIIIIIIIIIIIIIII",
+                nx, ny, x0, y0, pitch_x,
+                m5_y0, m5_ny, m5_pitch,
+                da.xMin(), da.yMin(), da.xMax(), da.yMax(),
+                len(net_names), len(all_pins), len(obs_rects), len(guide_boxes),
+                len(name_blob), pitch_y,
+            ))
 
         # Net table: (pin_off, pin_cnt, guide_off, guide_cnt) = 16 B/net
         nbuf = bytearray(len(net_names) * 16)
@@ -349,8 +371,8 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
 
     dt = time.time() - t0
     print(
-        f"[IronGPU-DRT v2 Extract] {odb_path} + {guide_path} -> {out_path} ({dt:.2f} s)\n"
-        f"  Track Grid: {nx}x{ny} (origin={x0},{y0}, pitch={pitch} DBU | M5 y0={m5_y0} p={m5_pitch})\n"
+        f"[IronGPU-DRT v2 Extract] {odb_path} + {guide_path} -> {out_path} ({dt:.2f} s, PDK={'sky130B' if is_sky130 else 'gf180mcu'})\n"
+        f"  Track Grid: {nx}x{ny} (origin={x0},{y0}, pitch={pitch_x}x{pitch_y} DBU | M5 y0={m5_y0} p={m5_pitch})\n"
         f"  Nets: {len(net_names)} | Real Pins: {len(all_pins)} | Obstacles: {len(obs_rects)} (PDN={pdn_box_cnt}) | Guides: {len(guide_boxes)}"
     )
 

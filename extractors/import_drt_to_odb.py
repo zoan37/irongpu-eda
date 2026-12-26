@@ -25,21 +25,33 @@ def import_wires(odb_in: str, wires_path: str, odb_out: str, def_out: str = None
     tech = db.getTech()
     block = db.getChip().getBlock()
 
-    layers = [None] + [tech.findLayer(f"Metal{i}") for i in range(1, 6)]
-    # Default single-cut vias matching GF180MCU preferred routing directions:
+    is_sky130 = tech.findLayer("met2") is not None
+    prefix = "met" if is_sky130 else "Metal"
+    layers = [None] + [tech.findLayer(f"{prefix}{i}") for i in range(1, 6)]
+    # Default single-cut vias matching preferred routing directions:
     # M1(H)->M2(V), M2(V)->M3(H), M3(H)->M4(V), M4(V)->M5(H)
-    via_names = [None, "Via1_HV", "Via2_VH", "Via3_HV", "Via4_VH"]
+    via_names = (
+        [None, "M1M2_PR", "M2M3_PR", "M3M4_PR", "M4M5_PR"]
+        if is_sky130 else
+        [None, "Via1_HV", "Via2_VH", "Via3_HV", "Via4_VH"]
+    )
     vias = [None] + [tech.findVia(v) for v in via_names[1:]]
     for i in range(1, 5):
         if vias[i] is None:
             # Fallback to any default via bridging layer i -> i+1
             for tv in tech.getVias():
                 if (tv.isDefault()
-                        and tv.getBottomLayer().getName() == f"Metal{i}"
-                        and tv.getTopLayer().getName() == f"Metal{i+1}"):
+                        and tv.getBottomLayer().getName() == f"{prefix}{i}"
+                        and tv.getTopLayer().getName() == f"{prefix}{i+1}"):
                     vias[i] = tv
                     break
-            assert vias[i] is not None, f"Missing tech via for Metal{i}->Metal{i+1}"
+        if vias[i] is None:
+            for tv in tech.getVias():
+                if (tv.getBottomLayer().getName() == f"{prefix}{i}"
+                        and tv.getTopLayer().getName() == f"{prefix}{i+1}"):
+                    vias[i] = tv
+                    break
+        assert vias[i] is not None, f"Missing tech via for {prefix}{i}->{prefix}{i+1}"
 
     with open(wires_path, "rb") as f:
         magic = f.read(8)
