@@ -1370,12 +1370,14 @@ int main(int argc, char** argv) {
             int by = std::min(nby - 1, ((e.y0 + e.y1) >> 1) / bh);
             bins[by * nbx + bx].push_back(ei);
         }
-        // Only 9 kernel launches total (one per disjoint color)!
-        for (int color = 0; color < 9; ++color) {
-            int cx_m = color % 3, cy_m = color / 3;
+        // 4-color (2x2 stride) checkerboard: mathematically proved strictly disjoint
+        // (32x32: max x = 32*bx+47 < 32*(bx+2)-15 = 32*bx+49; 64x48: 95<97, 71<73)!
+        // 2.25x higher GPU CU occupancy & 2.25x fewer kernel launches than 9-color!
+        for (int color = 0; color < 4; ++color) {
+            int cx_m = color & 1, cy_m = color >> 1;
             packed_edges.clear(); h_boffs.clear(); h_bcnts.clear();
-            for (int by = cy_m; by < nby; by += 3) {
-                for (int bx = cx_m; bx < nbx; bx += 3) {
+            for (int by = cy_m; by < nby; by += 2) {
+                for (int bx = cx_m; bx < nbx; bx += 2) {
                     const auto& v = bins[by * nbx + bx];
                     if (v.empty()) continue;
                     h_boffs.push_back((uint32_t)packed_edges.size());
@@ -1480,7 +1482,7 @@ int main(int argc, char** argv) {
         int64_t prev_ovf = last_ovf;
         last_ovf = print_2d_ovf("After Round");
         if (last_ovf == 0 || (mr >= 10 && last_ovf <= 120)) break;
-        bool slow_hi = (mr >= 4 && prev_ovf > 10000 && last_ovf * 1000 >= prev_ovf * 982);
+        bool slow_hi = (mr >= 3 && prev_ovf > 10000 && last_ovf * 1000 >= prev_ovf * 965);
         bool slow_lo = (mr >= 7 && prev_ovf > 2000  && last_ovf * 100  >= prev_ovf * 99);
         if (slow_hi || slow_lo) {
             if (++plateau_cnt >= 2) {

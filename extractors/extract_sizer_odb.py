@@ -388,6 +388,28 @@ def cell_family_and_drive(mname):
     return m.group(1), int(m.group(2))
 
 
+def extract_sizer_from_db(
+    db,
+    lib_dir,
+    out_igsz,
+    spef_path=None,
+    clk_ns=80.0,
+    max_slew=6.5,
+    dont_touch_rx=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*",
+):
+    class _Args:
+        pass
+    a = _Args()
+    a.odb_in = None
+    a.lib_dir = lib_dir
+    a.out_igsz = out_igsz
+    a.spef = spef_path
+    a.clk_ns = clk_ns
+    a.max_slew = max_slew
+    a.dont_touch_rx = dont_touch_rx
+    return _run_extract(a, db=db)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("odb_in")
@@ -398,6 +420,10 @@ def main():
     ap.add_argument("--max-slew", type=float, default=6.5)
     ap.add_argument("--dont-touch-rx", default=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*")
     args = ap.parse_args()
+    return _run_extract(args, db=None)
+
+
+def _run_extract(args, db=None):
 
     t0 = time.time()
     import hashlib, pickle
@@ -481,10 +507,11 @@ def main():
         net_c_spef, net_r_spef = parse_spef_net_rc(args.spef)
         print(f"  Parsed SPEF ({len(net_c_spef)} nets) in {time.time() - ts:.2f}s")
 
-    # Load OpenROAD ODB
+    # Load OpenROAD ODB (or reuse live resident db!)
     t1 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, args.odb_in)
+    if db is None:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, args.odb_in)
     tech = db.getTech()
     dbu = float(tech.getDbUnitsPerMicron())
     block = db.getChip().getBlock()

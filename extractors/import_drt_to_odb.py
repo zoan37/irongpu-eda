@@ -18,10 +18,11 @@ import time
 import odb
 
 
-def import_wires(odb_in: str, wires_path: str, odb_out: str, def_out: str = None):
+def import_wires(odb_in: str, wires_path: str, odb_out: str, def_out: str = None, db=None):
     t0 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, odb_in)
+    if db is None:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, odb_in)
     tech = db.getTech()
     block = db.getChip().getBlock()
 

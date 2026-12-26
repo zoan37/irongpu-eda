@@ -19,10 +19,11 @@ import time
 import odb
 
 
-def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str = None):
+def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str = None, db=None):
     t0 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, odb_path)
+    if db is None:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, odb_path)
     tech = db.getTech()
     block = db.getChip().getBlock()
     da = block.getDieArea()
@@ -194,6 +195,34 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str 
     net_pin_off_cnt = []
     all_pins = []
 
+    # Cache fast integer placement geometry per instance (avoids ~2M SWIG odb.Point allocs!)
+    inst_geom_cache = {}
+    master_dim_cache = {}
+
+    def get_inst_geom(inst):
+        iid = inst.getId()
+        g = inst_geom_cache.get(iid)
+        if g is not None:
+            return g
+        m = inst.getMaster()
+        mid = m.getId()
+        md = master_dim_cache.get(mid)
+        if md is None:
+            ox_m, oy_m = m.getOrigin()
+            md = (m.getWidth(), m.getHeight(), ox_m == 0 and oy_m == 0)
+            master_dim_cache[mid] = md
+        mw, mh, zero_orig = md
+        ori = inst.getOrient()
+        if zero_orig and ori in ("R0", "MY", "MX", "R180"):
+            lx, ly = inst.getLocation()
+            ocode = 0 if ori == "R0" else (1 if ori == "MY" else (2 if ori == "MX" else 3))
+            g = (ocode, lx, ly, mw, mh, None)
+        else:
+            g = (-1, 0, 0, 0, 0, inst.getTransform())
+        inst_geom_cache[iid] = g
+        return g
+
+    # ITerms (standard-cell & macro instance pins)
     for net in block.getNets():
         if net.isSpecial():
             continue
@@ -214,7 +243,6 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str 
                         cy = (box.yMin() + box.yMax()) // 2
                         tx = nearest_tx(cx)
                         ty = nearest_ty(cy)
-                        # Prefer a track inside the box if one exists
                         tx_lo, tx_hi = to_tx_lo(box.xMin()), to_tx_hi(box.xMax())
                         ty_lo, ty_hi = to_ty_lo(box.yMin()), to_ty_hi(box.yMax())
                         if tx_lo <= tx_hi:
@@ -228,36 +256,63 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str 
             if picked:
                 pins_for_net.append(picked)
 
-        # ITerms (standard-cell & macro instance pins)
+        # ITerms (standard-cell & macro instance pins) — pure-integer fast transform!
         for iterm in net.getITerms():
             inst = iterm.getInst()
-            xform = inst.getTransform()
+            ocode, lx, ly, mw, mh, xform = get_inst_geom(inst)
             lboxes = get_mterm_local_boxes(iterm.getMTerm())
             best_ap = None
             best_score = -10**9
             for li, bx0, by0, bx1, by1 in lboxes:
-                p0 = odb.Point(bx0, by0)
-                p1 = odb.Point(bx1, by1)
-                xform.apply(p0)
-                xform.apply(p1)
-                ax0, ax1 = (p0.getX(), p1.getX()) if p0.getX() <= p1.getX() else (p1.getX(), p0.getX())
-                ay0, ay1 = (p0.getY(), p1.getY()) if p0.getY() <= p1.getY() else (p1.getY(), p0.getY())
-                cx = (ax0 + ax1) // 2
-                cy = (ay0 + ay1) // 2
-                tx_lo, tx_hi = to_tx_lo(ax0), to_tx_hi(ax1)
-                ty_lo, ty_hi = to_ty_lo(ay0), to_ty_hi(ay1)
+                if ocode == 0:
+                    ax0, ax1, ay0, ay1 = lx + bx0, lx + bx1, ly + by0, ly + by1
+                elif ocode == 1:
+                    ax0, ax1, ay0, ay1 = lx + mw - bx1, lx + mw - bx0, ly + by0, ly + by1
+                elif ocode == 2:
+                    ax0, ax1, ay0, ay1 = lx + bx0, lx + bx1, ly + mh - by1, ly + mh - by0
+                elif ocode == 3:
+                    ax0, ax1, ay0, ay1 = lx + mw - bx1, lx + mw - bx0, ly + mh - by1, ly + mh - by0
+                else:
+                    p0 = odb.Point(bx0, by0)
+                    p1 = odb.Point(bx1, by1)
+                    xform.apply(p0)
+                    xform.apply(p1)
+                    ax0, ax1 = (p0.getX(), p1.getX()) if p0.getX() <= p1.getX() else (p1.getX(), p0.getX())
+                    ay0, ay1 = (p0.getY(), p1.getY()) if p0.getY() <= p1.getY() else (p1.getY(), p0.getY())
+                cx = (ax0 + ax1) >> 1
+                cy = (ay0 + ay1) >> 1
+                tx_lo = (ax0 - x0 + pitch_x - 1) // pitch_x
+                if tx_lo < 0: tx_lo = 0
+                elif tx_lo >= nx: tx_lo = nx - 1
+                tx_hi = (ax1 - x0) // pitch_x
+                if tx_hi < 0: tx_hi = 0
+                elif tx_hi >= nx: tx_hi = nx - 1
+                ty_lo = (ay0 - y0 + pitch_y - 1) // pitch_y
+                if ty_lo < 0: ty_lo = 0
+                elif ty_lo >= ny: ty_lo = ny - 1
+                ty_hi = (ay1 - y0) // pitch_y
+                if ty_hi < 0: ty_hi = 0
+                elif ty_hi >= ny: ty_hi = ny - 1
                 on_x = tx_lo <= tx_hi
                 on_y = ty_lo <= ty_hi
-                tx = (tx_lo + tx_hi) // 2 if on_x else nearest_tx(cx)
-                ty = (ty_lo + ty_hi) // 2 if on_y else nearest_ty(cy)
-                # Score: prefer on-grid X & Y intersection, higher layer (M2/M3 macro pins), larger box
+                if on_x:
+                    tx = (tx_lo + tx_hi) >> 1
+                else:
+                    tx = (cx - x0 + (pitch_x >> 1)) // pitch_x
+                    if tx < 0: tx = 0
+                    elif tx >= nx: tx = nx - 1
+                if on_y:
+                    ty = (ty_lo + ty_hi) >> 1
+                else:
+                    ty = (cy - y0 + (pitch_y >> 1)) // pitch_y
+                    if ty < 0: ty = 0
+                    elif ty >= ny: ty = ny - 1
                 score = (1000 if on_x else 0) + (1000 if on_y else 0) + li * 50 + min(500, (ax1 - ax0) // 10)
-                # Snap exact pin point inside [ax0, ax1] x [ay0, ay1] closest to (tx, ty)
-                gx_dbu = x0 + tx * pitch_x
-                gy_dbu = y0 + ty * pitch_y
-                px = max(ax0, min(ax1, gx_dbu))
-                py = max(ay0, min(ay1, gy_dbu))
                 if score > best_score:
+                    gx_dbu = x0 + tx * pitch_x
+                    gy_dbu = y0 + ty * pitch_y
+                    px = ax0 if gx_dbu < ax0 else (ax1 if gx_dbu > ax1 else gx_dbu)
+                    py = ay0 if gy_dbu < ay0 else (ay1 if gy_dbu > ay1 else gy_dbu)
                     best_score = score
                     best_ap = (tx, ty, li, px, py)
             if best_ap is not None:

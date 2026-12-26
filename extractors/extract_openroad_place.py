@@ -35,10 +35,11 @@ LOCKSTEP_PAIRS = [
 ]
 
 
-def extract_place(odb_in: str, out_path: str):
+def extract_place(odb_in: str, out_path: str, db=None):
     t0 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, odb_in)
+    if db is None:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, odb_in)
     tech = db.getTech()
     dbu = int(tech.getDbUnitsPerMicron())
     block = db.getChip().getBlock()
