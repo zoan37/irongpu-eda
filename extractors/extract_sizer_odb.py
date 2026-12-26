@@ -400,16 +400,33 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
+    import hashlib, pickle
     is_sky130 = os.path.exists(os.path.join(args.lib_dir, CORNERS_SKY130[0][1]))
     active_corners = CORNERS_SKY130 if is_sky130 else CORNERS_GF180
-    print(f"[IronGPU-Sizer Extract] Parsing {len(active_corners)} {'SKY130B' if is_sky130 else 'GF180MCU'} Liberty corners from {args.lib_dir}...")
-    corner_libs = []
-    for cname, fname in active_corners:
-        lp = os.path.join(args.lib_dir, fname)
-        if not os.path.exists(lp):
-            raise FileNotFoundError(lp)
-        corner_libs.append(parse_liberty_file(lp))
-    print(f"  Parsed {len(active_corners)} corners ({len(corner_libs[0])} std cells) in {time.time() - t0:.2f}s")
+    cache_key = hashlib.md5((os.path.abspath(args.lib_dir) + ":" + ("sky130" if is_sky130 else "gf180")).encode()).hexdigest()[:12]
+    cache_path = f"/tmp/irongpu_libcache_{cache_key}.pkl"
+    corner_libs = None
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "rb") as cf:
+                corner_libs = pickle.load(cf)
+            print(f"[IronGPU-Sizer Extract] Loaded cached {len(active_corners)} {'SKY130B' if is_sky130 else 'GF180MCU'} Liberty corners ({len(corner_libs[0])} std cells) in {time.time() - t0:.2f}s")
+        except Exception:
+            corner_libs = None
+    if corner_libs is None:
+        print(f"[IronGPU-Sizer Extract] Parsing {len(active_corners)} {'SKY130B' if is_sky130 else 'GF180MCU'} Liberty corners from {args.lib_dir}...")
+        corner_libs = []
+        for cname, fname in active_corners:
+            lp = os.path.join(args.lib_dir, fname)
+            if not os.path.exists(lp):
+                raise FileNotFoundError(lp)
+            corner_libs.append(parse_liberty_file(lp))
+        try:
+            with open(cache_path, "wb") as cf:
+                pickle.dump(corner_libs, cf, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
+        print(f"  Parsed {len(active_corners)} corners ({len(corner_libs[0])} std cells) in {time.time() - t0:.2f}s (cached -> {cache_path})")
 
     # Build canonical variant & drive-strength family tables
     all_masters = sorted(corner_libs[0].keys())
@@ -480,8 +497,9 @@ def main():
     inst_info = {}  # inst_name -> dict
     net_driver = {}  # net_name -> inst_name
 
-    # Identify clock nets (nets feeding any FF CLK/CLKN pin or named clk)
+    # Identify clock nets (O(N) BFS — avoids O(D*N) scans over 200k+ instances!)
     clk_nets = set()
+    clk_drv_in = {}
     for inst in block.getInsts():
         mname = inst.getMaster().getName()
         base, _ = cell_family_and_drive(mname)
@@ -489,21 +507,26 @@ def main():
             for it in inst.getITerms():
                 if it.getMTerm().getName() in ("CLK", "CLKN") and it.getNet():
                     clk_nets.add(it.getNet().getName())
-    # Back-propagate clock tree nets
-    changed = True
-    while changed:
-        changed = False
-        for inst in block.getInsts():
-            mname = inst.getMaster().getName()
-            if "clkbuf" in mname or "clkinv" in mname or "clk" in inst.getName().lower():
-                outs = [it.getNet().getName() for it in inst.getITerms() if it.getMTerm().getIoType() == "OUTPUT" and it.getNet()]
-                if any(o in clk_nets for o in outs):
-                    for it in inst.getITerms():
-                        if it.getMTerm().getIoType() == "INPUT" and it.getNet():
-                            nn = it.getNet().getName()
-                            if nn not in clk_nets:
-                                clk_nets.add(nn)
-                                changed = True
+        elif "clkbuf" in mname or "clkinv" in mname or "clk" in inst.getName().lower():
+            outs, ins = [], []
+            for it in inst.getITerms():
+                net = it.getNet()
+                if not net:
+                    continue
+                io = it.getMTerm().getIoType()
+                if io == "OUTPUT":
+                    outs.append(net.getName())
+                elif io == "INPUT":
+                    ins.append(net.getName())
+            for o in outs:
+                clk_drv_in[o] = ins
+    q = list(clk_nets)
+    while q:
+        cn = q.pop()
+        for inp in clk_drv_in.get(cn, ()):
+            if inp not in clk_nets:
+                clk_nets.add(inp)
+                q.append(inp)
 
     buf4_vid = var_id.get("sky130_fd_sc_hd__buf_4" if is_sky130 else "gf180mcu_fd_sc_mcu7t5v0__buf_4", 0)
     for inst in block.getInsts():

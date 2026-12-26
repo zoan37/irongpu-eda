@@ -63,28 +63,35 @@ def main():
             if bx1 > cx0 and bx0 < cx1 and by1 > cy0 and by0 < cy1:
                 blockages.append((bx0 - 4.0, by0 - 4.0, bx1 + 4.0, by1 + 4.0))
 
-    # Identify clock nets (skip clock tree — handled by CTS!)
+    # Identify clock nets (O(N) BFS — avoids repeated O(D*N) scans over 200k+ cells!)
     clk_nets = set()
+    clk_drv_in = {}
     for inst in block.getInsts():
         mname = inst.getMaster().getName()
         if any(p in mname for p in FF_PREFIXES):
             for it in inst.getITerms():
                 if it.getMTerm().getName() in ("CLK", "CLKN") and it.getNet():
                     clk_nets.add(it.getNet().getName())
-    changed = True
-    while changed:
-        changed = False
-        for inst in block.getInsts():
-            mname = inst.getMaster().getName()
-            if "clkbuf" in mname or "clkinv" in mname or "clk" in inst.getName().lower():
-                outs = [it.getNet().getName() for it in inst.getITerms() if it.getMTerm().getIoType() == "OUTPUT" and it.getNet()]
-                if any(o in clk_nets for o in outs):
-                    for it in inst.getITerms():
-                        if it.getMTerm().getIoType() == "INPUT" and it.getNet():
-                            nn = it.getNet().getName()
-                            if nn not in clk_nets:
-                                clk_nets.add(nn)
-                                changed = True
+        elif "clkbuf" in mname or "clkinv" in mname or "clk" in inst.getName().lower():
+            outs, ins = [], []
+            for it in inst.getITerms():
+                net = it.getNet()
+                if not net:
+                    continue
+                io = it.getMTerm().getIoType()
+                if io == "OUTPUT":
+                    outs.append(net.getName())
+                elif io == "INPUT":
+                    ins.append(net.getName())
+            for o in outs:
+                clk_drv_in[o] = ins
+    q = list(clk_nets)
+    while q:
+        cn = q.pop()
+        for inp in clk_drv_in.get(cn, ()):
+            if inp not in clk_nets:
+                clk_nets.add(inp)
+                q.append(inp)
 
     cand_nets = []
     net_names = []
