@@ -331,45 +331,48 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str 
         net_pin_off_cnt.append((poff, len(pins_for_net)))
 
     # 3. Parse global-route `.guide` file and map guide boxes to physical track coords!
-    if wait_marker:
-        t_w0 = time.time()
-        while not os.path.exists(wait_marker):
-            time.sleep(0.05)
-        if time.time() - t_w0 > 0.1:
-            print(f"  [Overlap] ODB+Pins+Obs extracted in {t_w0 - t0:.2f}s; waited {time.time() - t_w0:.2f}s for GRT guide", flush=True)
+    #    (Skipped cleanly when guide_path is "none"/"-" and DRT consumes binary `--guide-bin` directly!)
     guide_boxes = []  # (net_id, tx0, ty0, tx1, ty1, layer)
     net_guide_lists = [[] for _ in range(len(net_names))]
-    cur_nid = -1
-    in_block = False
-    with open(guide_path, "r") as gf:
-        for line in gf:
-            s = line.strip()
-            if not s:
-                continue
-            if s == "(":
-                in_block = True
-                continue
-            if s == ")":
-                in_block = False
-                cur_nid = -1
-                continue
-            if not in_block:
-                cur_nid = net_name_to_id.get(s, -1)
-            elif cur_nid >= 0:
-                parts = s.split()
-                if len(parts) == 5:
-                    li = layer_idx.get(parts[4], 0)
-                    if li >= 1:
-                        gx0, gy0, gx1, gy1 = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
-                        tx0 = to_tx_lo(gx0)
-                        ty0 = to_ty_lo(gy0)
-                        tx1 = to_tx_hi(gx1)
-                        ty1 = to_ty_hi(gy1)
-                        if tx0 > tx1:
-                            tx0 = tx1 = nearest_tx((gx0 + gx1) // 2)
-                        if ty0 > ty1:
-                            ty0 = ty1 = nearest_ty((gy0 + gy1) // 2)
-                        net_guide_lists[cur_nid].append((tx0, ty0, tx1, ty1, li))
+    skip_guide = (not guide_path) or (guide_path in ("none", "-"))
+    if not skip_guide:
+        if wait_marker:
+            t_w0 = time.time()
+            while not os.path.exists(wait_marker):
+                time.sleep(0.05)
+            if time.time() - t_w0 > 0.1:
+                print(f"  [Overlap] ODB+Pins+Obs extracted in {t_w0 - t0:.2f}s; waited {time.time() - t_w0:.2f}s for GRT guide", flush=True)
+        cur_nid = -1
+        in_block = False
+        with open(guide_path, "r") as gf:
+            for line in gf:
+                s = line.strip()
+                if not s:
+                    continue
+                if s == "(":
+                    in_block = True
+                    continue
+                if s == ")":
+                    in_block = False
+                    cur_nid = -1
+                    continue
+                if not in_block:
+                    cur_nid = net_name_to_id.get(s, -1)
+                elif cur_nid >= 0:
+                    parts = s.split()
+                    if len(parts) == 5:
+                        li = layer_idx.get(parts[4], 0)
+                        if li >= 1:
+                            gx0, gy0, gx1, gy1 = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+                            tx0 = to_tx_lo(gx0)
+                            ty0 = to_ty_lo(gy0)
+                            tx1 = to_tx_hi(gx1)
+                            ty1 = to_ty_hi(gy1)
+                            if tx0 > tx1:
+                                tx0 = tx1 = nearest_tx((gx0 + gx1) // 2)
+                            if ty0 > ty1:
+                                ty0 = ty1 = nearest_ty((gy0 + gy1) // 2)
+                            net_guide_lists[cur_nid].append((tx0, ty0, tx1, ty1, li))
 
     net_guide_off_cnt = []
     for nid, glist in enumerate(net_guide_lists):

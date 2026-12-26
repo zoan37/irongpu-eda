@@ -1071,18 +1071,36 @@ __global__ void k_exact_3d_lines(
 // =============================================================================
 struct GuideBox { uint16_t gx0, gy0, gx1, gy1; uint8_t layer; };
 
+struct __attribute__((packed)) BinGuideBox {
+    uint32_t x0, y0, x1, y1;
+    uint8_t  layer, pad;
+    uint16_t pad2;
+};
+
 static void emit_openroad_guides(
-    const char* out_path, uint32_t tile_dbu,
+    const char* out_path, const char* out_bin_path, uint32_t tile_dbu,
     uint32_t die_x0, uint32_t die_y0, uint32_t die_x1, uint32_t die_y1,
     const std::vector<std::string>& net_names, const std::vector<NetMeta>& metas,
     const std::vector<PinRec>& pins, const std::vector<uint32_t>& net_seg_off,
     const std::vector<uint32_t>& net_seg_cnt, const std::vector<Seg2D>& segs,
     const std::vector<Seg3D>& s3d, uint64_t& out_total_boxes, bool is_sky130 = false
 ) {
-    FILE* fp = fopen(out_path, "wb");
-    if (!fp) { fprintf(stderr, "ERROR: cannot open %s\n", out_path); exit(1); }
-    static char io_buf[16 * 1024 * 1024];
-    setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
+    bool write_ascii = (out_path != nullptr && out_path[0] != '\0' &&
+                        strcmp(out_path, "-") != 0 && strcmp(out_path, "none") != 0);
+    bool write_bin   = (out_bin_path != nullptr && out_bin_path[0] != '\0');
+    FILE* fp = nullptr;
+    if (write_ascii) {
+        fp = fopen(out_path, "wb");
+        if (!fp) { fprintf(stderr, "ERROR: cannot open %s\n", out_path); exit(1); }
+        static char io_buf[16 * 1024 * 1024];
+        setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
+    }
+    std::vector<uint32_t> bin_meta;
+    std::vector<BinGuideBox> bin_boxes;
+    if (write_bin) {
+        bin_meta.resize(metas.size() * 2, 0);
+        bin_boxes.reserve(metas.size() * 6);
+    }
 
     static const char* LNAME_GF[6]  = {"", "Metal1", "Metal2", "Metal3", "Metal4", "Metal5"};
     static const char* LNAME_SKY[6] = {"", "met1",   "met2",   "met3",   "met4",   "met5"};
@@ -1183,8 +1201,14 @@ static void emit_openroad_guides(
         }
         boxes.resize(w_b);
 
-        fputs(net_names[ni].c_str(), fp);
-        fputs("\n(\n", fp);
+        if (write_bin) {
+            bin_meta[ni * 2]     = (uint32_t)bin_boxes.size();
+            bin_meta[ni * 2 + 1] = (uint32_t)boxes.size();
+        }
+        if (fp) {
+            fputs(net_names[ni].c_str(), fp);
+            fputs("\n(\n", fp);
+        }
         for (const auto& b : boxes) {
             uint32_t x0 = die_x0 + (uint32_t)b.gx0 * tile_dbu;
             uint32_t y0 = die_y0 + (uint32_t)b.gy0 * tile_dbu;
@@ -1192,25 +1216,49 @@ static void emit_openroad_guides(
             uint32_t y1 = die_y0 + ((uint32_t)b.gy1 + 1) * tile_dbu;
             if (x1 > die_x1) x1 = die_x1;
             if (y1 > die_y1) y1 = die_y1;
-            fprintf(fp, "%u %u %u %u %s\n", x0, y0, x1, y1, LNAME[b.layer]);
+            if (fp) fprintf(fp, "%u %u %u %u %s\n", x0, y0, x1, y1, LNAME[b.layer]);
+            if (write_bin) bin_boxes.push_back(BinGuideBox{x0, y0, x1, y1, b.layer, 0, 0});
             out_total_boxes++;
         }
-        fputs(")\n", fp);
+        if (fp) fputs(")\n", fp);
     }
-    fclose(fp);
+    if (fp) fclose(fp);
+
+    if (write_bin) {
+        std::string nblob;
+        nblob.reserve(metas.size() * 24);
+        for (size_t ni = 0; ni < metas.size(); ++ni) {
+            nblob.append(net_names[ni]);
+            nblob.push_back('\0');
+        }
+        FILE* bfp = fopen(out_bin_path, "wb");
+        if (!bfp) { fprintf(stderr, "ERROR: cannot open %s\n", out_bin_path); exit(1); }
+        static char bio_buf[16 * 1024 * 1024];
+        setvbuf(bfp, bio_buf, _IOFBF, sizeof(bio_buf));
+        fwrite("IGGB0001", 1, 8, bfp);
+        uint32_t bhdr[3] = {(uint32_t)metas.size(), (uint32_t)bin_boxes.size(), (uint32_t)nblob.size()};
+        fwrite(bhdr, 4, 3, bfp);
+        fwrite(bin_meta.data(), 4, bin_meta.size(), bfp);
+        if (!bin_boxes.empty()) fwrite(bin_boxes.data(), sizeof(BinGuideBox), bin_boxes.size(), bfp);
+        if (!nblob.empty()) fwrite(nblob.data(), 1, nblob.size(), bfp);
+        fclose(bfp);
+    }
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: %s <design.iggr> [out.guide] [gpu_id] [--pdk gf180mcu|sky130B]\n", argv[0]); return 1; }
+    if (argc < 2) { fprintf(stderr, "Usage: %s <design.iggr> [out.guide|-] [gpu_id] [--pdk gf180mcu|sky130B] [--guide-bin out.iggb]\n", argv[0]); return 1; }
     const char* in_path = argv[1];
     const char* out_guide = nullptr;
+    const char* out_guide_bin = nullptr;
     int gpu_id_arg = -1;
     int force_sky130 = -1; // -1=auto from tile_dbu, 0=gf180mcu, 1=sky130B
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--pdk") == 0 && i + 1 < argc) {
             ++i;
             force_sky130 = (strstr(argv[i], "sky130") != nullptr) ? 1 : 0;
-        } else if (argv[i][0] != '-') {
+        } else if (strcmp(argv[i], "--guide-bin") == 0 && i + 1 < argc) {
+            out_guide_bin = argv[++i];
+        } else if (strcmp(argv[i], "-") == 0 || argv[i][0] != '-') {
             if (!out_guide) out_guide = argv[i];
             else if (gpu_id_arg < 0) gpu_id_arg = atoi(argv[i]);
         }
@@ -1671,9 +1719,9 @@ int main(int argc, char** argv) {
 
     uint64_t total_boxes = 0;
     double ms_guide = 0.0;
-    if (out_guide) {
+    if (out_guide || out_guide_bin) {
         auto tg0 = std::chrono::high_resolution_clock::now();
-        emit_openroad_guides(out_guide, tile_dbu, die_x0, die_y0, die_x1, die_y1,
+        emit_openroad_guides(out_guide, out_guide_bin, tile_dbu, die_x0, die_y0, die_x1, die_y1,
                              net_names, h_metas, h_pins, net_seg_off, net_seg_cnt,
                              h_segs, h_s3d, total_boxes, is_sky130);
         ms_guide = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tg0).count();
@@ -1692,8 +1740,9 @@ int main(int argc, char** argv) {
            num_nets, num_pins, num_edges, num_segs, GX, GY);
     printf("  GPU Time:   %.2f ms total  (2D Pat: %.1f ms | 9-Col Maze (%u/%u, %uw): %.1f ms | 3D LA: %.1f ms)\n",
            ms_gpu, ms_p1, h_maze_used, total_maze_edges_sched, total_maze_waves, ms_maze, ms_p2);
-    if (out_guide) {
-        printf("  Guide Emit: %.2f ms (%llu boxes -> %s)\n", ms_guide, (unsigned long long)total_boxes, out_guide);
+    if (out_guide || out_guide_bin) {
+        printf("  Guide Emit: %.2f ms (%llu boxes -> %s)\n", ms_guide, (unsigned long long)total_boxes,
+               out_guide_bin ? out_guide_bin : out_guide);
     }
     printf("  Layer       Resource      Demand     Usage%%    MaxOvf   TotalOvf\n");
     printf("  ------------------------------------------------------------------\n");

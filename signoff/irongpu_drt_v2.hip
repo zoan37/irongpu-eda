@@ -30,6 +30,9 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 static constexpr uint32_t FREE_ID  = 0xFFFFFFFFu;
@@ -763,11 +766,12 @@ __global__ void k_finalize_ripup(
 // =============================================================================
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <design.igdrt> <out.igwires> [gpu_id] [--rrr-iters N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <design.igdrt> <out.igwires> [gpu_id] [--rrr-iters N] [--guide-bin in.iggb]\n", argv[0]);
         return 1;
     }
     const char* in_path = argv[1];
     const char* out_path = argv[2];
+    const char* guide_bin_path = nullptr;
 
     int dev_cnt = 0;
     HIP_CHECK(hipGetDeviceCount(&dev_cnt));
@@ -776,6 +780,8 @@ int main(int argc, char** argv) {
     for (int ai = 3; ai < argc; ++ai) {
         if (strcmp(argv[ai], "--rrr-iters") == 0 && ai + 1 < argc) {
             max_rrr_iters = std::max(0, atoi(argv[++ai]));
+        } else if (strcmp(argv[ai], "--guide-bin") == 0 && ai + 1 < argc) {
+            guide_bin_path = argv[++ai];
         } else if (gpu_id < 0 && argv[ai][0] != '-') {
             gpu_id = atoi(argv[ai]);
             if (gpu_id >= dev_cnt) gpu_id = 0;
@@ -821,6 +827,96 @@ int main(int argc, char** argv) {
     f.read((char*)h_guides.data(), num_guides * sizeof(GuideBoxRec));
     f.read(name_blob.data(), name_bytes);
     f.close();
+
+    // Optional direct binary IGGB0001 guide loader (replaces 2.5s Python ASCII .guide parse with ~25ms C++!)
+    if (guide_bin_path != nullptr) {
+        FILE* gfp = fopen(guide_bin_path, "rb");
+        if (!gfp) { fprintf(stderr, "ERROR: cannot open --guide-bin %s\n", guide_bin_path); return 1; }
+        char gmagic[8];
+        uint32_t ghdr[3] = {0};
+        if (fread(gmagic, 1, 8, gfp) != 8 || memcmp(gmagic, "IGGB0001", 8) != 0 ||
+            fread(ghdr, 4, 3, gfp) != 3) {
+            fprintf(stderr, "ERROR: bad IGGB0001 header in %s\n", guide_bin_path);
+            fclose(gfp);
+            return 1;
+        }
+        uint32_t g_nets = ghdr[0], g_boxes = ghdr[1], g_nbytes = ghdr[2];
+        struct __attribute__((packed)) BinGuideBox {
+            uint32_t x0, y0, x1, y1;
+            uint8_t  layer, pad;
+            uint16_t pad2;
+        };
+        std::vector<uint32_t>    g_meta(g_nets * 2);
+        std::vector<BinGuideBox> g_raw(g_boxes);
+        std::vector<char>        g_names(g_nbytes);
+        if ((g_nets && fread(g_meta.data(), 4, g_nets * 2, gfp) != g_nets * 2) ||
+            (g_boxes && fread(g_raw.data(), sizeof(BinGuideBox), g_boxes, gfp) != g_boxes) ||
+            (g_nbytes && fread(g_names.data(), 1, g_nbytes, gfp) != g_nbytes)) {
+            fprintf(stderr, "ERROR: truncated IGGB0001 body in %s\n", guide_bin_path);
+            fclose(gfp);
+            return 1;
+        }
+        fclose(gfp);
+
+        std::unordered_map<std::string_view, uint32_t> name_to_nid;
+        name_to_nid.reserve(num_nets * 2);
+        {
+            size_t pos = 0;
+            for (uint32_t ni = 0; ni < num_nets && pos < name_bytes; ++ni) {
+                size_t end = pos;
+                while (end < name_bytes && name_blob[end] != '\0') ++end;
+                name_to_nid.emplace(std::string_view(name_blob.data() + pos, end - pos), ni);
+                pos = end + 1;
+            }
+        }
+
+        auto floor_div = [](int64_t a, int64_t p) -> int64_t {
+            return (a >= 0) ? (a / p) : -(((-a) + p - 1) / p);
+        };
+        auto clamp_u16 = [](int64_t v, uint32_t lim) -> uint16_t {
+            if (v < 0) return 0;
+            if (v >= (int64_t)lim) return (uint16_t)(lim - 1);
+            return (uint16_t)v;
+        };
+        auto to_tx_lo = [&](int64_t x) { return clamp_u16(floor_div(x - (int64_t)X0 + (int64_t)PITCH - 1, (int64_t)PITCH), NX); };
+        auto to_tx_hi = [&](int64_t x) { return clamp_u16(floor_div(x - (int64_t)X0, (int64_t)PITCH), NX); };
+        auto to_ty_lo = [&](int64_t y) { return clamp_u16(floor_div(y - (int64_t)Y0 + (int64_t)PITCH_Y - 1, (int64_t)PITCH_Y), NY); };
+        auto to_ty_hi = [&](int64_t y) { return clamp_u16(floor_div(y - (int64_t)Y0, (int64_t)PITCH_Y), NY); };
+        auto near_tx  = [&](int64_t x) { return clamp_u16(floor_div(x - (int64_t)X0 + (int64_t)(PITCH >> 1), (int64_t)PITCH), NX); };
+        auto near_ty  = [&](int64_t y) { return clamp_u16(floor_div(y - (int64_t)Y0 + (int64_t)(PITCH_Y >> 1), (int64_t)PITCH_Y), NY); };
+
+        for (uint32_t ni = 0; ni < num_nets; ++ni) {
+            h_nets[ni].guide_off = 0;
+            h_nets[ni].guide_cnt = 0;
+        }
+        h_guides.clear();
+        h_guides.reserve(g_boxes);
+        size_t pos = 0;
+        for (uint32_t gi = 0; gi < g_nets && pos < g_nbytes; ++gi) {
+            size_t end = pos;
+            while (end < g_nbytes && g_names[end] != '\0') ++end;
+            std::string_view nm(g_names.data() + pos, end - pos);
+            pos = end + 1;
+            auto it = name_to_nid.find(nm);
+            if (it == name_to_nid.end()) continue;
+            uint32_t nid = it->second;
+            uint32_t bo = g_meta[gi * 2], bc = g_meta[gi * 2 + 1];
+            uint32_t dst_off = (uint32_t)h_guides.size();
+            uint32_t bend = std::min(g_boxes, bo + bc);
+            for (uint32_t k = bo; k < bend; ++k) {
+                const auto& rb = g_raw[k];
+                if (rb.layer < 1 || rb.layer > 5) continue;
+                uint16_t tx0 = to_tx_lo(rb.x0), tx1 = to_tx_hi(rb.x1);
+                uint16_t ty0 = to_ty_lo(rb.y0), ty1 = to_ty_hi(rb.y1);
+                if (tx0 > tx1) tx0 = tx1 = near_tx(((int64_t)rb.x0 + (int64_t)rb.x1) >> 1);
+                if (ty0 > ty1) ty0 = ty1 = near_ty(((int64_t)rb.y0 + (int64_t)rb.y1) >> 1);
+                h_guides.push_back(GuideBoxRec{nid, tx0, ty0, tx1, ty1, rb.layer, 0, 0});
+            }
+            h_nets[nid].guide_off = dst_off;
+            h_nets[nid].guide_cnt = (uint32_t)h_guides.size() - dst_off;
+        }
+        num_guides = (uint32_t)h_guides.size();
+    }
 
     auto t_io = std::chrono::high_resolution_clock::now();
 
@@ -1473,72 +1569,94 @@ int main(int argc, char** argv) {
 
     uint32_t raw_s = 0, raw_v = 0;
     uint32_t tot_s = 0, tot_v = 0;
-    for (uint32_t ni = 0; ni < num_nets; ++ni) {
-        auto& segs = net_segs[ni];
-        raw_s += (uint32_t)segs.size();
-        if (segs.size() > 1) {
-            // Coalesce touching/overlapping collinear Manhattan segments per (layer, orientation, fixed_coord)
-            struct CSeg {
-                uint8_t layer;
-                uint8_t orient; // 0=H (y fixed), 1=V (x fixed), 2=other/diag
-                int32_t fixed, a, b;
-                DbuSeg  orig;
-            };
-            std::vector<CSeg> cs;
-            cs.reserve(segs.size());
-            for (const auto& s : segs) {
-                if (s.y0 == s.y1) {
-                    cs.push_back({s.layer, 0, s.y0, std::min(s.x0, s.x1), std::max(s.x0, s.x1), s});
-                } else if (s.x0 == s.x1) {
-                    cs.push_back({s.layer, 1, s.x0, std::min(s.y0, s.y1), std::max(s.y0, s.y1), s});
-                } else {
-                    cs.push_back({s.layer, 2, 0, 0, 0, s});
+    {
+        unsigned n_thr = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+        if (num_nets < 1024u) n_thr = 1;
+        struct ThrStat { uint32_t rs = 0, rv = 0, ts = 0, tv = 0; };
+        std::vector<ThrStat> tstats(n_thr);
+        std::vector<std::thread> pool;
+        pool.reserve(n_thr);
+        uint32_t chunk = (num_nets + n_thr - 1) / n_thr;
+        for (unsigned ti = 0; ti < n_thr; ++ti) {
+            uint32_t lo = ti * chunk;
+            uint32_t hi = std::min(num_nets, lo + chunk);
+            pool.emplace_back([&, ti, lo, hi]() {
+                struct CSeg {
+                    uint8_t layer;
+                    uint8_t orient; // 0=H (y fixed), 1=V (x fixed), 2=other/diag
+                    int32_t fixed, a, b;
+                    DbuSeg  orig;
+                };
+                std::vector<CSeg> cs;
+                cs.reserve(256);
+                ThrStat st{};
+                for (uint32_t ni = lo; ni < hi; ++ni) {
+                    auto& segs = net_segs[ni];
+                    st.rs += (uint32_t)segs.size();
+                    if (segs.size() > 1) {
+                        cs.clear();
+                        for (const auto& s : segs) {
+                            if (s.y0 == s.y1) {
+                                cs.push_back({s.layer, 0, s.y0, std::min(s.x0, s.x1), std::max(s.x0, s.x1), s});
+                            } else if (s.x0 == s.x1) {
+                                cs.push_back({s.layer, 1, s.x0, std::min(s.y0, s.y1), std::max(s.y0, s.y1), s});
+                            } else {
+                                cs.push_back({s.layer, 2, 0, 0, 0, s});
+                            }
+                        }
+                        std::sort(cs.begin(), cs.end(), [](const CSeg& u, const CSeg& v) {
+                            if (u.layer != v.layer)   return u.layer < v.layer;
+                            if (u.orient != v.orient) return u.orient < v.orient;
+                            if (u.fixed != v.fixed)   return u.fixed < v.fixed;
+                            if (u.a != v.a)           return u.a < v.a;
+                            return u.b < v.b;
+                        });
+                        segs.clear();
+                        size_t i = 0, n = cs.size();
+                        while (i < n) {
+                            if (cs[i].orient == 2) {
+                                segs.push_back(cs[i].orig);
+                                ++i;
+                                continue;
+                            }
+                            uint8_t lyr = cs[i].layer;
+                            uint8_t ori = cs[i].orient;
+                            int32_t fix = cs[i].fixed;
+                            int32_t a   = cs[i].a;
+                            int32_t b   = cs[i].b;
+                            size_t j = i + 1;
+                            while (j < n && cs[j].layer == lyr && cs[j].orient == ori && cs[j].fixed == fix && cs[j].a <= b) {
+                                if (cs[j].b > b) b = cs[j].b;
+                                ++j;
+                            }
+                            if (ori == 0) segs.push_back({a, fix, b, fix, lyr});
+                            else          segs.push_back({fix, a, fix, b, lyr});
+                            i = j;
+                        }
+                    }
+                    auto& vias = net_vias[ni];
+                    st.rv += (uint32_t)vias.size();
+                    if (vias.size() > 1) {
+                        std::sort(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
+                            if (u.via_idx != v.via_idx) return u.via_idx < v.via_idx;
+                            if (u.x != v.x)             return u.x < v.x;
+                            return u.y < v.y;
+                        });
+                        vias.erase(std::unique(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
+                            return u.via_idx == v.via_idx && u.x == v.x && u.y == v.y;
+                        }), vias.end());
+                    }
+                    st.ts += (uint32_t)segs.size();
+                    st.tv += (uint32_t)vias.size();
                 }
-            }
-            std::sort(cs.begin(), cs.end(), [](const CSeg& u, const CSeg& v) {
-                if (u.layer != v.layer)   return u.layer < v.layer;
-                if (u.orient != v.orient) return u.orient < v.orient;
-                if (u.fixed != v.fixed)   return u.fixed < v.fixed;
-                if (u.a != v.a)           return u.a < v.a;
-                return u.b < v.b;
+                tstats[ti] = st;
             });
-            segs.clear();
-            size_t i = 0, n = cs.size();
-            while (i < n) {
-                if (cs[i].orient == 2) {
-                    segs.push_back(cs[i].orig);
-                    ++i;
-                    continue;
-                }
-                uint8_t lyr = cs[i].layer;
-                uint8_t ori = cs[i].orient;
-                int32_t fix = cs[i].fixed;
-                int32_t a   = cs[i].a;
-                int32_t b   = cs[i].b;
-                size_t j = i + 1;
-                while (j < n && cs[j].layer == lyr && cs[j].orient == ori && cs[j].fixed == fix && cs[j].a <= b) {
-                    if (cs[j].b > b) b = cs[j].b;
-                    ++j;
-                }
-                if (ori == 0) segs.push_back({a, fix, b, fix, lyr});
-                else          segs.push_back({fix, a, fix, b, lyr});
-                i = j;
-            }
         }
-        auto& vias = net_vias[ni];
-        raw_v += (uint32_t)vias.size();
-        if (vias.size() > 1) {
-            std::sort(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
-                if (u.via_idx != v.via_idx) return u.via_idx < v.via_idx;
-                if (u.x != v.x)             return u.x < v.x;
-                return u.y < v.y;
-            });
-            vias.erase(std::unique(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
-                return u.via_idx == v.via_idx && u.x == v.x && u.y == v.y;
-            }), vias.end());
+        for (auto& th : pool) th.join();
+        for (const auto& st : tstats) {
+            raw_s += st.rs; raw_v += st.rv;
+            tot_s += st.ts; tot_v += st.tv;
         }
-        tot_s += (uint32_t)segs.size();
-        tot_v += (uint32_t)vias.size();
     }
 
     FILE* fp = fopen(out_path, "wb");

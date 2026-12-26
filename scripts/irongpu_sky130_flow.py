@@ -223,36 +223,31 @@ def main():
             timings.append(("3. GPU Steiner Buffer + DPL", dt_gpu, dt))
 
         # ------------------------------------------------------------------
-        # Stage 4 + 5a Overlapped: GPU 3D Global Routing || In-RAM DRT Pin/Obs Extract!
+        # Stage 4 + 5a Overlapped: GPU 3D Global Routing (Binary IGGB) || In-RAM DRT Extract!
+        #   Zero ASCII .guide emit (805ms -> 25ms) & zero Python .guide parse (0.00s tail!)
         # ------------------------------------------------------------------
         gr_in = os.path.join(work_dir, "design.iggr")
-        gr_guide = os.path.join(work_dir, "design.guide")
-        gr_ready = os.path.join(work_dir, "design.guide.ready")
+        gr_guide_bin = os.path.join(work_dir, "design.iggb")
         dr_in = os.path.join(work_dir, "design.igdrt")
         dr_wires = os.path.join(work_dir, "design.igwires")
         routed_odb = os.path.join(work_dir, "05_routed.odb")
-        if os.path.exists(gr_ready):
-            os.remove(gr_ready)
 
         dt_gr_ext = worker.call({"cmd": "extract_grt", "out": to_or_path(gr_in)}, "4a. Extract GRT")
         buf_odb = os.path.join(work_dir, "03_buf_dpl.odb")
 
         def branch_grt_gpu():
-            dt_g = run_cmd(
-                [f"{build_dir}/irongpu_grt", gr_in, gr_guide, str(args.gpu_id), "--pdk", "sky130B"],
-                "4b. IronGPU-GRT (sky130B) [overlapped]",
+            return run_cmd(
+                [f"{build_dir}/irongpu_grt", gr_in, "-", str(args.gpu_id),
+                 "--pdk", "sky130B", "--guide-bin", gr_guide_bin],
+                "4b. IronGPU-GRT (sky130B, binary IGGB) [overlapped]",
             )
-            with open(gr_ready, "w") as mf:
-                mf.write("ok\n")
-            return dt_g
 
         def branch_drt_extract():
-            # Save pre-route ODB (~0.35s) overlapped inside GRT wait so Endgame runs 5c || 6+7+8!
+            # Save pre-route ODB (~0.35s) + extract DRT pins/obs (~5.4s) completely inside GRT wait!
             dt_sv = worker.call({"cmd": "save_db", "out": to_or_path(buf_odb)}, "4c. Save Pre-Route ODB [|| GRT]")
             dt_de = worker.call(
-                {"cmd": "extract_drt", "guide": to_or_path(gr_guide), "out": to_or_path(dr_in),
-                 "wait_marker": to_or_path(gr_ready)},
-                "5a. Extract DRT [in-RAM || GRT]",
+                {"cmd": "extract_drt", "guide": "none", "out": to_or_path(dr_in)},
+                "5a. Extract DRT Pins/Obs [in-RAM || GRT]",
             )
             return dt_sv + dt_de
 
@@ -268,20 +263,20 @@ def main():
         timings.append(("4. GPU 3D Global Routing (GRT*)", dt_gr_gpu, dt_gr_ext + dt_gr_gpu))
 
         # ------------------------------------------------------------------
-        # Stage 5b: GPU 3D Detailed Routing + PathFinder RRR
+        # Stage 5b: GPU 3D Detailed Routing + PathFinder RRR (direct binary IGGB!)
         # ------------------------------------------------------------------
         dt_dr_gpu = run_cmd(
-            [f"{build_dir}/irongpu_drt_v2", dr_in, dr_wires, str(args.gpu_id), "--rrr-iters", str(args.rrr_iters)],
+            [f"{build_dir}/irongpu_drt_v2", dr_in, dr_wires, str(args.gpu_id),
+             "--rrr-iters", str(args.rrr_iters), "--guide-bin", gr_guide_bin],
             "5b. IronGPU-DRT v3",
         )
 
         # ------------------------------------------------------------------
         # TRUE OVERLAPPED ENDGAME (Zero-Loss Parallelism!):
         #   Branch A (Resident Worker): 5c. In-RAM Import DRT -> 05_routed.odb (~14.5s)
-        #   Branch B (Parallel CPU+GPU): 6a+6b RCX (~3.7s) -> 7a Sizer Extract (~8.5s) -> 7b+8 (~0.45s)
+        #   Branch B (Parallel CPU+GPU): Direct C++ 6b RCX (IGWIR001 -> SPEF, ~0.7s) -> 7a Sizer (~8.5s) -> 7b+8 (~0.45s)
         #   Total Endgame = max(Branch A, Branch B) = ~14.5s (100% of Stages 6+7+8 HIDDEN!)
         # ------------------------------------------------------------------
-        rcx_in = os.path.join(work_dir, "design.rcxbin")
         rcx_spef = os.path.join(work_dir, "design.spef")
         sz_in = os.path.join(work_dir, "design.igsz")
         sz_out = os.path.join(work_dir, "design.igso")
@@ -289,13 +284,9 @@ def main():
         lib_dir_or = to_or_path(os.path.join(pdk_root, "sky130B/libs.ref/sky130_fd_sc_hd/lib"))
 
         def branch_rcx_and_timing():
-            dt_rcx_b = run_cmd(
-                [sys.executable, f"{ext_dir}/extract_openroad_rcx.py", dr_wires, rcx_in, "--pdk", "sky130B"],
-                "6a. Direct Binary Bridge (IGWIR->IGRC) [parallel]",
-            )
             dt_rcx_g = run_cmd(
-                [f"{build_dir}/irongpu_rcx", rcx_in, rcx_spef, str(args.gpu_id), "--pdk", "sky130B"],
-                "6b. IronGPU-RCX (sky130B) [parallel]",
+                [f"{build_dir}/irongpu_rcx", dr_wires, rcx_spef, str(args.gpu_id), "--pdk", "sky130B"],
+                "6.  IronGPU-RCX Direct IGWIR001->SPEF (sky130B) [parallel]",
             )
             dt_sz_e = run_cmd(
                 openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_sizer_odb.py"),
@@ -306,7 +297,7 @@ def main():
             )
             dt_sz_g = run_cmd([f"{build_dir}/irongpu_sizer", sz_in, sz_out, str(args.gpu_id)], "7b. IronGPU-Sizer (6-Corner) [parallel]")
             dt_hf_g = run_cmd([f"{build_dir}/irongpu_holdfix", sz_in, hf_out, str(args.gpu_id)], "8.  IronGPU-HoldFix (6-Corner) [parallel]")
-            return (dt_rcx_b + dt_rcx_g, dt_rcx_g, dt_sz_e + dt_sz_g, dt_sz_g, dt_hf_g)
+            return (dt_rcx_g, dt_rcx_g, dt_sz_e + dt_sz_g, dt_sz_g, dt_hf_g)
 
         t_par0 = time.monotonic()
         with ThreadPoolExecutor(max_workers=2) as ex:
@@ -340,7 +331,7 @@ def main():
         print(f"  {name:<42s} | {tg:9.2f}s | {tw:9.2f}s")
     print("  " + "-" * 70)
     print(f"  {'TOTAL':<42s} | {tot_gpu:9.2f}s | {tot_wall:9.2f}s ({tot_wall/60.0:.2f} min!)")
-    print(f"  Outputs: {routed_odb} | {gr_guide} | {rcx_spef}")
+    print(f"  Outputs: {routed_odb} | {gr_guide_bin} | {rcx_spef}")
     print("================================================================================")
 
 

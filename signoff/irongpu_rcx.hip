@@ -317,37 +317,122 @@ int main(int argc, char** argv) {
     char magic[8];
     uint32_t n_segs = 0, n_nets = 0;
     float die_w = 0.0f, die_h = 0.0f;
-    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "IGRC0001", 8) != 0) {
-        fprintf(stderr, "Invalid IGRC0001 header in %s\n", in_path.c_str());
-        fclose(fp);
-        return 1;
-    }
-    if (fread(&n_segs, 4, 1, fp) != 1 || fread(&n_nets, 4, 1, fp) != 1 ||
-        fread(&die_w,  4, 1, fp) != 1 || fread(&die_h,  4, 1, fp) != 1) {
-        fprintf(stderr, "Truncated IGRC0001 header in %s\n", in_path.c_str());
-        fclose(fp);
-        return 1;
-    }
-    if (n_segs == 0 || n_nets == 0) {
-        fprintf(stderr, "Empty RCX design (segs=%u, nets=%u)\n", n_segs, n_nets);
-        fclose(fp);
-        return 1;
-    }
-    std::vector<NetVias> h_vias(n_nets);
-    std::vector<RawSeg>  h_segs(n_segs);
-    if (fread(h_vias.data(), sizeof(NetVias), n_nets, fp) != n_nets ||
-        fread(h_segs.data(), sizeof(RawSeg),  n_segs, fp) != n_segs) {
-        fprintf(stderr, "Truncated IGRC0001 body in %s\n", in_path.c_str());
-        fclose(fp);
-        return 1;
-    }
-    fclose(fp);
-
+    std::vector<NetVias> h_vias;
+    std::vector<RawSeg>  h_segs;
     std::vector<std::string> net_names;
-    {
+
+    if (fread(magic, 1, 8, fp) != 8) {
+        fprintf(stderr, "Truncated header in %s\n", in_path.c_str());
+        fclose(fp);
+        return 1;
+    }
+    if (memcmp(magic, "IGRC0001", 8) == 0) {
+        if (fread(&n_segs, 4, 1, fp) != 1 || fread(&n_nets, 4, 1, fp) != 1 ||
+            fread(&die_w,  4, 1, fp) != 1 || fread(&die_h,  4, 1, fp) != 1) {
+            fprintf(stderr, "Truncated IGRC0001 header in %s\n", in_path.c_str());
+            fclose(fp);
+            return 1;
+        }
+        if (n_segs == 0 || n_nets == 0) {
+            fprintf(stderr, "Empty RCX design (segs=%u, nets=%u)\n", n_segs, n_nets);
+            fclose(fp);
+            return 1;
+        }
+        h_vias.resize(n_nets);
+        h_segs.resize(n_segs);
+        if (fread(h_vias.data(), sizeof(NetVias), n_nets, fp) != n_nets ||
+            fread(h_segs.data(), sizeof(RawSeg),  n_segs, fp) != n_segs) {
+            fprintf(stderr, "Truncated IGRC0001 body in %s\n", in_path.c_str());
+            fclose(fp);
+            return 1;
+        }
+        fclose(fp);
         std::ifstream nf(in_path + ".nets");
         std::string line;
         while (std::getline(nf, line)) net_names.push_back(line);
+    } else if (memcmp(magic, "IGWIR001", 8) == 0) {
+        // Direct zero-Python binary bridge: read IronGPU-DRT IGWIR001 straight into RAM (~35 ms)!
+        uint32_t whdr[4] = {0};
+        if (fread(whdr, 4, 4, fp) != 4) {
+            fprintf(stderr, "Truncated IGWIR001 header in %s\n", in_path.c_str());
+            fclose(fp);
+            return 1;
+        }
+        n_nets = whdr[0];
+        uint32_t raw_segs = whdr[1], raw_vias = whdr[2], name_bytes = whdr[3];
+        if (raw_segs == 0 || n_nets == 0) {
+            fprintf(stderr, "Empty IGWIR001 design (segs=%u, nets=%u)\n", raw_segs, n_nets);
+            fclose(fp);
+            return 1;
+        }
+        struct __attribute__((packed)) WirNetMeta { uint32_t so, sc, vo, vc; };
+        struct __attribute__((packed)) WirSeg     { int32_t x0, y0, x1, y1; uint8_t l, p; uint16_t p2; };
+        struct __attribute__((packed)) WirVia     { int32_t x, y; uint8_t vi, p; uint16_t p2; };
+        std::vector<WirNetMeta> wmeta(n_nets);
+        std::vector<WirSeg>     wsegs(raw_segs);
+        std::vector<WirVia>     wvias(raw_vias);
+        std::vector<char>       nblob(name_bytes);
+        if (fread(wmeta.data(), sizeof(WirNetMeta), n_nets, fp) != n_nets ||
+            (raw_segs && fread(wsegs.data(), sizeof(WirSeg), raw_segs, fp) != raw_segs) ||
+            (raw_vias && fread(wvias.data(), sizeof(WirVia), raw_vias, fp) != raw_vias) ||
+            (name_bytes && fread(nblob.data(), 1, name_bytes, fp) != name_bytes)) {
+            fprintf(stderr, "Truncated IGWIR001 body in %s\n", in_path.c_str());
+            fclose(fp);
+            return 1;
+        }
+        fclose(fp);
+
+        // Parse NUL-separated net names
+        net_names.reserve(n_nets);
+        size_t pos = 0;
+        while (pos < name_bytes && net_names.size() < n_nets) {
+            size_t end = pos;
+            while (end < name_bytes && nblob[end] != '\0') ++end;
+            net_names.emplace_back(nblob.data() + pos, end - pos);
+            pos = end + 1;
+        }
+
+        static const uint16_t W_SKY[6] = {0, 140, 140, 300, 300, 1600};
+        static const uint16_t W_GF[6]  = {0, 280, 280, 280, 280,  440};
+        const uint16_t* w_tbl = is_sky130 ? W_SKY : W_GF;
+        const float inv_dbu = is_sky130 ? (1.0f / 1000.0f) : (1.0f / 2000.0f);
+
+        h_vias.assign(n_nets, NetVias{{0, 0, 0, 0}});
+        h_segs.reserve(raw_segs);
+        float max_x = 1.0f, max_y = 1.0f;
+        for (uint32_t ni = 0; ni < n_nets; ++ni) {
+            const auto& m = wmeta[ni];
+            uint32_t vc_end = std::min(raw_vias, m.vo + m.vc);
+            for (uint32_t k = m.vo; k < vc_end; ++k) {
+                uint8_t vi = wvias[k].vi;
+                if (vi >= 1 && vi <= 4 && h_vias[ni].v[vi - 1] < 65535u) {
+                    h_vias[ni].v[vi - 1]++;
+                }
+            }
+            uint32_t sc_end = std::min(raw_segs, m.so + m.sc);
+            for (uint32_t k = m.so; k < sc_end; ++k) {
+                const auto& ws = wsegs[k];
+                if (ws.l < 1 || ws.l > 5) continue;
+                float fx0 = (float)std::min(ws.x0, ws.x1) * inv_dbu;
+                float fx1 = (float)std::max(ws.x0, ws.x1) * inv_dbu;
+                float fy0 = (float)std::min(ws.y0, ws.y1) * inv_dbu;
+                float fy1 = (float)std::max(ws.y0, ws.y1) * inv_dbu;
+                if (fx1 > max_x) max_x = fx1;
+                if (fy1 > max_y) max_y = fy1;
+                h_segs.push_back(RawSeg{fx0, fy0, fx1, fy1, ni, (uint16_t)ws.l, w_tbl[ws.l]});
+            }
+        }
+        n_segs = (uint32_t)h_segs.size();
+        die_w = max_x;
+        die_h = max_y;
+        if (n_segs == 0) {
+            fprintf(stderr, "Empty IGWIR001 after layer filter in %s\n", in_path.c_str());
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "Invalid IGRC0001/IGWIR001 header in %s\n", in_path.c_str());
+        fclose(fp);
+        return 1;
     }
 
     int dev_cnt = 0;
