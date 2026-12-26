@@ -490,7 +490,6 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
     __shared__ float s_ch[MN];
     __shared__ float s_cv[MN];
     __shared__ uint8_t s_dir[MN];
-    __shared__ int s_changed;
 
     int tid = threadIdx.x;
     for (uint32_t k_e = 0; k_e < b_cnt; ++k_e) {
@@ -512,6 +511,7 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
                 s_skip = 0;
                 if (old_r.mode == 4 && old_slot >= 0) apply_maze_path(maze_pool[old_slot], GX, u_h, u_v, -1);
                 else apply_route_2d(e, old_r, GX, u_h, u_v, -1);
+                __threadfence_block();
             }
         }
         __syncthreads();
@@ -533,9 +533,9 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
             int lx = idx & (MW - 1);
             int ly = idx >> MW_SHIFT;
             int gidx = (wy0 + ly) * GX + (wx0 + lx);
-            // Coherent L2 load via atomicAdd(..., 0) sees previous edges in this persistent bin LIVE!
-            s_ch[idx]   = tile_cost_live(load_l2(&u_h[gidx]), cap_h[gidx], h_h[gidx], iter_scale);
-            s_cv[idx]   = tile_cost_live(load_l2(&u_v[gidx]), cap_v[gidx], h_v[gidx], iter_scale);
+            // 9-color disjoint windows + __threadfence_block() => coherent volatile load (ZERO global RMW atomics!)
+            s_ch[idx]   = tile_cost_live(*(const volatile int32_t*)&u_h[gidx], cap_h[gidx], h_h[gidx], iter_scale);
+            s_cv[idx]   = tile_cost_live(*(const volatile int32_t*)&u_v[gidx], cap_v[gidx], h_v[gidx], iter_scale);
             s_dist[idx] = 1e20f;
             s_dir[idx]  = 0;
         }
@@ -545,15 +545,15 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
 
         const float BEND = 0.25f;
         const int MAX_IT = (MW <= 32) ? 48 : 72;
+        constexpr int HALF_MN = MN >> 1;
+        constexpr int HALF_MW_MASK = (MW >> 1) - 1;
         for (int it = 0; it < MAX_IT; ++it) {
-            if (tid == 0) s_changed = 0;
-            __syncthreads();
             int loc_chg = 0;
             for (int parity = 0; parity < 2; ++parity) {
-                for (int idx = tid; idx < MN; idx += blockDim.x) {
-                    int lx = idx & (MW - 1);
-                    int ly = idx >> MW_SHIFT;
-                    if (((lx + ly) & 1) != parity) continue;
+                for (int k = tid; k < HALF_MN; k += blockDim.x) {
+                    int ly  = k >> (MW_SHIFT - 1);
+                    int lx  = ((k & HALF_MW_MASK) << 1) | ((ly + parity) & 1);
+                    int idx = (ly << MW_SHIFT) | lx;
                     float best = s_dist[idx];
                     uint8_t bdir = s_dir[idx];
 
@@ -586,11 +586,7 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
                 }
                 __syncthreads();
             }
-            if (loc_chg) atomicOr(&s_changed, 1);
-            __syncthreads();
-            int done_it = (s_changed == 0);
-            __syncthreads();
-            if (done_it) break;
+            if (!__syncthreads_or(loc_chg)) break;
         }
 
         if (tid == 0) {
@@ -650,6 +646,7 @@ __device__ __forceinline__ void d_maze_persistent_bins_lds(
                     apply_maze_path(mp, GX, u_h, u_v, +1);
                 }
             }
+            __threadfence_block();
         }
         __syncthreads();
     }

@@ -469,8 +469,8 @@ __global__ void k_rudy_inflate(
     int gy = max(0, min(GN - 1, (int)((y[i] - cy0) * inv_by)));
     float r = rudy_grid[gy * GN + gx] / (rudy_thresh + 1e-6f);
     if (r > 1.0f) {
-        float mul = min(1.45f, powf(r, 0.70f));
-        float nw = min(2.8f * w_orig[i], w_eff[i] * mul);
+        float mul = min(1.65f, powf(r, 0.85f));
+        float nw = min(4.0f * w_orig[i], w_eff[i] * mul);
         if (nw > w_eff[i] + 1e-4f) {
             w_eff[i] = nw;
             atomicAdd(d_inflated_cnt, 1.0f);
@@ -553,10 +553,12 @@ int main(int argc, char** argv) {
     float min_sep_um = 1200.0f;
     int num_iters  = 450;
     float laser_disp_um = 0.0f;
+    float user_target_util = 0.0f;
     int pos_arg = 0;
     for (int a = 3; a < argc; ++a) {
         std::string s = argv[a];
         if (s == "--laser-disperse" && a + 1 < argc) { laser_disp_um = (float)atof(argv[++a]); }
+        else if (s == "--target-util" && a + 1 < argc) { user_target_util = (float)atof(argv[++a]); }
         else if (s == "--gpu" && a + 1 < argc) { gpu_id = atoi(argv[++a]); }
         else if (s[0] != '-') {
             if (pos_arg == 0) gpu_id = atoi(s.c_str());
@@ -669,12 +671,14 @@ int main(int argc, char** argv) {
         p.dy = (int32_t)llround((double)p.dy * inv_dbu);
     }
 
-    // Target bin area: spread movable area smoothly to max(0.22, actual_util * 1.15)
-    // (avoid artificially squeezing low-utilization 18-25% dies into a congested 32% center island!)
+    // Target bin area: spread movable area smoothly to max(0.15, actual_util * 1.12)
+    // (or user-specified --target-util), preventing dense center islands on low-util dies!
     double fixed_core_area = 0.0;
     for (float v : h_fixed_rho) fixed_core_area += std::min((double)bin_area, (double)v);
     double free_core_area = std::max(1.0, (double)CW * (double)CH - fixed_core_area);
-    float target_util = (float)std::max(0.22, std::min(0.70, (total_mov_area / free_core_area) * 1.15));
+    float target_util = (user_target_util > 0.05f)
+        ? std::min(0.85f, user_target_util)
+        : (float)std::max(0.15, std::min(0.70, (total_mov_area / free_core_area) * 1.12));
     float target_bin_area = target_util * bin_area;
     // Scale fixed_rho so fixed macros fill up to target_bin_area (repels movable cells completely off macros!)
     for (float& v : h_fixed_rho) v = std::min(target_bin_area, v * target_util * 1.35f);
@@ -806,8 +810,8 @@ int main(int argc, char** argv) {
             // Classic DREAMPlace dynamic density penalty ramp: accelerate if overflow > 10%!
             if (final_ovf_pct > 25.0f) lam_ratio = std::min(3.5f, lam_ratio * 1.32f);
             else if (final_ovf_pct > 8.0f) lam_ratio = std::min(3.5f, lam_ratio * 1.15f);
-            else if (it >= 150 && rudy_rounds < 2 && num_nets > 0) {
-                // Native GPU RUDY Congestion-Aware Cell Inflation (2 rounds)!
+            else if (it >= 125 && rudy_rounds < 3 && num_nets > 0) {
+                // Native GPU RUDY Congestion-Aware Cell Inflation (3 rounds, lowers peak routing hotspots!)
                 HIP_CHECK(hipMemset(d_rudy, 0, gbytes));
                 HIP_CHECK(hipMemset(d_inf_cnt, 0, 4));
                 hipLaunchKernelGGL(k_rudy_splat, dim3(blk_nets), dim3(256), 0, 0,
@@ -818,7 +822,7 @@ int main(int argc, char** argv) {
                 for (float v : h_rudy) { if (v > 0.0f) { r_sum += v; r_nz++; if (v > r_max) r_max = v; } }
                 float r_mean = (float)(r_sum / std::max(1, r_nz));
                 if (rudy_rounds == 0) peak_rudy_before = r_max / std::max(1e-6f, r_mean);
-                float r_thresh = r_mean * 1.65f;
+                float r_thresh = r_mean * 1.35f;
                 hipLaunchKernelGGL(k_rudy_inflate, dim3(blk_nodes), dim3(256), 0, 0,
                                    num_nodes, d_x, d_y, d_w, d_w_eff, d_fix, d_rudy, r_thresh,
                                    cx0, cy0, inv_bx, inv_by, d_inf_cnt);
@@ -828,7 +832,7 @@ int main(int argc, char** argv) {
                 HIP_CHECK(hipMemset(d_vx, 0, num_nodes * 4));
                 HIP_CHECK(hipMemset(d_vy, 0, num_nodes * 4));
                 rudy_rounds++;
-            } else if (it >= 150 && rudy_rounds >= 2) {
+            } else if (it >= 175 && rudy_rounds >= 3) {
                 HIP_CHECK(hipMemset(d_rudy, 0, gbytes));
                 hipLaunchKernelGGL(k_rudy_splat, dim3(blk_nets), dim3(256), 0, 0,
                                    num_nets, d_nets, d_pins, d_x, d_y, cx0, cy0, inv_bx, inv_by, bx, by, d_rudy);

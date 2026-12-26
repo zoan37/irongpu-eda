@@ -104,7 +104,7 @@ def main():
     timings = []
     t_all = time.monotonic()
     cur_odb = in_odb
-    dpl_flags = [] if args.skip_dpl else ["--legalize", "--pad", "1", "--max-disp", "500"]
+    dpl_flags = [] if args.skip_dpl else ["--legalize", "--pad", "2", "--max-disp", "500"]
 
     cts_in = os.path.join(work_dir, "design.igcts")
     bf_in = os.path.join(work_dir, "design.igbf")
