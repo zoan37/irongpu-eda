@@ -725,7 +725,7 @@ __global__ void k_finalize_ripup(
 // =============================================================================
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <design.igdrt> <out.igwires> [gpu_id]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <design.igdrt> <out.igwires> [gpu_id] [--rrr-iters N]\n", argv[0]);
         return 1;
     }
     const char* in_path = argv[1];
@@ -733,9 +733,18 @@ int main(int argc, char** argv) {
 
     int dev_cnt = 0;
     HIP_CHECK(hipGetDeviceCount(&dev_cnt));
-    int gpu_id = 0;
-    if (argc > 3) { gpu_id = atoi(argv[3]); if (gpu_id >= dev_cnt) gpu_id = 0; }
-    else {
+    int gpu_id = -1;
+    int max_rrr_iters = 3;
+    for (int ai = 3; ai < argc; ++ai) {
+        if (strcmp(argv[ai], "--rrr-iters") == 0 && ai + 1 < argc) {
+            max_rrr_iters = std::max(0, atoi(argv[++ai]));
+        } else if (gpu_id < 0 && argv[ai][0] != '-') {
+            gpu_id = atoi(argv[ai]);
+            if (gpu_id >= dev_cnt) gpu_id = 0;
+        }
+    }
+    if (gpu_id < 0) {
+        gpu_id = 0;
         int best_cus = -1;
         for (int d = 0; d < dev_cnt; ++d) {
             hipDeviceProp_t p; HIP_CHECK(hipGetDeviceProperties(&p, d));
@@ -1315,7 +1324,7 @@ int main(int argc, char** argv) {
            total_maze_tasks ? (100.0 * h_clean_pre_rrr / total_maze_tasks) : 100.0,
            unf_after_strict.size(), h_diag[0], h_diag[1], h_diag[2], h_diag[3]);
     fflush(stdout);
-    for (int rrr_it = 0; rrr_it < 3; ++rrr_it) {
+    for (int rrr_it = 0; rrr_it < max_rrr_iters; ++rrr_it) {
         auto unf = gather_unfinished();
         if (unf.empty()) break;
         // 1) Route unfinished tasks in RRR mode (may rip blocking MazeTasks!)

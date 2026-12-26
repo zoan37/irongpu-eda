@@ -20,6 +20,7 @@ Netgen LVS, and OpenSTA signoff (or feed Stage 4's GPU `.guide` directly into
 OpenROAD `detailed_route`).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -51,6 +52,7 @@ def main():
     ap.add_argument("--max-slew", type=float, default=1.5, help="Target max slew in ns")
     ap.add_argument("--max-fanout", type=int, default=16, help="Steiner buffer max fanout threshold")
     ap.add_argument("--max-wire-um", type=float, default=650.0, help="Steiner buffer max wirelength threshold (um)")
+    ap.add_argument("--rrr-iters", type=int, default=1, help="DRT GPU PathFinder RRR iterations (1=fast, 3=max)")
     ap.add_argument("--cache-dir", default="/tmp/irongpu_cache", help="Persistent host cache dir for parsed Liberty corners")
     ap.add_argument("--skip-place", action="store_true", help="Start directly from already-placed ODB")
     ap.add_argument("--skip-cts", action="store_true", help="Skip CTS (if ODB is already post-CTS)")
@@ -178,77 +180,112 @@ def main():
         timings.append(("3. GPU Steiner Buffer Insertion", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 4: GPU 3D Global Routing -> met1..met5 .guide
+    # Stage 4 + 5a Overlapped: GPU 3D Global Routing || CPU DRT ODB/Pin/Obs Extract!
     # ------------------------------------------------------------------
     gr_in = os.path.join(work_dir, "design.iggr")
     gr_guide = os.path.join(work_dir, "design.guide")
-    dt = run_cmd(
+    gr_ready = os.path.join(work_dir, "design.guide.ready")
+    dr_in = os.path.join(work_dir, "design.igdrt")
+    dr_wires = os.path.join(work_dir, "design.igwires")
+    routed_odb = os.path.join(work_dir, "05_routed.odb")
+    if os.path.exists(gr_ready):
+        os.remove(gr_ready)
+
+    dt_gr_ext = run_cmd(
         openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_grt.py"),
                       to_or_path(cur_odb), to_or_path(gr_in)]),
         "4a. Extract GRT",
     )
-    dt_gpu = run_cmd(
-        [f"{build_dir}/irongpu_grt", gr_in, gr_guide, str(args.gpu_id), "--pdk", "sky130B"],
-        "4b. IronGPU-GRT (sky130B)",
-    )
-    dt += dt_gpu
-    timings.append(("4. GPU 3D Global Routing (GRT)", dt_gpu, dt))
+
+    def branch_grt_gpu():
+        dt_g = run_cmd(
+            [f"{build_dir}/irongpu_grt", gr_in, gr_guide, str(args.gpu_id), "--pdk", "sky130B"],
+            "4b. IronGPU-GRT (sky130B) [overlapped]",
+        )
+        with open(gr_ready, "w") as mf:
+            mf.write("ok\n")
+        return dt_g
+
+    def branch_drt_extract():
+        return run_cmd(
+            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_drt.py"),
+                          to_or_path(cur_odb), to_or_path(gr_guide), to_or_path(dr_in),
+                          "--wait-guide", to_or_path(gr_ready)]),
+            "5a. Extract DRT [overlapped w/ GRT]",
+        )
+
+    t_ov0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_gr = ex.submit(branch_grt_gpu)
+        fut_de = ex.submit(branch_drt_extract)
+        dt_gr_gpu = fut_gr.result()
+        dt_dr_ext_total = fut_de.result()
+    dt_ov = time.monotonic() - t_ov0
+    dt_dr_tail = max(0.0, dt_ov - dt_gr_gpu)
+    print(f"\n  [Overlapped Midgame] 4b GRT GPU ({dt_gr_gpu:.2f}s) || 5a DRT Extract -> tail only +{dt_dr_tail:.2f}s!", flush=True)
+    timings.append(("4. GPU 3D Global Routing (GRT*)", dt_gr_gpu, dt_gr_ext + dt_gr_gpu))
 
     # ------------------------------------------------------------------
-    # Stage 5: GPU 3D Detailed Routing + PathFinder RRR -> .odb
+    # Stage 5b: GPU 3D Detailed Routing + PathFinder RRR
     # ------------------------------------------------------------------
-    dr_in = os.path.join(work_dir, "design.igdrt")
-    dr_wires = os.path.join(work_dir, "design.igwires")
-    routed_odb = os.path.join(work_dir, "05_routed.odb")
-    dt = run_cmd(
-        openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_drt.py"),
-                      to_or_path(cur_odb), to_or_path(gr_guide), to_or_path(dr_in)]),
-        "5a. Extract DRT",
+    dt_dr_gpu = run_cmd(
+        [f"{build_dir}/irongpu_drt_v2", dr_in, dr_wires, str(args.gpu_id), "--rrr-iters", str(args.rrr_iters)],
+        "5b. IronGPU-DRT v3",
     )
-    dt_gpu = run_cmd([f"{build_dir}/irongpu_drt_v2", dr_in, dr_wires, str(args.gpu_id)], "5b. IronGPU-DRT v3")
-    dt += dt_gpu
-    dt += run_cmd(
-        openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/import_drt_to_odb.py"),
-                      to_or_path(cur_odb), to_or_path(dr_wires), to_or_path(routed_odb)]),
-        "5c. Import DRT -> ODB",
-    )
-    cur_odb = routed_odb
-    timings.append(("5. GPU 3D Detailed Routing (DRT)", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 6: GPU 2.5D BEOL Parasitic R+C Extraction -> IEEE 1481 SPEF
+    # Overlapped Endgame (Zero-Loss Parallelism!):
+    #   Branch A (CPU): 5c. Import DRT copper+vias -> 05_routed.odb
+    #   Branch B (GPU+CPU): 6. Direct Binary RCX + SPEF -> 7. 6-Corner Sizer (on cur_odb!) -> 8. HoldFix
+    #   (Sizer reads netlist + SPEF; reading pre-route 111MB cur_odb is 2.5x faster than 299MB routed_odb!)
     # ------------------------------------------------------------------
     rcx_in = os.path.join(work_dir, "design.rcxbin")
     rcx_spef = os.path.join(work_dir, "design.spef")
-    dt = run_cmd(
-        [sys.executable, f"{ext_dir}/extract_openroad_rcx.py", dr_wires, rcx_in, "--pdk", "sky130B"],
-        "6a. Direct Binary Bridge (IGWIR->IGRC)",
-    )
-    dt_gpu = run_cmd(
-        [f"{build_dir}/irongpu_rcx", rcx_in, rcx_spef, str(args.gpu_id), "--pdk", "sky130B"],
-        "6b. IronGPU-RCX (sky130B)",
-    )
-    dt += dt_gpu
-    timings.append(("6. GPU 2.5D Parasitic RCX + SPEF", dt_gpu, dt))
-
-    # ------------------------------------------------------------------
-    # Stage 7 & 8: GPU 6-Corner NLDM Gate Sizer + Hold-Time Solver
-    # ------------------------------------------------------------------
     sz_in = os.path.join(work_dir, "design.igsz")
     sz_out = os.path.join(work_dir, "design.igso")
     hf_out = os.path.join(work_dir, "design.ighf")
     lib_dir_or = to_or_path(os.path.join(pdk_root, "sky130B/libs.ref/sky130_fd_sc_hd/lib"))
-    dt_ext = run_cmd(
-        openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_sizer_odb.py"),
-                      to_or_path(cur_odb), lib_dir_or, to_or_path(sz_in),
-                      "--spef", to_or_path(rcx_spef),
-                      "--clk-ns", f"{args.clk_ns:.2f}", "--max-slew", f"{args.max_slew:.2f}"]),
-        "7a. Extract 6-Corner NLDM + SPEF",
-    )
-    dt_sz = run_cmd([f"{build_dir}/irongpu_sizer", sz_in, sz_out, str(args.gpu_id)], "7b. IronGPU-Sizer (6-Corner)")
-    dt_hf = run_cmd([f"{build_dir}/irongpu_holdfix", sz_in, hf_out, str(args.gpu_id)], "8.  IronGPU-HoldFix (6-Corner)")
-    timings.append(("7. GPU 6-Corner NLDM Gate Sizer", dt_sz, dt_ext + dt_sz))
-    timings.append(("8. GPU 6-Corner Hold-Time Solver", dt_hf, dt_hf))
+
+    def branch_import_odb():
+        return run_cmd(
+            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/import_drt_to_odb.py"),
+                          to_or_path(cur_odb), to_or_path(dr_wires), to_or_path(routed_odb)]),
+            "5c. Import DRT -> ODB [parallel]",
+        )
+
+    def branch_rcx_and_timing():
+        dt_rcx_b = run_cmd(
+            [sys.executable, f"{ext_dir}/extract_openroad_rcx.py", dr_wires, rcx_in, "--pdk", "sky130B"],
+            "6a. Direct Binary Bridge (IGWIR->IGRC) [parallel]",
+        )
+        dt_rcx_g = run_cmd(
+            [f"{build_dir}/irongpu_rcx", rcx_in, rcx_spef, str(args.gpu_id), "--pdk", "sky130B"],
+            "6b. IronGPU-RCX (sky130B) [parallel]",
+        )
+        dt_sz_e = run_cmd(
+            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_sizer_odb.py"),
+                          to_or_path(cur_odb), lib_dir_or, to_or_path(sz_in),
+                          "--spef", to_or_path(rcx_spef),
+                          "--clk-ns", f"{args.clk_ns:.2f}", "--max-slew", f"{args.max_slew:.2f}"]),
+            "7a. Extract 6-Corner NLDM + SPEF [parallel]",
+        )
+        dt_sz_g = run_cmd([f"{build_dir}/irongpu_sizer", sz_in, sz_out, str(args.gpu_id)], "7b. IronGPU-Sizer (6-Corner) [parallel]")
+        dt_hf_g = run_cmd([f"{build_dir}/irongpu_holdfix", sz_in, hf_out, str(args.gpu_id)], "8.  IronGPU-HoldFix (6-Corner) [parallel]")
+        return (dt_rcx_b + dt_rcx_g, dt_rcx_g, dt_sz_e + dt_sz_g, dt_sz_g, dt_hf_g)
+
+    t_par0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_odb = ex.submit(branch_import_odb)
+        fut_tim = ex.submit(branch_rcx_and_timing)
+        dt_odb = fut_odb.result()
+        dt_rcx_w, dt_rcx_g, dt_sz_w, dt_sz_g, dt_hf_g = fut_tim.result()
+    dt_par = time.monotonic() - t_par0
+
+    timings.append(("5. GPU 3D Detailed Routing (DRT+ODB*)", dt_dr_gpu, dt_dr_tail + dt_dr_gpu + dt_odb))
+    timings.append(("6. GPU 2.5D Parasitic RCX + SPEF*", dt_rcx_g, dt_rcx_w))
+    timings.append(("7. GPU 6-Corner NLDM Gate Sizer*", dt_sz_g, dt_sz_w))
+    timings.append(("8. GPU 6-Corner Hold-Time Solver*", dt_hf_g, dt_hf_g))
+    print(f"\n  [Overlapped Endgame] 5c ODB ({dt_odb:.2f}s) || 6+7+8 RCX+Timing ({dt_rcx_w+dt_sz_w+dt_hf_g:.2f}s) -> wall {dt_par:.2f}s!", flush=True)
 
     tot_wall = time.monotonic() - t_all
     tot_gpu = sum(x[1] for x in timings)

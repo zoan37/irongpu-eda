@@ -1483,9 +1483,11 @@ int main(int argc, char** argv) {
         int64_t prev_ovf = last_ovf;
         last_ovf = print_2d_ovf("After Round");
         if (last_ovf == 0 || (mr >= 10 && last_ovf <= 120)) break;
-        if (mr >= 7 && prev_ovf > 2000 && last_ovf * 100 >= prev_ovf * 99) {
+        bool slow_hi = (mr >= 4 && prev_ovf > 10000 && last_ovf * 1000 >= prev_ovf * 982);
+        bool slow_lo = (mr >= 7 && prev_ovf > 2000  && last_ovf * 100  >= prev_ovf * 99);
+        if (slow_hi || slow_lo) {
             if (++plateau_cnt >= 2) {
-                printf("  [Early-Stop] 2D overflow plateaued (<1%%/round for 2 rounds) at round %d\n", mr);
+                printf("  [Early-Stop] 2D overflow plateaued for 2 rounds at round %d\n", mr);
                 break;
             }
         } else {

@@ -488,7 +488,15 @@ def main():
     tech = db.getTech()
     dbu = float(tech.getDbUnitsPerMicron())
     block = db.getChip().getBlock()
-    dt_re = re.compile(args.dont_touch_rx) if args.dont_touch_rx else None
+    raw_rx = args.dont_touch_rx
+    if raw_rx:
+        if raw_rx.startswith(".*"):
+            raw_rx = raw_rx[2:]
+        if raw_rx.endswith(".*"):
+            raw_rx = raw_rx[:-2]
+        dt_re = re.compile(raw_rx) if raw_rx else None
+    else:
+        dt_re = None
 
     # Classify instances: FFs vs Comb gates vs Clock Tree vs IO Pads
     ff_insts = []

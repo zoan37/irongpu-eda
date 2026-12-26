@@ -19,7 +19,7 @@ import time
 import odb
 
 
-def extract_drt(odb_path: str, guide_path: str, out_path: str):
+def extract_drt(odb_path: str, guide_path: str, out_path: str, wait_marker: str = None):
     t0 = time.time()
     db = odb.dbDatabase.create()
     odb.read_db(db, odb_path)
@@ -276,6 +276,12 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
         net_pin_off_cnt.append((poff, len(pins_for_net)))
 
     # 3. Parse global-route `.guide` file and map guide boxes to physical track coords!
+    if wait_marker:
+        t_w0 = time.time()
+        while not os.path.exists(wait_marker):
+            time.sleep(0.05)
+        if time.time() - t_w0 > 0.1:
+            print(f"  [Overlap] ODB+Pins+Obs extracted in {t_w0 - t0:.2f}s; waited {time.time() - t_w0:.2f}s for GRT guide", flush=True)
     guide_boxes = []  # (net_id, tx0, ty0, tx1, ty1, layer)
     net_guide_lists = [[] for _ in range(len(net_names))]
     cur_nid = -1
@@ -379,6 +385,9 @@ def extract_drt(odb_path: str, guide_path: str, out_path: str):
 
 if __name__ == "__main__":
     if len(sys.argv) < 4:
-        print("Usage: openroad -python -exit extract_openroad_drt.py <chip.odb> <route.guide> <out.igdrt>")
+        print("Usage: openroad -python -exit extract_openroad_drt.py <chip.odb> <route.guide> <out.igdrt> [--wait-guide <marker>]")
         sys.exit(1)
-    extract_drt(sys.argv[1], sys.argv[2], sys.argv[3])
+    wait_m = None
+    if "--wait-guide" in sys.argv[4:]:
+        wait_m = sys.argv[4:][sys.argv[4:].index("--wait-guide") + 1]
+    extract_drt(sys.argv[1], sys.argv[2], sys.argv[3], wait_m)
