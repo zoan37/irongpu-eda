@@ -40,6 +40,8 @@ def main():
                     help="Path to irongpu-eda repository")
     ap.add_argument("--openroad-bin", default="openroad", help="OpenROAD binary (or container wrapper)")
     ap.add_argument("--gpu", type=int, default=0, help="GPU device index for irongpu_grt")
+    ap.add_argument("--pdk", default="gf180mcu", choices=["gf180mcu", "sky130B"], help="Target PDK (gf180mcu or sky130B)")
+    ap.add_argument("--pdk-root", default="/home/zoan/sky130-pdk", help="Host PDK_ROOT when --container is set")
     ap.add_argument("--threads", type=int, default=16, help="CPU threads for OpenROAD detailed_route")
     ap.add_argument("--droute-end-iter", type=int, default=64, help="Max detailed_route iterations")
     ap.add_argument("--container", default="", help="Optional podman/docker image (e.g. ghcr.io/librelane/librelane:3.1.0rc1)")
@@ -57,6 +59,8 @@ def main():
         if not args.container:
             return [args.openroad_bin] + or_args
         cmd = ["podman", "run", "--rm"]
+        if args.pdk == "sky130B":
+            cmd += ["-e", "PDK_ROOT=/pdk", "-e", "PDK=sky130B", "-v", f"{os.path.abspath(args.pdk_root)}:/pdk:ro"]
         for m in args.mount:
             cmd += ["-v", m]
         cmd += ["-v", f"{args.eda_dir}:{args.eda_dir}", "-v", f"{args.out_dir}:{args.out_dir}"]
@@ -70,7 +74,10 @@ def main():
                          os.path.abspath(args.odb), grt_bin]))
 
     # Step 2: Run 3D GPU Global Router (IronGPU-GR)
-    t_grt = run([os.path.join(args.eda_dir, "build/irongpu_grt"), grt_bin, guide_path, str(args.gpu)])
+    grt_cmd = [os.path.join(args.eda_dir, "build/irongpu_grt"), grt_bin, guide_path, str(args.gpu)]
+    if args.pdk == "sky130B":
+        grt_cmd += ["--pdk", "sky130B"]
+    t_grt = run(grt_cmd)
 
     # Step 3: Load IronGPU-GR guides into OpenROAD & run Detailed Route + Antenna Check!
     tcl = f"""

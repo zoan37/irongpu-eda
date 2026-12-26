@@ -1144,6 +1144,51 @@ inline void link_query_to_index_edges(
     std::vector<Link3D>& out_links, int num_threads = 0
 ) {
     if (qry.empty() || idx.empty()) return;
+#if defined(IRONGPU_POLY_GPU) && IRONGPU_POLY_GPU
+    // GPU-Accelerated CSR Box-to-Index Linker (100% bit-exact, automatic CPU fallback for traps/high-fanout!)
+    if (qry.all_boxes && qry.polys.size() >= 8192 && !idx.entries.empty() && poly_gpu::gpu_poly_available()) {
+        std::vector<poly_gpu::GpuBox32> qboxes(qry.polys.size());
+        for (size_t i = 0; i < qry.polys.size(); ++i) {
+            const auto& b = qry.polys[i].bbox;
+            qboxes[i] = {b.x0, b.y0, b.x1, b.y1};
+        }
+        std::vector<poly_gpu::GpuIdxEntry> gents(idx.entries.size());
+        for (size_t i = 0; i < idx.entries.size(); ++i) {
+            const auto& e = idx.entries[i];
+            gents[i] = {e.box.x0, e.box.y0, e.box.x1, e.box.y1, e.owner_id, (e.trap_idx != UINT32_MAX) ? 1u : 0u};
+        }
+        std::vector<poly_gpu::GpuLinkPair> gpairs;
+        std::vector<uint8_t> fb;
+        if (poly_gpu::gpu_link_boxes_csr(
+                qboxes.data(), (uint32_t)qboxes.size(),
+                gents.data(), (uint32_t)gents.size(),
+                idx.cell_offs.data(), idx.cell_items.data(),
+                (uint32_t)(idx.cell_offs.size() - 1), (uint32_t)idx.cell_items.size(),
+                idx.huge_items.data(), (uint32_t)idx.huge_items.size(),
+                idx.gx, idx.gy, idx.bb.x0, idx.bb.y0, idx.bb.x1, idx.bb.y1, idx.cell,
+                gpairs, fb)) {
+            out_links.reserve(out_links.size() + gpairs.size());
+            for (const auto& pr : gpairs) {
+                if (fb[pr.q_idx]) continue; // will be handled cleanly by CPU fallback below
+                uint32_t qid = qry_base + pr.q_idx;
+                if (idx_is_u) out_links.push_back({pr.owner_id, qid, stage});
+                else          out_links.push_back({qid, pr.owner_id, stage});
+            }
+            std::vector<uint32_t> hits, tmp;
+            std::vector<Box32> sboxes;
+            for (size_t i = 0; i < qry.polys.size(); ++i) {
+                if (!fb[i]) continue;
+                idx.query_poly(qry.polys[i], false, hits, sboxes, tmp);
+                uint32_t qid = qry_base + (uint32_t)i;
+                for (uint32_t hid : hits) {
+                    if (idx_is_u) out_links.push_back({hid, qid, stage});
+                    else          out_links.push_back({qid, hid, stage});
+                }
+            }
+            return;
+        }
+    }
+#endif
     int nthr = (num_threads > 0) ? num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::vector<Link3D>> t_links(nthr);
     std::atomic<size_t> next_i{0};

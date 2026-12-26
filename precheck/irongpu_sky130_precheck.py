@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--extra-spice", action="append", default=[], help="Extra macro SPICE file(s) for GPU LVS")
     ap.add_argument("--top", default=None, help="Expected top-level cell name")
     ap.add_argument("--slot", default=None, choices=["caravel"], help="Optional Caravel 2920x3520 um bbox check")
+    ap.add_argument("--user-defines", default=None, help="Optional Caravel user_defines.v to audit GPIO_5..37 (zero INVALID)")
     ap.add_argument("--render", default=None, help="Output 4K 3x3-SSAA PNG path")
     ap.add_argument("--res", type=int, default=4096, help="Render max dimension in px (default 4096)")
     ap.add_argument("--ssaa", type=int, default=3, help="Render supersampling factor (default 3 -> 3x3=9x)")
@@ -127,7 +128,9 @@ def main():
         ]
         if args.top:
             ext_cmd += ["--top", args.top]
-        rc_ext, dt_ext, out_ext, _ = run_step(ext_cmd, env, args.verbose)
+        ext_env = dict(env)
+        ext_env["HIP_VISIBLE_DEVICES"] = str(args.gpu)
+        rc_ext, dt_ext, out_ext, _ = run_step(ext_cmd, ext_env, args.verbose)
         ren_out, ren_err = p_ren.communicate()
         dt_ren = time.perf_counter() - t_ren0
         if args.verbose and ren_out:
@@ -138,8 +141,24 @@ def main():
         record("2", "GPU 4K Optical Render", p_ren.returncode == 0, dt_ren,
                f"overlapped | GPU={m_rgpu.group(1) if m_rgpu else '?'} -> {os.path.basename(render_png)}")
         m_ant = re.search(r"Antenna3D.*?:\s*(\d+) islands,\s*(\d+) links", out_ext)
-        record("3", "Zero-KLayout SKY130 Extract", rc_ext == 0, dt_ext,
-               f"27 edge + 6 via layers | Ant3D={m_ant.group(1)+' nodes/'+m_ant.group(2)+' links' if m_ant else '?'}")
+        m_gbool = re.search(r"gpu_bool=(\w+)", out_ext)
+        record("3", "GPU-Boolean SKY130 Extract", rc_ext == 0, dt_ext,
+               f"27 edge + 6 via ({m_gbool.group(1) if m_gbool else 'CPU'}) | Ant3D={m_ant.group(1)+' nodes/'+m_ant.group(2)+' links' if m_ant else '?'}")
+
+        if args.user_defines:
+            t_ud = time.perf_counter()
+            ud_txt = open(args.user_defines).read()
+            missing = []
+            invalid = []
+            for gi in range(5, 38):
+                m = re.search(rf"`define\s+USER_CONFIG_GPIO_{gi}_INIT\s+`(\w+)", ud_txt)
+                if not m:
+                    missing.append(gi)
+                elif m.group(1) == "GPIO_MODE_INVALID":
+                    invalid.append(gi)
+            ud_ok = (len(missing) == 0 and len(invalid) == 0)
+            record("3b", "Caravel user_defines.v Audit", ud_ok, time.perf_counter() - t_ud,
+                   f"GPIO_5..37 valid={33-len(missing)-len(invalid)}/33 (missing={len(missing)}, invalid={len(invalid)})")
 
         if rc_ext == 0:
             # Stage 4: Exact Green's-Theorem 8-Layer SKY130B CMP Density

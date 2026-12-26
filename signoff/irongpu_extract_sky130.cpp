@@ -323,17 +323,10 @@ int main(int argc, char** argv) {
     const Region& npc    = L(95, 20);
     const Region& reram  = L(201, 20);
 
-    // Derived contextual layers
-    auto t2 = std::chrono::steady_clock::now();
-    Region difftap    = poly::op_or(diff, tap, nthr);
-    Region licon_diff = conn::fast_spatial_filter(licon, diff, poly::RelOp::INTERACTING, 1, INT32_MAX, nthr);
-    Region licon_poly = conn::fast_spatial_filter(licon, poly_r, poly::RelOp::INTERACTING, 1, INT32_MAX, nthr);
-    double drv_ms = ms_from(t2);
-
-    // Optional overlapped 13-stage SKY130B 3D Antenna graph builder!
+    // Launch 13-stage SKY130B 3D Antenna graph builder IN PARALLEL with derived layers + edge/via export!
     std::future<std::tuple<bool, uint32_t, uint32_t, double>> ant_fut;
     if (!antenna3d_path.empty()) {
-        int ant_thr = std::max(2, nthr / 2);
+        int ant_thr = std::max(4, nthr / 2);
         ant_fut = std::async(std::launch::async, [&, ant_thr]() {
             auto ta = std::chrono::steady_clock::now();
             Region gate       = poly::op_and(poly_r, diff, ant_thr);
@@ -348,6 +341,13 @@ int main(int argc, char** argv) {
             return std::make_tuple(aok, an, al, ms_from(ta));
         });
     }
+
+    // Derived contextual layers (runs concurrently with Antenna3D!)
+    auto t2 = std::chrono::steady_clock::now();
+    Region difftap    = poly::op_or(diff, tap, nthr);
+    Region licon_diff = conn::fast_spatial_filter(licon, diff, poly::RelOp::INTERACTING, 1, INT32_MAX, nthr);
+    Region licon_poly = conn::fast_spatial_filter(licon, poly_r, poly::RelOp::INTERACTING, 1, INT32_MAX, nthr);
+    double drv_ms = ms_from(t2);
 
     // Parallel export of all 27 edge layers & 6 via layers
     auto t3 = std::chrono::steady_clock::now();
@@ -404,8 +404,11 @@ int main(int argc, char** argv) {
         }
     }
     if (!quiet) {
-        printf("[IronGPU-Extract-SKY130] DONE in %.1f ms (flat=%.0f, merge=%.0f, drv=%.0f, write=%.0f) | %zu edge + %zu via layers\n",
-               ms_from(t_tot), flat_ms, merge_ms, drv_ms, wr_ms, especs.size(), vspecs.size());
+        printf("[IronGPU-Extract-SKY130] DONE in %.1f ms (flat=%.0f, merge=%.0f, drv=%.0f, write=%.0f, gpu_bool=%s) | %zu edge + %zu via layers\n",
+               ms_from(t_tot), flat_ms, merge_ms, drv_ms, wr_ms,
+               irongpu::poly_gpu::gpu_poly_available() ? "ON" : "CPU",
+               especs.size(), vspecs.size());
     }
+    if (std::getenv("IRONGPU_PROFILE")) irongpu::poly_gpu::gpu_poly_print_stats();
     return ok.load() ? 0 : 1;
 }

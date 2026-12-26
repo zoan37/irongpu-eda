@@ -74,6 +74,7 @@ struct CellRef {
 
 struct CellInfo {
     BBox64 local_bb;
+    BBox64 prb_bb;
     std::vector<CellRef> refs;
     std::vector<uint32_t> poly_indices;
     std::vector<uint32_t> guard_ring_polys;
@@ -833,6 +834,10 @@ int main(int argc, char** argv) {
                         ci.has_guard_ring_mk = true;
                         ci.guard_ring_polys.push_back(pidx);
                     }
+                    if (cur_layer == 235 && cur_dtype == 4) {
+                        for (uint32_t i = 0; i < np; ++i)
+                            ci.prb_bb.expand(pts[off + i].x, pts[off + i].y);
+                    }
                     ci.layer_hist[((uint32_t)cur_layer << 16) | cur_dtype]++;
                 } else if (in_path && dlen >= 8) {
                     uint32_t np = (uint32_t)(dlen / 8);
@@ -1215,11 +1220,15 @@ int main(int argc, char** argv) {
             ws_errs++;
         }
         if (req_slot == "caravel" && top_bb.valid()) {
-            int64_t got_w_pm = (top_bb.x1 - top_bb.x0) * dbu_pm_cur;
-            int64_t got_h_pm = (top_bb.y1 - top_bb.y0) * dbu_pm_cur;
+            BBox64 cbb = top_bb;
+            auto cit = cells.find(detected_top);
+            if (cit != cells.end() && cit->second.prb_bb.valid()) cbb = cit->second.prb_bb;
+            int64_t got_w_pm = (cbb.x1 - cbb.x0) * dbu_pm_cur;
+            int64_t got_h_pm = (cbb.y1 - cbb.y0) * dbu_pm_cur;
+            double cw_um = got_w_pm * 1e-6, ch_um = got_h_pm * 1e-6;
             if (got_w_pm != 2920000000LL || got_h_pm != 3520000000LL) {
                 fprintf(stderr, "[CheckSize FAIL] Caravel user_project_wrapper %.3fx%.3f um != 2920.0x3520.0 um\n",
-                        width_um, height_um);
+                        cw_um, ch_um);
                 ws_errs++;
             }
         }

@@ -96,16 +96,19 @@ $(BUILD)/irongpu_poly_bool_gpu.o: signoff/irongpu_poly_bool_gpu.hip include/iron
 
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(BUILD)/irongpu_poly_bool_gpu.o $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
 	$(GPUCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -Iinclude -DIRONGPU_POLY_GPU=1 -Xcompiler -pthread $< $(BUILD)/irongpu_poly_bool_gpu.o -o $@
+$(BUILD)/irongpu_extract_sky130: signoff/irongpu_extract_sky130.cpp $(BUILD)/irongpu_poly_bool_gpu.o $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -Iinclude -DIRONGPU_POLY_GPU=1 -Xcompiler -pthread $< $(BUILD)/irongpu_poly_bool_gpu.o -o $@
 else ifeq ($(BACKEND),hip)
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp signoff/irongpu_poly_bool_gpu.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
 	$(GPUCC) $(GPUFLAGS) -DIRONGPU_POLY_GPU=1 -pthread signoff/irongpu_extract.cpp signoff/irongpu_poly_bool_gpu.hip -o $@
+$(BUILD)/irongpu_extract_sky130: signoff/irongpu_extract_sky130.cpp signoff/irongpu_poly_bool_gpu.hip $(wildcard include/*.h) $(SIG_FILE) | $(BUILD)
+	$(GPUCC) $(GPUFLAGS) -DIRONGPU_POLY_GPU=1 -pthread signoff/irongpu_extract_sky130.cpp signoff/irongpu_poly_bool_gpu.hip -o $@
 else
 $(BUILD)/irongpu_extract: signoff/irongpu_extract.cpp $(wildcard include/*.h) | $(BUILD)
 	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
-endif
-
 $(BUILD)/irongpu_extract_sky130: signoff/irongpu_extract_sky130.cpp $(wildcard include/*.h) | $(BUILD)
 	$(CXX) -O3 -std=c++17 -pthread -Iinclude $< -o $@
+endif
 
 $(BUILD)/irongpu_gds_id: signoff/irongpu_gds_id.cpp | $(BUILD)
 	$(CXX) -O3 -std=c++17 $< -o $@

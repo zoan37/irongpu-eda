@@ -33,6 +33,17 @@ struct alignas(16) GpuBox32 {
 };
 static_assert(sizeof(GpuBox32) == 16, "GpuBox32 must be 16 bytes for coalesced GPU loads");
 
+struct GpuIdxEntry {
+    int32_t  x0, y0, x1, y1;
+    uint32_t owner_id;
+    uint32_t is_trap;
+};
+
+struct GpuLinkPair {
+    uint32_t q_idx;
+    uint32_t owner_id;
+};
+
 #if defined(IRONGPU_POLY_GPU) && IRONGPU_POLY_GPU
 
 // Returns true if a CUDA/HIP GPU is available and GPU polygon booleans are enabled
@@ -72,6 +83,28 @@ bool gpu_box_touch_csr(
     std::vector<uint8_t>& touches
 );
 
+// Massively parallel GPU CSR box-to-SpatialRegionIndex linker for 3D Antenna & connectivity!
+// Returns exact (q_idx, owner_id) pairs for all box queries; sets fallback[qi]=1 for any
+// query overlapping a non-box trap or hitting > 8 distinct owners (handled on CPU bit-exact).
+bool gpu_link_boxes_csr(
+    const GpuBox32*    q_boxes,
+    uint32_t           n_q,
+    const GpuIdxEntry* entries,
+    uint32_t           n_entries,
+    const uint32_t*    cell_offs,
+    const uint32_t*    cell_items,
+    uint32_t           n_cells,
+    uint32_t           n_cell_items,
+    const uint32_t*    huge_items,
+    uint32_t           n_huge,
+    int32_t            gx, int32_t gy,
+    int32_t            bb_x0, int32_t bb_y0,
+    int32_t            bb_x1, int32_t bb_y1,
+    int32_t            cell_nm,
+    std::vector<GpuLinkPair>& out_pairs,
+    std::vector<uint8_t>&     fallback_flags
+);
+
 // Print cumulative GPU boolean kernel statistics when IRONGPU_PROFILE is set.
 void gpu_poly_print_stats();
 
@@ -88,6 +121,14 @@ inline bool gpu_box_touch_csr(
     const GpuBox32*, uint32_t, const uint32_t*, const uint32_t*, uint32_t,
     int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
     std::vector<uint8_t>&
+) { return false; }
+
+inline bool gpu_link_boxes_csr(
+    const GpuBox32*, uint32_t, const GpuIdxEntry*, uint32_t,
+    const uint32_t*, const uint32_t*, uint32_t, uint32_t,
+    const uint32_t*, uint32_t, int32_t, int32_t,
+    int32_t, int32_t, int32_t, int32_t, int32_t,
+    std::vector<GpuLinkPair>&, std::vector<uint8_t>&
 ) { return false; }
 
 inline void gpu_poly_print_stats() {}

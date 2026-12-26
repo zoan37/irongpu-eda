@@ -718,6 +718,173 @@ bool gpu_box_touch_csr(
     return true;
 }
 
+__device__ __forceinline__ int32_t gpu_fdiv(int64_t a, int32_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r < 0) q -= 1;
+    return (int32_t)q;
+}
+
+__global__ void k_gpu_link_boxes_csr(
+    const GpuBox32*    __restrict__ q_boxes,
+    uint32_t           n_q,
+    const GpuIdxEntry* __restrict__ entries,
+    const uint32_t*    __restrict__ cell_offs,
+    const uint32_t*    __restrict__ cell_items,
+    const uint32_t*    __restrict__ huge_items,
+    uint32_t           n_huge,
+    int32_t            gx, int32_t gy,
+    int32_t            bb_x0, int32_t bb_y0,
+    int32_t            bb_x1, int32_t bb_y1,
+    int32_t            cell_nm,
+    GpuLinkPair*       __restrict__ out_pairs,
+    uint32_t           out_cap,
+    uint32_t*          __restrict__ out_total,
+    uint8_t*           __restrict__ fb_flags
+) {
+    uint32_t qi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (qi >= n_q) return;
+
+    GpuBox32 qb = q_boxes[qi];
+    if (qb.x1 <= bb_x0 || bb_x1 <= qb.x0 || qb.y1 <= bb_y0 || bb_y1 <= qb.y0) {
+        fb_flags[qi] = 0;
+        return;
+    }
+
+    int32_t cx0 = gpu_fdiv((int64_t)qb.x0 - bb_x0, cell_nm);
+    int32_t cx1 = gpu_fdiv((int64_t)qb.x1 - bb_x0, cell_nm);
+    int32_t cy0 = gpu_fdiv((int64_t)qb.y0 - bb_y0, cell_nm);
+    int32_t cy1 = gpu_fdiv((int64_t)qb.y1 - bb_y0, cell_nm);
+    if (cx0 < 0) cx0 = 0; if (cx0 >= gx) cx0 = gx - 1;
+    if (cx1 < 0) cx1 = 0; if (cx1 >= gx) cx1 = gx - 1;
+    if (cy0 < 0) cy0 = 0; if (cy0 >= gy) cy0 = gy - 1;
+    if (cy1 < 0) cy1 = 0; if (cy1 >= gy) cy1 = gy - 1;
+
+    uint32_t found[8];
+    int nf = 0;
+    bool need_fb = false;
+
+    auto check_e = [&](uint32_t ei) -> bool {
+        GpuIdxEntry e = entries[ei];
+        if (qb.x1 <= e.x0 || e.x1 <= qb.x0 || qb.y1 <= e.y0 || e.y1 <= qb.y0) return false;
+        if (e.is_trap) { need_fb = true; return true; }
+        for (int k = 0; k < nf; ++k) if (found[k] == e.owner_id) return false;
+        if (nf >= 8) { need_fb = true; return true; }
+        found[nf++] = e.owner_id;
+        return false;
+    };
+
+    for (int32_t cy = cy0; cy <= cy1 && !need_fb; ++cy) {
+        for (int32_t cx = cx0; cx <= cx1 && !need_fb; ++cx) {
+            uint32_t c = (uint32_t)cy * (uint32_t)gx + (uint32_t)cx;
+            uint32_t k0 = cell_offs[c], k1 = cell_offs[c + 1];
+            for (uint32_t k = k0; k < k1; ++k) {
+                if (check_e(cell_items[k])) break;
+            }
+        }
+    }
+    for (uint32_t hi = 0; hi < n_huge && !need_fb; ++hi) {
+        if (check_e(huge_items[hi])) break;
+    }
+
+    if (need_fb) {
+        fb_flags[qi] = 1;
+        return;
+    }
+    fb_flags[qi] = 0;
+    if (nf > 0) {
+        uint32_t base = atomicAdd(out_total, (uint32_t)nf);
+        if (base + (uint32_t)nf <= out_cap) {
+            for (int k = 0; k < nf; ++k) {
+                out_pairs[base + (uint32_t)k] = {qi, found[k]};
+            }
+        } else {
+            // Buffer overflow: fall back cleanly to CPU for this query (zero lost links!)
+            fb_flags[qi] = 1;
+        }
+    }
+}
+
+bool gpu_link_boxes_csr(
+    const GpuBox32*    q_boxes,
+    uint32_t           n_q,
+    const GpuIdxEntry* entries,
+    uint32_t           n_entries,
+    const uint32_t*    cell_offs,
+    const uint32_t*    cell_items,
+    uint32_t           n_cells,
+    uint32_t           n_cell_items,
+    const uint32_t*    huge_items,
+    uint32_t           n_huge,
+    int32_t            gx, int32_t gy,
+    int32_t            bb_x0, int32_t bb_y0,
+    int32_t            bb_x1, int32_t bb_y1,
+    int32_t            cell_nm,
+    std::vector<GpuLinkPair>& out_pairs,
+    std::vector<uint8_t>&     fallback_flags
+) {
+    if (!gpu_poly_available() || n_q == 0 || n_entries == 0 || n_cells == 0) return false;
+
+    auto& p = pool();
+    int sid = p.acquire();
+    StreamSlot& sl = p.slots[sid];
+
+    GpuBox32*    d_qb = nullptr;
+    GpuIdxEntry* d_en = nullptr;
+    uint32_t*    d_co = nullptr;
+    uint32_t*    d_ci = nullptr;
+    uint32_t*    d_hi = nullptr;
+    GpuLinkPair* d_op = nullptr;
+    uint32_t*    d_ot = nullptr;
+    uint8_t*     d_fb = nullptr;
+
+    uint32_t out_cap = std::max<uint32_t>(n_q * 2u + 4096u, 65536u);
+    HIP_CHECK(hipMalloc(&d_qb, (size_t)n_q * sizeof(GpuBox32)));
+    HIP_CHECK(hipMalloc(&d_en, (size_t)n_entries * sizeof(GpuIdxEntry)));
+    HIP_CHECK(hipMalloc(&d_co, (size_t)(n_cells + 1) * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_ci, std::max<size_t>(1, n_cell_items) * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_hi, std::max<size_t>(1, n_huge) * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_op, (size_t)out_cap * sizeof(GpuLinkPair)));
+    HIP_CHECK(hipMalloc(&d_ot, sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_fb, (size_t)n_q));
+
+    HIP_CHECK(hipMemcpyAsync(d_qb, q_boxes,   (size_t)n_q * sizeof(GpuBox32),           hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(d_en, entries,   (size_t)n_entries * sizeof(GpuIdxEntry),  hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(d_co, cell_offs, (size_t)(n_cells + 1) * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
+    if (n_cell_items) HIP_CHECK(hipMemcpyAsync(d_ci, cell_items, (size_t)n_cell_items * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
+    if (n_huge)       HIP_CHECK(hipMemcpyAsync(d_hi, huge_items, (size_t)n_huge * sizeof(uint32_t),       hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemsetAsync(d_ot, 0, sizeof(uint32_t), sl.stream));
+
+    uint32_t blocks = (n_q + 255u) / 256u;
+    hipLaunchKernelGGL(
+        k_gpu_link_boxes_csr,
+        dim3(blocks), dim3(256), 0, sl.stream,
+        d_qb, n_q, d_en, d_co, d_ci, d_hi, n_huge,
+        gx, gy, bb_x0, bb_y0, bb_x1, bb_y1, cell_nm,
+        d_op, out_cap, d_ot, d_fb
+    );
+    HIP_CHECK_LAUNCH();
+
+    uint32_t h_tot = 0;
+    HIP_CHECK(hipMemcpyAsync(&h_tot, d_ot, sizeof(uint32_t), hipMemcpyDeviceToHost, sl.stream));
+    fallback_flags.resize(n_q);
+    HIP_CHECK(hipMemcpyAsync(fallback_flags.data(), d_fb, (size_t)n_q, hipMemcpyDeviceToHost, sl.stream));
+    HIP_CHECK(hipStreamSynchronize(sl.stream));
+
+    uint32_t n_copy = std::min(h_tot, out_cap);
+    out_pairs.resize(n_copy);
+    if (n_copy > 0) {
+        HIP_CHECK(hipMemcpyAsync(out_pairs.data(), d_op, (size_t)n_copy * sizeof(GpuLinkPair), hipMemcpyDeviceToHost, sl.stream));
+        HIP_CHECK(hipStreamSynchronize(sl.stream));
+    }
+
+    (void)hipFree(d_qb); (void)hipFree(d_en); (void)hipFree(d_co); (void)hipFree(d_ci);
+    (void)hipFree(d_hi); (void)hipFree(d_op); (void)hipFree(d_ot); (void)hipFree(d_fb);
+
+    p.release(sid);
+    return true;
+}
+
 void gpu_poly_print_stats() {
     auto& p = pool();
     if (!p.available) return;
