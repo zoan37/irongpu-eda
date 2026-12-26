@@ -27,17 +27,8 @@ def inst_center_um(inst, dbu):
     return 0.5 * (bb.xMin() + bb.xMax()) / dbu, 0.5 * (bb.yMin() + bb.yMax()) / dbu
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("odb_in")
-    ap.add_argument("out_igcts")
-    ap.add_argument("--clk-net", default=None, help="Clock root net name (auto-detected if omitted)")
-    ap.add_argument("--max-leaf-sinks", type=int, default=16)
-    args = ap.parse_args()
-
+def extract_cts_from_db(db, out_igcts, clk_net=None, max_leaf_sinks=16):
     t0 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, args.odb_in)
     tech = db.getTech()
     dbu = float(tech.getDbUnitsPerMicron())
     block = db.getChip().getBlock()
@@ -70,16 +61,16 @@ def main():
     if not clk_counts:
         raise RuntimeError("No flip-flop clock nets found in ODB!")
 
-    clk_net_name = args.clk_net or max(clk_counts.items(), key=lambda kv: kv[1])[0]
-    clk_net = block.findNet(clk_net_name)
-    if clk_net is None:
+    clk_net_name = clk_net or max(clk_counts.items(), key=lambda kv: kv[1])[0]
+    clk_net_obj = block.findNet(clk_net_name)
+    if clk_net_obj is None:
         raise RuntimeError(f"Clock net {clk_net_name} not found!")
 
     # Locate clock root driver
     rx, ry = 0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1)
     root_drv_name = ""
     sinks_x, sinks_y, sinks_meta = [], [], []
-    for it in clk_net.getITerms():
+    for it in clk_net_obj.getITerms():
         inst = it.getInst()
         io = it.getMTerm().getIoType()
         pn = it.getMTerm().getName()
@@ -95,9 +86,9 @@ def main():
     n_sinks = len(sinks_x)
     n_blk = len(blockages)
 
-    with open(args.out_igcts, "wb") as f:
+    with open(out_igcts, "wb") as f:
         f.write(b"IGCT0001")
-        f.write(struct.pack("<3I", n_sinks, n_blk, args.max_leaf_sinks))
+        f.write(struct.pack("<3I", n_sinks, n_blk, max_leaf_sinks))
         f.write(struct.pack("<6f", rx, ry, cx0, cy0, cx1, cy1))
         for b in blockages:
             f.write(struct.pack("<4f", *b))
@@ -105,7 +96,7 @@ def main():
             f.write(struct.pack(f"<{n_sinks}f", *sinks_x))
             f.write(struct.pack(f"<{n_sinks}f", *sinks_y))
 
-    with open(args.out_igcts + ".json", "w") as jf:
+    with open(out_igcts + ".json", "w") as jf:
         json.dump({
             "dbu": dbu,
             "clk_net": clk_net_name,
@@ -114,10 +105,23 @@ def main():
         }, jf)
 
     print(
-        f"[IronGPU-CTS Extract] Done in {time.time() - t0:.2f}s -> {args.out_igcts}\n"
+        f"[IronGPU-CTS Extract] Done in {time.time() - t0:.2f}s -> {out_igcts}\n"
         f"  Clock net: {clk_net_name} (driver={root_drv_name} @ ({rx:.1f}, {ry:.1f}) um)\n"
         f"  FF clock sinks: {n_sinks} | Core: ({cx0:.0f},{cy0:.0f})..({cx1:.0f},{cy1:.0f}) um | Blockages: {n_blk}"
     )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("odb_in")
+    ap.add_argument("out_igcts")
+    ap.add_argument("--clk-net", default=None, help="Clock root net name (auto-detected if omitted)")
+    ap.add_argument("--max-leaf-sinks", type=int, default=16)
+    args = ap.parse_args()
+
+    db = odb.dbDatabase.create()
+    odb.read_db(db, args.odb_in)
+    extract_cts_from_db(db, args.out_igcts, clk_net=args.clk_net, max_leaf_sinks=args.max_leaf_sinks)
 
 
 if __name__ == "__main__":

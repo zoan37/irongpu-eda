@@ -11,6 +11,7 @@ Usage:
         <in.odb> <placed.igpos> <out_placed.odb> [--legalize]
 """
 
+import os
 import struct
 import sys
 import time
@@ -27,6 +28,7 @@ def main():
     do_legal = "--legalize" in extra
     pad = int(extra[extra.index("--pad") + 1]) if "--pad" in extra else 2
     max_disp = int(extra[extra.index("--max-disp") + 1]) if "--max-disp" in extra else 200
+    ext_cts = extra[extra.index("--extract-cts") + 1] if "--extract-cts" in extra else None
 
     t0 = time.time()
     tech = Tech()
@@ -69,6 +71,10 @@ def main():
 
     design.writeDb(odb_out)
     print(f"[IronGPU-Place Import] Wrote {odb_out} (total {time.time()-t0:.2f}s)")
+    if ext_cts:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from extract_cts_odb import extract_cts_from_db
+        extract_cts_from_db(block.getDataBase(), ext_cts)
 
 
 if __name__ == "__main__":

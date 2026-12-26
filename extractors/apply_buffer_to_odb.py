@@ -13,7 +13,9 @@ Usage:
 
 import argparse
 import json
+import os
 import struct
+import sys
 import time
 import odb
 
@@ -38,6 +40,7 @@ def main():
     ap.add_argument("--legalize", action="store_true", help="Run OpenROAD detailed_placement in-memory before writing ODB")
     ap.add_argument("--pad", type=int, default=1)
     ap.add_argument("--max-disp", type=int, default=500)
+    ap.add_argument("--extract-grt", default=None, help="Also extract IGGR 3D global routing input in-memory before exit")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -131,6 +134,12 @@ def main():
             f"[IronGPU-Buffer Apply] Inserted {n_bufs} physical Steiner buffers, "
             f"reconnected {reconnected}/{n_sinks} sinks in {time.time() - t0:.2f}s -> {args.odb_out}"
         )
+
+
+    if args.extract_grt:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from extract_openroad_grt import extract_odb_to_iggr
+        extract_odb_to_iggr(args.odb_out, args.extract_grt, db=db)
 
 
 if __name__ == "__main__":

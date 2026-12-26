@@ -29,24 +29,19 @@ def inst_center_um(inst, dbu):
     return 0.5 * (bb.xMin() + bb.xMax()) / dbu, 0.5 * (bb.yMin() + bb.yMax()) / dbu
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("odb_in")
-    ap.add_argument("out_igbf")
-    ap.add_argument("--max-fanout", type=int, default=8)
-    ap.add_argument("--max-wire-um", type=float, default=750.0)
-    ap.add_argument("--buffer-pad-sinks", action="store_true",
-                    help="Also buffer stdcell-driven nets feeding fd_io__ pad input pins (fixes pad max_slew!)")
-    ap.add_argument("--dont-touch-rx", default=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*")
-    args = ap.parse_args()
-
+def extract_buffer_from_db(
+    db,
+    out_igbf,
+    max_fanout=8,
+    max_wire_um=750.0,
+    buffer_pad_sinks=False,
+    dont_touch_rx=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*",
+):
     t0 = time.time()
-    db = odb.dbDatabase.create()
-    odb.read_db(db, args.odb_in)
     tech = db.getTech()
     dbu = float(tech.getDbUnitsPerMicron())
     block = db.getChip().getBlock()
-    dt_re = re.compile(args.dont_touch_rx) if args.dont_touch_rx else None
+    dt_re = None
 
     core = block.getCoreArea()
     cx0, cy0, cx1, cy1 = core.xMin() / dbu, core.yMin() / dbu, core.xMax() / dbu, core.yMax() / dbu
@@ -60,7 +55,7 @@ def main():
     inst_io = set()   # inst_id of fd_io__ pad cells
     inv_dbu = 0.5 / dbu
     # Strip redundant leading/trailing .* so regex engine doesn't O(L^2) backtrack on every non-match
-    raw_rx = args.dont_touch_rx
+    raw_rx = dont_touch_rx
     if raw_rx:
         trimmed = raw_rx
         if trimmed.startswith(".*"):
@@ -128,9 +123,9 @@ def main():
     n_total_sig = 0
     n_high_fo = 0
     n_long_wire = 0
-    max_fo = args.max_fanout
-    max_wire = args.max_wire_um
-    buf_pads = args.buffer_pad_sinks
+    max_fo = max_fanout
+    max_wire = max_wire_um
+    buf_pads = buffer_pad_sinks
 
     for net in block.getNets():
         if net.isSpecial():
@@ -211,10 +206,10 @@ def main():
     n_sinks = len(sink_x)
     n_blk = len(blockages)
 
-    with open(args.out_igbf, "wb") as f:
+    with open(out_igbf, "wb") as f:
         f.write(b"IGBF0001")
-        f.write(struct.pack("<4I", n_nets, n_sinks, n_blk, args.max_fanout))
-        f.write(struct.pack("<5f", cx0, cy0, cx1, cy1, args.max_wire_um))
+        f.write(struct.pack("<4I", n_nets, n_sinks, n_blk, max_fanout))
+        f.write(struct.pack("<5f", cx0, cy0, cx1, cy1, max_wire_um))
         for b in blockages:
             f.write(struct.pack("<4f", *b))
         if n_nets:
@@ -225,7 +220,7 @@ def main():
             f.write(struct.pack(f"<{n_sinks}f", *sink_x))
             f.write(struct.pack(f"<{n_sinks}f", *sink_y))
 
-    with open(args.out_igbf + ".json", "w") as jf:
+    with open(out_igbf + ".json", "w") as jf:
         json.dump({
             "dbu": dbu,
             "net_names": net_names,
@@ -234,8 +229,31 @@ def main():
         }, jf)
 
     print(
-        f"[IronGPU-Buffer Extract] Done in {time.time() - t0:.2f}s -> {args.out_igbf}\n"
+        f"[IronGPU-Buffer Extract] Done in {time.time() - t0:.2f}s -> {out_igbf}\n"
         f"  Candidate nets: {n_nets}/{n_total_sig} (high-fanout={n_high_fo}, long-wire={n_long_wire}, total sinks={n_sinks}, blockages={n_blk})"
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("odb_in")
+    ap.add_argument("out_igbf")
+    ap.add_argument("--max-fanout", type=int, default=8)
+    ap.add_argument("--max-wire-um", type=float, default=750.0)
+    ap.add_argument("--buffer-pad-sinks", action="store_true",
+                    help="Also buffer stdcell-driven nets feeding fd_io__ pad input pins (fixes pad max_slew!)")
+    ap.add_argument("--dont-touch-rx", default=r".*(u_ro_inv|u_puf.*u_inv|u_puf.*\.n\[).*")
+    args = ap.parse_args()
+
+    db = odb.dbDatabase.create()
+    odb.read_db(db, args.odb_in)
+    extract_buffer_from_db(
+        db,
+        args.out_igbf,
+        max_fanout=args.max_fanout,
+        max_wire_um=args.max_wire_um,
+        buffer_pad_sinks=args.buffer_pad_sinks,
+        dont_touch_rx=args.dont_touch_rx,
     )
 
 

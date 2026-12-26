@@ -74,38 +74,67 @@ def import_wires(odb_in: str, wires_path: str, odb_out: str, def_out: str = None
     total_segs_written = 0
     total_vias_written = 0
 
+    unpack_meta = struct.Struct("<IIII").unpack_from
+    unpack_seg = struct.Struct("<iiiiB").unpack_from
+    unpack_via = struct.Struct("<iiB").unpack_from
+    find_net = block.findNet
+    create_wire = odb.dbWire.create
+    enc_begin = enc.begin
+    enc_end = enc.end
+    enc_new_path = enc.newPath
+    enc_add_point = enc.addPoint
+    enc_add_via = enc.addTechVia
+
     for ni in range(num_nets):
-        so, sc, vo, vc = struct.unpack_from("<IIII", net_meta, ni * 16)
+        so, sc, vo, vc = unpack_meta(net_meta, ni * 16)
         if sc == 0 and vc == 0:
             continue
-        net = block.findNet(names[ni].decode("utf-8"))
+        net = find_net(names[ni].decode("utf-8"))
         if net is None:
             continue
         wire = net.getWire()
         if wire is None:
-            wire = odb.dbWire.create(net)
-        enc.begin(wire)
+            wire = create_wire(net)
+        enc_begin(wire)
 
-        for k in range(sc):
-            x0, y0, x1, y1, li = struct.unpack_from("<iiiiB", seg_buf, (so + k) * 20)
+        prev_li = -1
+        prev_x = -2147483648
+        prev_y = -2147483648
+        off = so * 20
+        end_off = off + sc * 20
+        while off < end_off:
+            x0, y0, x1, y1, li = unpack_seg(seg_buf, off)
+            off += 20
             if li < 1 or li > 5:
                 continue
-            enc.newPath(layers[li], "ROUTED")
-            enc.addPoint(x0, y0)
-            if x1 != x0 or y1 != y0:
-                enc.addPoint(x1, y1)
+            if li == prev_li and x0 == prev_x and y0 == prev_y:
+                if x1 != x0 or y1 != y0:
+                    enc_add_point(x1, y1)
+                    prev_x, prev_y = x1, y1
+            else:
+                enc_new_path(layers[li], "ROUTED")
+                enc_add_point(x0, y0)
+                if x1 != x0 or y1 != y0:
+                    enc_add_point(x1, y1)
+                    prev_x, prev_y = x1, y1
+                else:
+                    prev_x, prev_y = x0, y0
+                prev_li = li
             total_segs_written += 1
 
-        for k in range(vc):
-            vx, vy, vi = struct.unpack_from("<iiB", via_buf, (vo + k) * 12)
+        voff = vo * 12
+        vend_off = voff + vc * 12
+        while voff < vend_off:
+            vx, vy, vi = unpack_via(via_buf, voff)
+            voff += 12
             if vi < 1 or vi > 4:
                 continue
-            enc.newPath(layers[vi], "ROUTED")
-            enc.addPoint(vx, vy)
-            enc.addTechVia(vias[vi])
+            enc_new_path(layers[vi], "ROUTED")
+            enc_add_point(vx, vy)
+            enc_add_via(vias[vi])
             total_vias_written += 1
 
-        enc.end()
+        enc_end()
         encoded_nets += 1
 
     odb.write_db(db, odb_out)

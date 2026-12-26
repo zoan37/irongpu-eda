@@ -1429,8 +1429,75 @@ int main(int argc, char** argv) {
         }
     }
 
+    uint32_t raw_s = 0, raw_v = 0;
     uint32_t tot_s = 0, tot_v = 0;
-    for (uint32_t ni = 0; ni < num_nets; ++ni) { tot_s += (uint32_t)net_segs[ni].size(); tot_v += (uint32_t)net_vias[ni].size(); }
+    for (uint32_t ni = 0; ni < num_nets; ++ni) {
+        auto& segs = net_segs[ni];
+        raw_s += (uint32_t)segs.size();
+        if (segs.size() > 1) {
+            // Coalesce touching/overlapping collinear Manhattan segments per (layer, orientation, fixed_coord)
+            struct CSeg {
+                uint8_t layer;
+                uint8_t orient; // 0=H (y fixed), 1=V (x fixed), 2=other/diag
+                int32_t fixed, a, b;
+                DbuSeg  orig;
+            };
+            std::vector<CSeg> cs;
+            cs.reserve(segs.size());
+            for (const auto& s : segs) {
+                if (s.y0 == s.y1) {
+                    cs.push_back({s.layer, 0, s.y0, std::min(s.x0, s.x1), std::max(s.x0, s.x1), s});
+                } else if (s.x0 == s.x1) {
+                    cs.push_back({s.layer, 1, s.x0, std::min(s.y0, s.y1), std::max(s.y0, s.y1), s});
+                } else {
+                    cs.push_back({s.layer, 2, 0, 0, 0, s});
+                }
+            }
+            std::sort(cs.begin(), cs.end(), [](const CSeg& u, const CSeg& v) {
+                if (u.layer != v.layer)   return u.layer < v.layer;
+                if (u.orient != v.orient) return u.orient < v.orient;
+                if (u.fixed != v.fixed)   return u.fixed < v.fixed;
+                if (u.a != v.a)           return u.a < v.a;
+                return u.b < v.b;
+            });
+            segs.clear();
+            size_t i = 0, n = cs.size();
+            while (i < n) {
+                if (cs[i].orient == 2) {
+                    segs.push_back(cs[i].orig);
+                    ++i;
+                    continue;
+                }
+                uint8_t lyr = cs[i].layer;
+                uint8_t ori = cs[i].orient;
+                int32_t fix = cs[i].fixed;
+                int32_t a   = cs[i].a;
+                int32_t b   = cs[i].b;
+                size_t j = i + 1;
+                while (j < n && cs[j].layer == lyr && cs[j].orient == ori && cs[j].fixed == fix && cs[j].a <= b) {
+                    if (cs[j].b > b) b = cs[j].b;
+                    ++j;
+                }
+                if (ori == 0) segs.push_back({a, fix, b, fix, lyr});
+                else          segs.push_back({fix, a, fix, b, lyr});
+                i = j;
+            }
+        }
+        auto& vias = net_vias[ni];
+        raw_v += (uint32_t)vias.size();
+        if (vias.size() > 1) {
+            std::sort(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
+                if (u.via_idx != v.via_idx) return u.via_idx < v.via_idx;
+                if (u.x != v.x)             return u.x < v.x;
+                return u.y < v.y;
+            });
+            vias.erase(std::unique(vias.begin(), vias.end(), [](const DbuVia& u, const DbuVia& v) {
+                return u.via_idx == v.via_idx && u.x == v.x && u.y == v.y;
+            }), vias.end());
+        }
+        tot_s += (uint32_t)segs.size();
+        tot_v += (uint32_t)vias.size();
+    }
 
     FILE* fp = fopen(out_path, "wb");
     if (!fp) { fprintf(stderr, "ERROR: cannot write %s\n", out_path); return 1; }
@@ -1479,8 +1546,8 @@ int main(int argc, char** argv) {
     printf("  Stage 2 (3D):  %.2f ms (Strict 0-short: %u/%u = %.2f%% | Total routed: %u/%u = %.2f%%)\n",
            ms(t_s1, t_s2), h_clean0, total_maze_tasks, total_maze_tasks ? (100.0 * h_clean0 / total_maze_tasks) : 100.0,
            h_clean1, total_maze_tasks, total_maze_tasks ? (100.0 * h_clean1 / total_maze_tasks) : 100.0);
-    printf("  Emit IGWIR001: %.2f ms (%u real copper segs | %u vias -> %s)\n",
-           ms(t_s2, t_end), tot_s, tot_v, out_path);
+    printf("  Emit IGWIR001: %.2f ms (%u coalesced segs from %u raw | %u unique vias from %u raw -> %s)\n",
+           ms(t_s2, t_end), tot_s, raw_s, tot_v, raw_v, out_path);
     printf("  Total GPU DRT: %.2f s (End-to-End incl. I/O: %.2f s)\n",
            ms(t_io, t_s2) / 1000.0, ms(t_start, t_end) / 1000.0);
     printf("==============================================================================\n");

@@ -14,7 +14,9 @@ Usage:
 
 import argparse
 import json
+import os
 import struct
+import sys
 import time
 import odb
 
@@ -39,6 +41,9 @@ def main():
     ap.add_argument("--legalize", action="store_true", help="Run OpenROAD detailed_placement in-memory before writing ODB")
     ap.add_argument("--pad", type=int, default=1)
     ap.add_argument("--max-disp", type=int, default=500)
+    ap.add_argument("--extract-buffer", default=None, help="Also extract IGBF buffer candidates in-memory before exit")
+    ap.add_argument("--max-fanout", type=int, default=16)
+    ap.add_argument("--max-wire-um", type=float, default=650.0)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -131,6 +136,15 @@ def main():
         print(
             f"[IronGPU-CTS Apply] Inserted {n_nodes} DME clock buffers (depth={depth + 1}), "
             f"reconnected {reconn}/{n_sinks} FF CLK pins in {time.time() - t0:.2f}s -> {args.odb_out}"
+        )
+
+
+    if args.extract_buffer:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from extract_buffer_odb import extract_buffer_from_db
+        extract_buffer_from_db(
+            db, args.extract_buffer,
+            max_fanout=args.max_fanout, max_wire_um=args.max_wire_um,
         )
 
 

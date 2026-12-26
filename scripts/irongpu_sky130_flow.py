@@ -106,8 +106,15 @@ def main():
     cur_odb = in_odb
     dpl_flags = [] if args.skip_dpl else ["--legalize", "--pad", "1", "--max-disp", "500"]
 
+    cts_in = os.path.join(work_dir, "design.igcts")
+    bf_in = os.path.join(work_dir, "design.igbf")
+    gr_in = os.path.join(work_dir, "design.iggr")
+    cts_pre_extracted = False
+    bf_pre_extracted = False
+    gr_pre_extracted = False
+
     # ------------------------------------------------------------------
-    # Stage 1: GPU Global Placement (+ Lean-4-Proved Laser Dispersion + Fused DPL!)
+    # Stage 1: GPU Global Placement (+ Lean-4-Proved Laser Dispersion + Fused DPL + CTS Extract!)
     # ------------------------------------------------------------------
     if not args.skip_place:
         pl_in = os.path.join(work_dir, "design.igpl")
@@ -123,66 +130,79 @@ def main():
             cmd_pl += ["--laser-disperse", f"{args.laser_disperse:.1f}"]
         dt_gpu = run_cmd(cmd_pl, "1b. IronGPU-Place")
         dt += dt_gpu
+        fuse_cts = [] if args.skip_cts else ["--extract-cts", to_or_path(cts_in)]
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/import_place_to_odb.py"),
-                          to_or_path(cur_odb), to_or_path(pl_out), to_or_path(pl_odb)] + dpl_flags),
-            "1c. Import Place + Fused DPL",
+                          to_or_path(cur_odb), to_or_path(pl_out), to_or_path(pl_odb)] + dpl_flags + fuse_cts),
+            "1c. Import Place + Fused DPL" + (" + CTS Extract" if fuse_cts else ""),
         )
+        if fuse_cts:
+            cts_pre_extracted = True
         cur_odb = pl_odb
         timings.append(("1. GPU Place (+Laser-Disperse + DPL)", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 2: GPU Zero-Skew Quad-DME Clock Tree Synthesis (+ Fused DPL)
+    # Stage 2: GPU Zero-Skew Quad-DME Clock Tree Synthesis (+ Fused DPL + Buffer Extract!)
     # ------------------------------------------------------------------
     if not args.skip_cts:
-        cts_in = os.path.join(work_dir, "design.igcts")
         cts_out = os.path.join(work_dir, "design.igcto")
         cts_odb = os.path.join(work_dir, "02_cts_dpl.odb")
-        dt = run_cmd(
-            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_cts_odb.py"),
-                          to_or_path(cur_odb), to_or_path(cts_in)]),
-            "2a. Extract CTS",
-        )
+        dt = 0.0
+        if not cts_pre_extracted:
+            dt += run_cmd(
+                openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_cts_odb.py"),
+                              to_or_path(cur_odb), to_or_path(cts_in)]),
+                "2a. Extract CTS",
+            )
         dt_gpu = run_cmd([f"{build_dir}/irongpu_cts", cts_in, cts_out, str(args.gpu_id)], "2b. IronGPU-CTS")
         dt += dt_gpu
+        fuse_buf = [] if args.skip_buffer else [
+            "--extract-buffer", to_or_path(bf_in),
+            "--max-fanout", str(args.max_fanout),
+            "--max-wire-um", f"{args.max_wire_um:.1f}",
+        ]
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/apply_cts_to_odb.py"),
                           to_or_path(cur_odb), to_or_path(cts_in + ".json"), to_or_path(cts_out),
-                          to_or_path(cts_odb)] + dpl_flags),
-            "2c. Apply CTS + Fused DPL",
+                          to_or_path(cts_odb)] + dpl_flags + fuse_buf),
+            "2c. Apply CTS + Fused DPL" + (" + Buf Extract" if fuse_buf else ""),
         )
+        if fuse_buf:
+            bf_pre_extracted = True
         cur_odb = cts_odb
         timings.append(("2. GPU Zero-Skew Quad-DME CTS", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 3: GPU Physical Steiner Buffer Tree & Repeaters (+ Fused DPL)
+    # Stage 3: GPU Physical Steiner Buffer Tree & Repeaters (+ Fused DPL + GRT Extract!)
     # ------------------------------------------------------------------
     if not args.skip_buffer:
-        bf_in = os.path.join(work_dir, "design.igbf")
         bf_out = os.path.join(work_dir, "design.igbo")
         bf_odb = os.path.join(work_dir, "03_buf_dpl.odb")
-        dt = run_cmd(
-            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_buffer_odb.py"),
-                          to_or_path(cur_odb), to_or_path(bf_in),
-                          "--max-fanout", str(args.max_fanout),
-                          "--max-wire-um", f"{args.max_wire_um:.1f}"]),
-            "3a. Extract Buffer",
-        )
+        dt = 0.0
+        if not bf_pre_extracted:
+            dt += run_cmd(
+                openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_buffer_odb.py"),
+                              to_or_path(cur_odb), to_or_path(bf_in),
+                              "--max-fanout", str(args.max_fanout),
+                              "--max-wire-um", f"{args.max_wire_um:.1f}"]),
+                "3a. Extract Buffer",
+            )
         dt_gpu = run_cmd([f"{build_dir}/irongpu_buffer", bf_in, bf_out, str(args.gpu_id)], "3b. IronGPU-Buffer")
         dt += dt_gpu
+        fuse_grt = ["--extract-grt", to_or_path(gr_in)]
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/apply_buffer_to_odb.py"),
                           to_or_path(cur_odb), to_or_path(bf_in + ".json"), to_or_path(bf_out),
-                          to_or_path(bf_odb)] + dpl_flags),
-            "3c. Apply Buffer + Fused DPL",
+                          to_or_path(bf_odb)] + dpl_flags + fuse_grt),
+            "3c. Apply Buffer + Fused DPL + GRT Extract",
         )
+        gr_pre_extracted = True
         cur_odb = bf_odb
         timings.append(("3. GPU Steiner Buffer Insertion", dt_gpu, dt))
 
     # ------------------------------------------------------------------
     # Stage 4 + 5a Overlapped: GPU 3D Global Routing || CPU DRT ODB/Pin/Obs Extract!
     # ------------------------------------------------------------------
-    gr_in = os.path.join(work_dir, "design.iggr")
     gr_guide = os.path.join(work_dir, "design.guide")
     gr_ready = os.path.join(work_dir, "design.guide.ready")
     dr_in = os.path.join(work_dir, "design.igdrt")
@@ -191,11 +211,13 @@ def main():
     if os.path.exists(gr_ready):
         os.remove(gr_ready)
 
-    dt_gr_ext = run_cmd(
-        openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_grt.py"),
-                      to_or_path(cur_odb), to_or_path(gr_in)]),
-        "4a. Extract GRT",
-    )
+    dt_gr_ext = 0.0
+    if not gr_pre_extracted:
+        dt_gr_ext = run_cmd(
+            openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_grt.py"),
+                          to_or_path(cur_odb), to_or_path(gr_in)]),
+            "4a. Extract GRT",
+        )
 
     def branch_grt_gpu():
         dt_g = run_cmd(

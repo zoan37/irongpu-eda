@@ -18,9 +18,10 @@ import sys
 import odb
 
 
-def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_pct: float = 20.0):
-    db = odb.dbDatabase.create()
-    odb.read_db(db, odb_path)
+def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_pct: float = 20.0, db=None):
+    if db is None:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, odb_path)
     chip = db.getChip()
     block = chip.getBlock()
     tech = db.getTech()
@@ -99,9 +100,28 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_p
 
     macro_count = 0
     cell_m2_obs_area = [0] * n_grid
+    master_type_cache = {}
+    master_m2_obs_cache = {}
+    master_wh_cache = {}
+    # Cache per-instance (x, y, orient_code, w, h) for fast exact CORE pin transforms (0..3 = R0/MY/MX/R180)
+    inst_fast = {}
+    orient_map = {"R0": 0, "MY": 1, "MX": 2, "R180": 3}
     for inst in block.getInsts():
         master = inst.getMaster()
-        mtype = master.getType()
+        mid = master.getId()
+        mtype = master_type_cache.get(mid)
+        if mtype is None:
+            mtype = master.getType()
+            master_type_cache[mid] = mtype
+            master_wh_cache[mid] = (master.getWidth(), master.getHeight())
+            has_m2 = False
+            if mtype == "CORE":
+                for obs in master.getObstructions():
+                    lyr = obs.getTechLayer()
+                    if lyr and layer_idx.get(lyr.getName(), 0) == 2:
+                        has_m2 = True
+                        break
+            master_m2_obs_cache[mid] = has_m2
         if mtype == "BLOCK":
             macro_count += 1
         if mtype in ("BLOCK", "PAD", "PAD_SPACER", "ENDCAP"):
@@ -129,17 +149,14 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_p
                         elif arr[row_off + gx] > 2:
                             arr[row_off + gx] = max(1, arr[row_off + gx] // 2)
         elif mtype == "CORE":
-            # Track standard-cell Metal2 obstructions (e.g. DFF/AOI internal M2 pins/straps)
-            has_m2 = False
-            for obs in master.getObstructions():
-                lyr = obs.getTechLayer()
-                if lyr and layer_idx.get(lyr.getName(), 0) == 2:
-                    has_m2 = True
-                    break
-            if has_m2:
-                bb = inst.getBBox()
-                gx = clamp_gx((bb.xMin() + bb.xMax()) // 2)
-                gy = clamp_gy((bb.yMin() + bb.yMax()) // 2)
+            ox, oy = inst.getLocation()
+            oc = orient_map.get(inst.getOrient(), -1)
+            mw, mh = master_wh_cache[mid]
+            if oc >= 0:
+                inst_fast[inst.getId()] = (ox, oy, oc, mw, mh)
+            if master_m2_obs_cache[mid]:
+                gx = clamp_gx(ox + (mw >> 1))
+                gy = clamp_gy(oy + (mh >> 1))
                 cell_m2_obs_area[gy * gx_n + gx] += 1
 
     # Deduct dense standard-cell M2 obstruction / pin-access overhead cleanly
@@ -207,26 +224,30 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_p
     all_pins = []   # (gx, gy, layer_idx)
     all_edges = []  # (net_id, x0, y0, x1, y1)
 
-    # Cache master mterm -> default pin layer
-    mterm_layer_cache = {}
+    # Cache master mterm -> (default_layer, local_avg_x, local_avg_y, has_geom)
+    mterm_info_cache = {}
 
-    def get_mterm_layer(mterm):
+    def get_mterm_info(mterm):
         key = mterm.getId()
-        if key in mterm_layer_cache:
-            return mterm_layer_cache[key]
+        info = mterm_info_cache.get(key)
+        if info is not None:
+            return info
         best = 0
+        sx = sy = cnt = 0
         for mpin in mterm.getMPins():
             for geom in mpin.getGeometry():
-                lyr = geom.getTechLayer()
-                if lyr and lyr.getName() in layer_idx:
-                    best = layer_idx[lyr.getName()]
-                    break
-            if best:
-                break
+                if not best:
+                    lyr = geom.getTechLayer()
+                    if lyr and lyr.getName() in layer_idx:
+                        best = layer_idx[lyr.getName()]
+                sx += (geom.xMin() + geom.xMax()) >> 1
+                sy += (geom.yMin() + geom.yMax()) >> 1
+                cnt += 1
         if best == 0:
             best = 1
-        mterm_layer_cache[key] = best
-        return best
+        info = (best, sx // cnt if cnt else 0, sy // cnt if cnt else 0, cnt > 0)
+        mterm_info_cache[key] = info
+        return info
 
     for net in block.getNets():
         if net.isSpecial():
@@ -248,12 +269,24 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_p
                 break
 
         for iterm in net.getITerms():
-            ok, x, y = iterm.getAvgXY()
-            if not ok:
-                bb = iterm.getInst().getBBox()
-                x = (bb.xMin() + bb.xMax()) // 2
-                y = (bb.yMin() + bb.yMax()) // 2
-            li = get_mterm_layer(iterm.getMTerm())
+            li, lx, ly, has_g = get_mterm_info(iterm.getMTerm())
+            fast = inst_fast.get(iterm.getInst().getId())
+            if fast is not None and has_g:
+                ox, oy, oc, mw, mh = fast
+                if oc == 0:    # R0
+                    x, y = ox + lx, oy + ly
+                elif oc == 1:  # MY
+                    x, y = ox + mw - lx, oy + ly
+                elif oc == 2:  # MX
+                    x, y = ox + lx, oy + mh - ly
+                else:          # R180
+                    x, y = ox + mw - lx, oy + mh - ly
+            else:
+                ok, x, y = iterm.getAvgXY()
+                if not ok:
+                    bb = iterm.getInst().getBBox()
+                    x = (bb.xMin() + bb.xMax()) // 2
+                    y = (bb.yMin() + bb.yMax()) // 2
             pins_raw.append((clamp_gx(x), clamp_gy(y), li))
 
         if len(pins_raw) < 2:
@@ -401,19 +434,22 @@ def extract_odb_to_iggr(odb_path: str, out_bin: str, tile_dbu: int = 0, adjust_p
         for l in (2, 3, 4, 5):
             f.write(cap[l])
         # Net metadata (16 bytes per net)
+        pack_meta = struct.Struct("<IIII").pack_into
         buf = bytearray(len(net_meta) * 16)
         for i, (po, pc, eo, ec) in enumerate(net_meta):
-            struct.pack_into("<IIII", buf, i * 16, po, pc, eo, ec)
+            pack_meta(buf, i * 16, po, pc, eo, ec)
         f.write(buf)
         # Pins (6 bytes per pin: u16 gx, u16 gy, u16 layer)
+        pack_pin = struct.Struct("<HHH").pack_into
         pbuf = bytearray(len(all_pins) * 6)
         for i, (gx, gy, li) in enumerate(all_pins):
-            struct.pack_into("<HHH", pbuf, i * 6, gx, gy, li)
+            pack_pin(pbuf, i * 6, gx, gy, li)
         f.write(pbuf)
         # Edges (12 bytes per edge: u32 net_id, u16 x0, u16 y0, u16 x1, u16 y1)
+        pack_edge = struct.Struct("<IHHHH").pack_into
         ebuf = bytearray(len(all_edges) * 12)
         for i, (nid, x0, y0, x1, y1) in enumerate(all_edges):
-            struct.pack_into("<IHHHH", ebuf, i * 12, nid, x0, y0, x1, y1)
+            pack_edge(ebuf, i * 12, nid, x0, y0, x1, y1)
         f.write(ebuf)
         f.write(name_blob)
 

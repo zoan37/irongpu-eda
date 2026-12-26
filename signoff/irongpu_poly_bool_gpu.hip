@@ -456,6 +456,14 @@ struct StreamSlot {
     uint32_t* d_cell_off   = nullptr; size_t cap_cells    = 0;
     uint32_t* d_cell_idx   = nullptr; size_t cap_cidx     = 0;
     uint8_t*  d_touches    = nullptr;
+    // Spatial CSR link scratch buffers (persistent per-stream, zero per-call hipMalloc/hipFree!)
+    GpuBox32*    d_l_qb    = nullptr; size_t cap_l_q      = 0;
+    uint8_t*     d_l_fb    = nullptr;
+    GpuIdxEntry* d_l_en    = nullptr; size_t cap_l_en     = 0;
+    uint32_t*    d_l_co    = nullptr; size_t cap_l_cells  = 0;
+    uint32_t*    d_l_ci    = nullptr; size_t cap_l_ci     = 0;
+    uint32_t*    d_l_hi    = nullptr; size_t cap_l_hi     = 0;
+    GpuLinkPair* d_l_op    = nullptr; size_t cap_l_op     = 0;
 
     void init() {
         HIP_CHECK(hipStreamCreate(&stream));
@@ -463,32 +471,39 @@ struct StreamSlot {
     }
 
     void release() {
-        if (d_in_edges)  hipFree(d_in_edges);
-        if (d_tile_off)  hipFree(d_tile_off);
-        if (d_tile_y0)   hipFree(d_tile_y0);
-        if (d_tile_y1)   hipFree(d_tile_y1);
-        if (d_fb)        hipFree(d_fb);
-        if (d_out_edges) hipFree(d_out_edges);
-        if (d_scalars)   hipFree(d_scalars);
-        if (d_boxes)     hipFree(d_boxes);
-        if (d_cell_off)  hipFree(d_cell_off);
-        if (d_cell_idx)  hipFree(d_cell_idx);
-        if (d_touches)   hipFree(d_touches);
-        if (stream)      hipStreamDestroy(stream);
+        if (d_in_edges)  (void)hipFree(d_in_edges);
+        if (d_tile_off)  (void)hipFree(d_tile_off);
+        if (d_tile_y0)   (void)hipFree(d_tile_y0);
+        if (d_tile_y1)   (void)hipFree(d_tile_y1);
+        if (d_fb)        (void)hipFree(d_fb);
+        if (d_out_edges) (void)hipFree(d_out_edges);
+        if (d_scalars)   (void)hipFree(d_scalars);
+        if (d_boxes)     (void)hipFree(d_boxes);
+        if (d_cell_off)  (void)hipFree(d_cell_off);
+        if (d_cell_idx)  (void)hipFree(d_cell_idx);
+        if (d_touches)   (void)hipFree(d_touches);
+        if (d_l_qb)      (void)hipFree(d_l_qb);
+        if (d_l_fb)      (void)hipFree(d_l_fb);
+        if (d_l_en)      (void)hipFree(d_l_en);
+        if (d_l_co)      (void)hipFree(d_l_co);
+        if (d_l_ci)      (void)hipFree(d_l_ci);
+        if (d_l_hi)      (void)hipFree(d_l_hi);
+        if (d_l_op)      (void)hipFree(d_l_op);
+        if (stream)      (void)hipStreamDestroy(stream);
         stream = nullptr;
     }
 
     void ensure_sweep(size_t n_edges, size_t n_tiles, size_t out_cap) {
         if (n_edges > cap_in_edges) {
-            if (d_in_edges) hipFree(d_in_edges);
+            if (d_in_edges) (void)hipFree(d_in_edges);
             cap_in_edges = std::max(n_edges, cap_in_edges * 2);
             HIP_CHECK(hipMalloc(&d_in_edges, cap_in_edges * sizeof(GpuVEdge)));
         }
         if (n_tiles > cap_tiles) {
-            if (d_tile_off) hipFree(d_tile_off);
-            if (d_tile_y0)  hipFree(d_tile_y0);
-            if (d_tile_y1)  hipFree(d_tile_y1);
-            if (d_fb)       hipFree(d_fb);
+            if (d_tile_off) (void)hipFree(d_tile_off);
+            if (d_tile_y0)  (void)hipFree(d_tile_y0);
+            if (d_tile_y1)  (void)hipFree(d_tile_y1);
+            if (d_fb)       (void)hipFree(d_fb);
             cap_tiles = std::max(n_tiles, cap_tiles * 2);
             HIP_CHECK(hipMalloc(&d_tile_off, (cap_tiles + 1) * sizeof(uint32_t)));
             HIP_CHECK(hipMalloc(&d_tile_y0,  cap_tiles * sizeof(int32_t)));
@@ -496,7 +511,7 @@ struct StreamSlot {
             HIP_CHECK(hipMalloc(&d_fb,       cap_tiles * sizeof(uint8_t)));
         }
         if (out_cap > cap_out_edges) {
-            if (d_out_edges) hipFree(d_out_edges);
+            if (d_out_edges) (void)hipFree(d_out_edges);
             cap_out_edges = std::max(out_cap, cap_out_edges * 2);
             HIP_CHECK(hipMalloc(&d_out_edges, cap_out_edges * sizeof(GpuVEdge)));
         }
@@ -504,9 +519,9 @@ struct StreamSlot {
 
     void ensure_box_touch(size_t n_boxes, size_t n_cells) {
         if (n_boxes > cap_boxes) {
-            if (d_boxes)    hipFree(d_boxes);
-            if (d_cell_idx) hipFree(d_cell_idx);
-            if (d_touches)  hipFree(d_touches);
+            if (d_boxes)    (void)hipFree(d_boxes);
+            if (d_cell_idx) (void)hipFree(d_cell_idx);
+            if (d_touches)  (void)hipFree(d_touches);
             cap_boxes = std::max(n_boxes, cap_boxes * 2);
             cap_cidx  = cap_boxes;
             HIP_CHECK(hipMalloc(&d_boxes,    cap_boxes * sizeof(GpuBox32)));
@@ -514,9 +529,46 @@ struct StreamSlot {
             HIP_CHECK(hipMalloc(&d_touches,  cap_boxes * sizeof(uint8_t)));
         }
         if (n_cells > cap_cells) {
-            if (d_cell_off) hipFree(d_cell_off);
+            if (d_cell_off) (void)hipFree(d_cell_off);
             cap_cells = std::max(n_cells, cap_cells * 2);
             HIP_CHECK(hipMalloc(&d_cell_off, (cap_cells + 1) * sizeof(uint32_t)));
+        }
+    }
+
+    void ensure_link(size_t n_q, size_t n_en, size_t n_cells, size_t n_ci, size_t n_hi, size_t out_cap) {
+        if (n_q > cap_l_q) {
+            if (d_l_qb) (void)hipFree(d_l_qb);
+            if (d_l_fb) (void)hipFree(d_l_fb);
+            cap_l_q = std::max(n_q, cap_l_q * 2);
+            HIP_CHECK(hipMalloc(&d_l_qb, cap_l_q * sizeof(GpuBox32)));
+            HIP_CHECK(hipMalloc(&d_l_fb, cap_l_q * sizeof(uint8_t)));
+        }
+        if (n_en > cap_l_en) {
+            if (d_l_en) (void)hipFree(d_l_en);
+            cap_l_en = std::max(n_en, cap_l_en * 2);
+            HIP_CHECK(hipMalloc(&d_l_en, cap_l_en * sizeof(GpuIdxEntry)));
+        }
+        if (n_cells > cap_l_cells) {
+            if (d_l_co) (void)hipFree(d_l_co);
+            cap_l_cells = std::max(n_cells, cap_l_cells * 2);
+            HIP_CHECK(hipMalloc(&d_l_co, (cap_l_cells + 1) * sizeof(uint32_t)));
+        }
+        size_t need_ci = std::max<size_t>(1, n_ci);
+        if (need_ci > cap_l_ci) {
+            if (d_l_ci) (void)hipFree(d_l_ci);
+            cap_l_ci = std::max(need_ci, cap_l_ci * 2);
+            HIP_CHECK(hipMalloc(&d_l_ci, cap_l_ci * sizeof(uint32_t)));
+        }
+        size_t need_hi = std::max<size_t>(1, n_hi);
+        if (need_hi > cap_l_hi) {
+            if (d_l_hi) (void)hipFree(d_l_hi);
+            cap_l_hi = std::max(need_hi, cap_l_hi * 2);
+            HIP_CHECK(hipMalloc(&d_l_hi, cap_l_hi * sizeof(uint32_t)));
+        }
+        if (out_cap > cap_l_op) {
+            if (d_l_op) (void)hipFree(d_l_op);
+            cap_l_op = std::max(out_cap, cap_l_op * 2);
+            HIP_CHECK(hipMalloc(&d_l_op, cap_l_op * sizeof(GpuLinkPair)));
         }
     }
 };
@@ -536,6 +588,8 @@ struct GpuPolyPool {
     std::atomic<uint64_t> sweep_retries{0};
     std::atomic<uint64_t> box_calls{0};
     std::atomic<uint64_t> box_total{0};
+    std::atomic<uint64_t> link_calls{0};
+    std::atomic<uint64_t> link_queries{0};
 
     void ensure_init() {
         std::lock_guard<std::mutex> lk(mtx);
@@ -829,57 +883,41 @@ bool gpu_link_boxes_csr(
     int sid = p.acquire();
     StreamSlot& sl = p.slots[sid];
 
-    GpuBox32*    d_qb = nullptr;
-    GpuIdxEntry* d_en = nullptr;
-    uint32_t*    d_co = nullptr;
-    uint32_t*    d_ci = nullptr;
-    uint32_t*    d_hi = nullptr;
-    GpuLinkPair* d_op = nullptr;
-    uint32_t*    d_ot = nullptr;
-    uint8_t*     d_fb = nullptr;
-
     uint32_t out_cap = std::max<uint32_t>(n_q * 2u + 4096u, 65536u);
-    HIP_CHECK(hipMalloc(&d_qb, (size_t)n_q * sizeof(GpuBox32)));
-    HIP_CHECK(hipMalloc(&d_en, (size_t)n_entries * sizeof(GpuIdxEntry)));
-    HIP_CHECK(hipMalloc(&d_co, (size_t)(n_cells + 1) * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_ci, std::max<size_t>(1, n_cell_items) * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_hi, std::max<size_t>(1, n_huge) * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_op, (size_t)out_cap * sizeof(GpuLinkPair)));
-    HIP_CHECK(hipMalloc(&d_ot, sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_fb, (size_t)n_q));
+    sl.ensure_link(n_q, n_entries, n_cells, n_cell_items, n_huge, out_cap);
 
-    HIP_CHECK(hipMemcpyAsync(d_qb, q_boxes,   (size_t)n_q * sizeof(GpuBox32),           hipMemcpyHostToDevice, sl.stream));
-    HIP_CHECK(hipMemcpyAsync(d_en, entries,   (size_t)n_entries * sizeof(GpuIdxEntry),  hipMemcpyHostToDevice, sl.stream));
-    HIP_CHECK(hipMemcpyAsync(d_co, cell_offs, (size_t)(n_cells + 1) * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
-    if (n_cell_items) HIP_CHECK(hipMemcpyAsync(d_ci, cell_items, (size_t)n_cell_items * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
-    if (n_huge)       HIP_CHECK(hipMemcpyAsync(d_hi, huge_items, (size_t)n_huge * sizeof(uint32_t),       hipMemcpyHostToDevice, sl.stream));
-    HIP_CHECK(hipMemsetAsync(d_ot, 0, sizeof(uint32_t), sl.stream));
+    HIP_CHECK(hipMemcpyAsync(sl.d_l_qb, q_boxes,   (size_t)n_q * sizeof(GpuBox32),           hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(sl.d_l_en, entries,   (size_t)n_entries * sizeof(GpuIdxEntry),  hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(sl.d_l_co, cell_offs, (size_t)(n_cells + 1) * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
+    if (n_cell_items) HIP_CHECK(hipMemcpyAsync(sl.d_l_ci, cell_items, (size_t)n_cell_items * sizeof(uint32_t), hipMemcpyHostToDevice, sl.stream));
+    if (n_huge)       HIP_CHECK(hipMemcpyAsync(sl.d_l_hi, huge_items, (size_t)n_huge * sizeof(uint32_t),       hipMemcpyHostToDevice, sl.stream));
+    HIP_CHECK(hipMemsetAsync(sl.d_scalars, 0, sizeof(uint32_t), sl.stream));
 
     uint32_t blocks = (n_q + 255u) / 256u;
     hipLaunchKernelGGL(
         k_gpu_link_boxes_csr,
         dim3(blocks), dim3(256), 0, sl.stream,
-        d_qb, n_q, d_en, d_co, d_ci, d_hi, n_huge,
+        sl.d_l_qb, n_q, sl.d_l_en, sl.d_l_co, sl.d_l_ci, sl.d_l_hi, n_huge,
         gx, gy, bb_x0, bb_y0, bb_x1, bb_y1, cell_nm,
-        d_op, out_cap, d_ot, d_fb
+        sl.d_l_op, out_cap, sl.d_scalars, sl.d_l_fb
     );
     HIP_CHECK_LAUNCH();
 
     uint32_t h_tot = 0;
-    HIP_CHECK(hipMemcpyAsync(&h_tot, d_ot, sizeof(uint32_t), hipMemcpyDeviceToHost, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(&h_tot, sl.d_scalars, sizeof(uint32_t), hipMemcpyDeviceToHost, sl.stream));
     fallback_flags.resize(n_q);
-    HIP_CHECK(hipMemcpyAsync(fallback_flags.data(), d_fb, (size_t)n_q, hipMemcpyDeviceToHost, sl.stream));
+    HIP_CHECK(hipMemcpyAsync(fallback_flags.data(), sl.d_l_fb, (size_t)n_q, hipMemcpyDeviceToHost, sl.stream));
     HIP_CHECK(hipStreamSynchronize(sl.stream));
 
     uint32_t n_copy = std::min(h_tot, out_cap);
     out_pairs.resize(n_copy);
     if (n_copy > 0) {
-        HIP_CHECK(hipMemcpyAsync(out_pairs.data(), d_op, (size_t)n_copy * sizeof(GpuLinkPair), hipMemcpyDeviceToHost, sl.stream));
+        HIP_CHECK(hipMemcpyAsync(out_pairs.data(), sl.d_l_op, (size_t)n_copy * sizeof(GpuLinkPair), hipMemcpyDeviceToHost, sl.stream));
         HIP_CHECK(hipStreamSynchronize(sl.stream));
     }
 
-    (void)hipFree(d_qb); (void)hipFree(d_en); (void)hipFree(d_co); (void)hipFree(d_ci);
-    (void)hipFree(d_hi); (void)hipFree(d_op); (void)hipFree(d_ot); (void)hipFree(d_fb);
+    p.link_calls.fetch_add(1, std::memory_order_relaxed);
+    p.link_queries.fetch_add(n_q, std::memory_order_relaxed);
 
     p.release(sid);
     return true;
@@ -888,13 +926,15 @@ bool gpu_link_boxes_csr(
 void gpu_poly_print_stats() {
     auto& p = pool();
     if (!p.available) return;
-    printf("[IronGPU-PolyBool-GPU] sweep_calls=%llu (tiles=%llu, cpu_fb=%llu, retries=%llu) | box_touch_calls=%llu (boxes=%llu)\n",
+    printf("[IronGPU-PolyBool-GPU] sweep_calls=%llu (tiles=%llu, cpu_fb=%llu, retries=%llu) | box_touch=%llu (boxes=%llu) | link_csr=%llu (queries=%llu)\n",
            (unsigned long long)p.sweep_calls.load(),
            (unsigned long long)p.sweep_tiles_total.load(),
            (unsigned long long)p.sweep_tiles_fb.load(),
            (unsigned long long)p.sweep_retries.load(),
            (unsigned long long)p.box_calls.load(),
-           (unsigned long long)p.box_total.load());
+           (unsigned long long)p.box_total.load(),
+           (unsigned long long)p.link_calls.load(),
+           (unsigned long long)p.link_queries.load());
     fflush(stdout);
 }
 
