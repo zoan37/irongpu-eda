@@ -36,6 +36,9 @@ def main():
     ap.add_argument("meta_json")
     ap.add_argument("tree_igcto")
     ap.add_argument("odb_out")
+    ap.add_argument("--legalize", action="store_true", help="Run OpenROAD detailed_placement in-memory before writing ODB")
+    ap.add_argument("--pad", type=int, default=1)
+    ap.add_argument("--max-disp", type=int, default=500)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -51,9 +54,19 @@ def main():
         nodes = [struct.unpack("<iffffII", f.read(28)) for _ in range(n_nodes)]
         sink_buf = list(struct.unpack(f"<{n_sinks}i", f.read(4 * n_sinks)))
 
-    db = odb.dbDatabase.create()
-    odb.read_db(db, args.odb_in)
-    block = db.getChip().getBlock()
+    design = None
+    tech = None
+    if args.legalize:
+        from openroad import Design, Tech
+        tech = Tech()
+        design = Design(tech)
+        design.readDb(args.odb_in)
+        block = design.getBlock()
+        db = block.getDataBase()
+    else:
+        db = odb.dbDatabase.create()
+        odb.read_db(db, args.odb_in)
+        block = db.getChip().getBlock()
 
     masters = {}
     for lib in db.getLibs():
@@ -103,11 +116,22 @@ def main():
         it.connect(buf_nets[bid])
         reconn += 1
 
-    odb.write_db(db, args.odb_out)
-    print(
-        f"[IronGPU-CTS Apply] Inserted {n_nodes} DME clock buffers (depth={depth + 1}), "
-        f"reconnected {reconn}/{n_sinks} FF CLK pins in {time.time() - t0:.2f}s -> {args.odb_out}"
-    )
+    if design is not None:
+        t_leg0 = time.time()
+        design.evalTclString(f"set_placement_padding -global -left {args.pad} -right {args.pad}")
+        design.evalTclString(f"detailed_placement -max_displacement {args.max_disp}")
+        t_leg = time.time() - t_leg0
+        design.writeDb(args.odb_out)
+        print(
+            f"[IronGPU-CTS Apply+DPL] Inserted {n_nodes} DME clock buffers (depth={depth + 1}), "
+            f"reconnected {reconn}/{n_sinks} FF CLK pins + DPL ({t_leg:.2f}s) in {time.time() - t0:.2f}s -> {args.odb_out}"
+        )
+    else:
+        odb.write_db(db, args.odb_out)
+        print(
+            f"[IronGPU-CTS Apply] Inserted {n_nodes} DME clock buffers (depth={depth + 1}), "
+            f"reconnected {reconn}/{n_sinks} FF CLK pins in {time.time() - t0:.2f}s -> {args.odb_out}"
+        )
 
 
 if __name__ == "__main__":

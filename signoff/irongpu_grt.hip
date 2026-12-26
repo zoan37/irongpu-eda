@@ -1431,6 +1431,7 @@ int main(int argc, char** argv) {
     uint32_t* d_ultra_list = nullptr;
     HIP_CHECK(hipMalloc(&d_ultra_list, num_edges * 4));
     long long last_ovf = 1000000000LL;
+    int plateau_cnt = 0;
     for (int mr = 0; mr < 24; ++mr) {
         float sc = 8.0f + 8.0f * (float)mr;
         hipLaunchKernelGGL(k_update_cost_2d, dim3((N_GRID + 255) / 256), dim3(256), 0, 0,
@@ -1458,11 +1459,11 @@ int main(int argc, char** argv) {
         printf("  [Maze Round %d] congested edges=%u (short<=26:%zu, med<=58x42:%zu, ultra:%zu)\n",
                mr, h_cong, e_short.size(), e_long.size(), e_ultra.size());
 
-        // IronGPU-GR v9: Ultra-Fine Batched Ultra-Long Edge Pattern-RRR (kills herd-effect oscillation!)
+        // IronGPU-GR v10: Adaptive Batched Ultra-Long Edge Pattern-RRR (kills herd-effect oscillation without 1024-launch bottleneck!)
         if (!e_ultra.empty()) {
             uint32_t nu = (uint32_t)e_ultra.size();
             HIP_CHECK(hipMemcpy(d_ultra_list, e_ultra.data(), nu * 4, hipMemcpyHostToDevice));
-            const uint32_t U_BATCHES = std::min<uint32_t>(nu, 1024u);
+            const uint32_t U_BATCHES = std::min<uint32_t>(nu, (nu > 512u) ? 96u : 256u);
             int upad = (mr < 4) ? 48 : ((mr < 8) ? 96 : 160);
             for (uint32_t ub = 0; ub < U_BATCHES; ++ub) {
                 hipLaunchKernelGGL(k_update_cost_2d, dim3((N_GRID + 255) / 256), dim3(256), 0, 0,
@@ -1479,8 +1480,17 @@ int main(int argc, char** argv) {
         }
         run_persistent_scale(32, 32, 26, 26, false, e_short, sc);
         run_persistent_scale(64, 48, 58, 42, true,  e_long,  sc);
+        int64_t prev_ovf = last_ovf;
         last_ovf = print_2d_ovf("After Round");
         if (last_ovf == 0 || (mr >= 10 && last_ovf <= 120)) break;
+        if (mr >= 7 && prev_ovf > 2000 && last_ovf * 100 >= prev_ovf * 99) {
+            if (++plateau_cnt >= 2) {
+                printf("  [Early-Stop] 2D overflow plateaued (<1%%/round for 2 rounds) at round %d\n", mr);
+                break;
+            }
+        } else {
+            plateau_cnt = 0;
+        }
     }
     HIP_CHECK(hipFree(d_ultra_list));
     HIP_CHECK(hipDeviceSynchronize());

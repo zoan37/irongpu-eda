@@ -51,28 +51,52 @@ def main():
     core = block.getCoreArea()
     cx0, cy0, cx1, cy1 = core.xMin() / dbu, core.yMin() / dbu, core.xMax() / dbu, core.yMax() / dbu
 
-    # Fixed macro blockages inside core so GPU buffers never overlap custom macros
+    # Single-pass O(N) instance pre-scan: macro blockages, clock net BFS, coords & skip flags
     blockages = []
+    clk_nets = set()
+    clk_drv_in = {}
+    inst_xy = {}      # inst_id -> (cx_um, cy_um)
+    inst_skip = set() # inst_id that cannot be buffered (macros, dont-touch)
+    inst_io = set()   # inst_id of fd_io__ pad cells
+    inv_dbu = 0.5 / dbu
+    # Strip redundant leading/trailing .* so regex engine doesn't O(L^2) backtrack on every non-match
+    raw_rx = args.dont_touch_rx
+    if raw_rx:
+        trimmed = raw_rx
+        if trimmed.startswith(".*"):
+            trimmed = trimmed[2:]
+        if trimmed.endswith(".*"):
+            trimmed = trimmed[:-2]
+        dt_re = re.compile(trimmed) if trimmed else None
+
     for inst in block.getInsts():
+        iid = inst.getId()
         m = inst.getMaster()
-        mtype = m.getType()
         mname = m.getName()
-        if mtype == "BLOCK" or "ironse03_" in mname or "ironse04_" in mname or "ws_ip__" in mname:
-            bb = inst.getBBox()
+        mtype = m.getType()
+        bb = inst.getBBox()
+        cx = (bb.xMin() + bb.xMax()) * inv_dbu
+        cy = (bb.yMin() + bb.yMax()) * inv_dbu
+        inst_xy[iid] = (cx, cy)
+
+        is_macro = (mtype == "BLOCK" or "ironse03_" in mname or "ironse04_" in mname or "ws_ip__" in mname)
+        if is_macro:
+            inst_skip.add(iid)
             bx0, by0, bx1, by1 = bb.xMin() / dbu, bb.yMin() / dbu, bb.xMax() / dbu, bb.yMax() / dbu
             if bx1 > cx0 and bx0 < cx1 and by1 > cy0 and by0 < cy1:
                 blockages.append((bx0 - 4.0, by0 - 4.0, bx1 + 4.0, by1 + 4.0))
+        elif "fd_io__" in mname:
+            inst_io.add(iid)
 
-    # Identify clock nets (O(N) BFS — avoids repeated O(D*N) scans over 200k+ cells!)
-    clk_nets = set()
-    clk_drv_in = {}
-    for inst in block.getInsts():
-        mname = inst.getMaster().getName()
+        iname = inst.getName()
+        if dt_re and dt_re.search(iname):
+            inst_skip.add(iid)
+
         if any(p in mname for p in FF_PREFIXES):
             for it in inst.getITerms():
                 if it.getMTerm().getName() in ("CLK", "CLKN") and it.getNet():
                     clk_nets.add(it.getNet().getName())
-        elif "clkbuf" in mname or "clkinv" in mname or "clk" in inst.getName().lower():
+        elif "clkbuf" in mname or "clkinv" in mname or "clk" in iname.lower():
             outs, ins = [], []
             for it in inst.getITerms():
                 net = it.getNet()
@@ -93,7 +117,6 @@ def main():
                 clk_nets.add(inp)
                 q.append(inp)
 
-    cand_nets = []
     net_names = []
     drv_x = []
     drv_y = []
@@ -105,6 +128,9 @@ def main():
     n_total_sig = 0
     n_high_fo = 0
     n_long_wire = 0
+    max_fo = args.max_fanout
+    max_wire = args.max_wire_um
+    buf_pads = args.buffer_pad_sinks
 
     for net in block.getNets():
         if net.isSpecial():
@@ -112,64 +138,58 @@ def main():
         st = net.getSigType()
         if st in ("POWER", "GROUND", "CLOCK"):
             continue
-        nname = net.getName()
-        if nname in clk_nets:
-            continue
-        if dt_re and dt_re.search(nname):
-            continue
         # Skip nets with top-level BTerms (pad-connected nets)
         if len(net.getBTerms()) > 0:
             continue
+        nname = net.getName()
+        if nname in clk_nets:
+            continue
 
-        drivers = []
+        drv_id = -1
+        n_drv = 0
         sinks = []
         has_pad_sink = False
         skip_net = False
         for it in net.getITerms():
             inst = it.getInst()
-            iname = inst.getName()
-            mname = inst.getMaster().getName()
-            if dt_re and dt_re.search(iname):
-                skip_net = True
-                break
-            if "ironse03_" in mname or "ironse04_" in mname or "ws_ip__" in mname:
+            iid = inst.getId()
+            if iid in inst_skip:
                 skip_net = True
                 break
             io = it.getMTerm().getIoType()
-            if "fd_io__" in mname:
-                if args.buffer_pad_sinks and io == "INPUT":
-                    sinks.append((inst, it))
+            if iid in inst_io:
+                if buf_pads and io == "INPUT":
+                    sinks.append((iid, inst, it))
                     has_pad_sink = True
                     continue
                 skip_net = True
                 break
             if io == "OUTPUT":
-                drivers.append((inst, it))
+                n_drv += 1
+                drv_id = iid
             elif io == "INPUT":
-                sinks.append((inst, it))
+                sinks.append((iid, inst, it))
             else:
                 skip_net = True
                 break
 
-        if skip_net or len(drivers) != 1 or len(sinks) == 0:
+        if skip_net or n_drv != 1 or not sinks:
             continue
         n_total_sig += 1
 
-        d_inst, _ = drivers[0]
-        dx, dy = inst_center_um(d_inst, dbu)
-
-        s_coords = []
+        dx, dy = inst_xy[drv_id]
         max_dist = 0.0
-        for s_inst, s_it in sinks:
-            sx, sy = inst_center_um(s_inst, dbu)
-            s_coords.append((sx, sy, s_inst.getName(), s_it.getMTerm().getName()))
+        for sid, _, _ in sinks:
+            sx, sy = inst_xy[sid]
             d = abs(sx - dx) + abs(sy - dy)
             if d > max_dist:
                 max_dist = d
 
-        is_hf = len(sinks) > args.max_fanout
-        is_lw = (max_dist > args.max_wire_um) or (has_pad_sink and max_dist > 150.0)
+        is_hf = len(sinks) > max_fo
+        is_lw = (max_dist > max_wire) or (has_pad_sink and max_dist > 150.0)
         if not (is_hf or is_lw):
+            continue
+        if dt_re and dt_re.search(nname):
             continue
 
         if is_hf:
@@ -180,10 +200,11 @@ def main():
         net_names.append(nname)
         drv_x.append(dx)
         drv_y.append(dy)
-        for sx, sy, siname, spname in s_coords:
+        for sid, s_inst, s_it in sinks:
+            sx, sy = inst_xy[sid]
             sink_x.append(sx)
             sink_y.append(sy)
-            sink_meta.append([siname, spname])
+            sink_meta.append([s_inst.getName(), s_it.getMTerm().getName()])
         sink_off.append(len(sink_x))
 
     n_nets = len(net_names)

@@ -20,10 +20,13 @@ from openroad import Design, Tech
 
 def main():
     if len(sys.argv) < 4:
-        print("Usage: openroad -python -exit import_place_to_odb.py <in.odb> <placed.igpos> <out.odb> [--legalize]")
+        print("Usage: openroad -python -exit import_place_to_odb.py <in.odb> <placed.igpos> <out.odb> [--legalize] [--pad N] [--max-disp N]")
         sys.exit(1)
     odb_in, pos_path, odb_out = sys.argv[1], sys.argv[2], sys.argv[3]
-    do_legal = "--legalize" in sys.argv[4:]
+    extra = sys.argv[4:]
+    do_legal = "--legalize" in extra
+    pad = int(extra[extra.index("--pad") + 1]) if "--pad" in extra else 2
+    max_disp = int(extra[extra.index("--max-disp") + 1]) if "--max-disp" in extra else 200
 
     t0 = time.time()
     tech = Tech()
@@ -56,9 +59,9 @@ def main():
     t_apply = time.time() - t0
     if do_legal:
         t_leg0 = time.time()
-        design.evalTclString("set_placement_padding -global -left 2 -right 2")
-        design.evalTclString("detailed_placement -max_displacement [list 200 200]")
-        design.evalTclString("check_placement -verbose")
+        design.evalTclString(f"set_placement_padding -global -left {pad} -right {pad}")
+        design.evalTclString(f"detailed_placement -max_displacement [list {max_disp} {max_disp}]")
+        design.evalTclString("check_placement")
         t_leg = time.time() - t_leg0
         print(f"[IronGPU-Place Import] Applied {applied:,} GPU cells ({t_apply:.2f}s) + OpenROAD DPL legalized ({t_leg:.2f}s)")
     else:

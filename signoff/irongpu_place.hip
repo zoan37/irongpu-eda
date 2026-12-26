@@ -669,11 +669,12 @@ int main(int argc, char** argv) {
         p.dy = (int32_t)llround((double)p.dy * inv_dbu);
     }
 
-    // Target bin area: spread movable area smoothly to max(0.32, actual_util * 1.15)
+    // Target bin area: spread movable area smoothly to max(0.22, actual_util * 1.15)
+    // (avoid artificially squeezing low-utilization 18-25% dies into a congested 32% center island!)
     double fixed_core_area = 0.0;
     for (float v : h_fixed_rho) fixed_core_area += std::min((double)bin_area, (double)v);
     double free_core_area = std::max(1.0, (double)CW * (double)CH - fixed_core_area);
-    float target_util = (float)std::max(0.32, std::min(0.70, (total_mov_area / free_core_area) * 1.15));
+    float target_util = (float)std::max(0.22, std::min(0.70, (total_mov_area / free_core_area) * 1.15));
     float target_bin_area = target_util * bin_area;
     // Scale fixed_rho so fixed macros fill up to target_bin_area (repels movable cells completely off macros!)
     for (float& v : h_fixed_rho) v = std::min(target_bin_area, v * target_util * 1.35f);
@@ -729,7 +730,7 @@ int main(int argc, char** argv) {
 
     float final_hpwl_um = 0.0f;
     float final_ovf_pct = 100.0f;
-    float lam_ratio = 0.08f; // Smoothly ramps as electrostatic spreading progresses!
+    float lam_ratio = 0.025f; // Low initial density weight lets WA wirelength cluster logic tightly first!
     int ran_iters = 0;
     int rudy_rounds = 0;
     float peak_rudy_before = 0.0f, peak_rudy_after = 0.0f;
@@ -755,15 +756,10 @@ int main(int argc, char** argv) {
         bool meas = (it == num_iters - 1) || ((it + 1) % 25 == 0);
         if (meas) { HIP_CHECK(hipMemset(d_hpwl, 0, 4)); HIP_CHECK(hipMemset(d_ovf, 0, 4)); }
 
-        // 1. Exact WA Wirelength Gradient (+ optional Lean-4-proved Laser-Dispersion Repulsion!)
+        // 1. Exact WA Wirelength Gradient
         if (num_nets) {
             hipLaunchKernelGGL(k_wa_wl_grad, dim3(blk_nets), dim3(256), 0, 0,
                                num_nets, d_nets, d_pins, d_x, d_y, inv_gamma, d_gx, d_gy, meas ? d_hpwl : nullptr);
-        }
-        if (d_pairs && laser_disp_um > 0.0f) {
-            float disp_w = 0.25f + 1.75f * progress;
-            hipLaunchKernelGGL(k_laser_disperse_grad, dim3((num_pairs + 255) / 256), dim3(256), 0, 0,
-                               num_pairs, d_pairs, d_x, d_y, d_fix, laser_disp_um, disp_w, d_gx, d_gy);
         }
         // 2. Exact Area-Weighted Bilinear Density Splat (using RUDY-inflated d_w_eff!)
         hipLaunchKernelGGL(k_splat_density, dim3(blk_nodes), dim3(256), 0, 0,
@@ -773,10 +769,16 @@ int main(int argc, char** argv) {
         hipLaunchKernelGGL(k_dct_cols_poisson, dim3(GN), dim3(GN), 0, 0, d_tmp, d_cos, inv_cw, inv_ch, d_sx, d_sy);
         hipLaunchKernelGGL(k_idct_cols_both,   dim3(GN), dim3(GN), 0, 0, d_sx, d_sy, d_cos, d_sin, d_mx, d_my);
         hipLaunchKernelGGL(k_idct_rows_both,   dim3(GN), dim3(GN), 0, 0, d_mx, d_my, d_cos, d_sin, d_Ex, d_Ey);
-        // 4. Gather E-field & compute live WL/E norm ratio
+        // 4. Gather E-field & compute live WL/E norm ratio (BEFORE laser repulsion so repulsion never inflates lam_dens!)
         hipLaunchKernelGGL(k_gather_efield_and_norms, dim3(blk_nodes), dim3(256), 0, 0,
                            num_nodes, d_x, d_y, d_w_eff, d_h, d_fix, d_Ex, d_Ey, cx0, cy0, inv_bx, inv_by,
                            d_gx, d_gy, d_fxe, d_fye, d_norms);
+        // Optional Lean-4-proved Laser-Dispersion Repulsion: engage only once cells have spread (ovf < 25% or late)
+        if (d_pairs && laser_disp_um > 0.0f && (final_ovf_pct < 25.0f || progress > 0.65f)) {
+            float disp_w = 0.08f + 0.22f * progress;
+            hipLaunchKernelGGL(k_laser_disperse_grad, dim3((num_pairs + 255) / 256), dim3(256), 0, 0,
+                               num_pairs, d_pairs, d_x, d_y, d_fix, laser_disp_um, disp_w, d_gx, d_gy);
+        }
 
         float norms[2] = {1.0f, 1.0f};
         HIP_CHECK(hipMemcpy(norms, d_norms, 8, hipMemcpyDeviceToHost));
@@ -913,8 +915,10 @@ int main(int argc, char** argv) {
                rudy_rounds, total_inflated_cells, peak_rudy_before, peak_rudy_after);
     }
     if (num_pairs) {
-        printf("  Dual-Rail Sep:  %u/%u pairs | min = %.1f um | avg = %.1f um | max = %.1f um (target >= %.0f um!)\n",
-               num_pairs, num_pairs, min_d, sum_d / num_pairs, max_d, min_sep_um);
+        printf("  Dual-Rail Sep:  %u/%u pairs | min = %.1f um | avg = %.1f um | max = %.1f um (%s >= %.1f um!)\n",
+               num_pairs, num_pairs, min_d, sum_d / num_pairs, max_d,
+               laser_disp_um > 0.0f ? "laser target" : "target",
+               laser_disp_um > 0.0f ? laser_disp_um : min_sep_um);
     }
     printf("  End-to-End:     %.2f s (incl. I/O -> %s)\n", ms(t_start, t_end) / 1000.0, out_path);
     printf("==============================================================================\n");

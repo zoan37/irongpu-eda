@@ -425,12 +425,15 @@ def main(ctx):
 
     print(f"[IronGPU-FPGA] Exported ALL {n_nets:,} signal nets ({n_sinks:,} sinks) -> GPU")
 
-    # 4. Run IronGPU-FPGA GPU Router (~14s on AMD R9700 -> 99.86% strictly 0-short!)
+    # 4. Run IronGPU-FPGA GPU Router (~14-60s on AMD R9700 -> 99.9%+ strictly 0-short!)
     env = os.environ.copy()
-    env.setdefault("HIP_VISIBLE_DEVICES", "1")
+    if "HIP_VISIBLE_DEVICES" in env and len([x for x in env["HIP_VISIBLE_DEVICES"].split(",") if x.strip()]) == 1:
+        gpu_arg = "0"
+    else:
+        gpu_arg = GPU_ID
     t_g = time.perf_counter()
     if os.environ.get("IRONGPU_SKIP_GPU_RUN", "0") != "1":
-        subprocess.run([GPU_BIN, RRG_CACHE, NETS_PATH, PIPS_PATH, GPU_ID, "12", "0"], env=env, check=True)
+        subprocess.run([GPU_BIN, RRG_CACHE, NETS_PATH, PIPS_PATH, gpu_arg, "12", "0"], env=env, check=True)
         print(f"[IronGPU-FPGA] GPU Router finished in {time.perf_counter()-t_g:.2f}s")
     else:
         print(f"[IronGPU-FPGA] Reusing cached GPU PIP solution -> {PIPS_PATH}")

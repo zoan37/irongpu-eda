@@ -403,8 +403,10 @@ def main():
     import hashlib, pickle
     is_sky130 = os.path.exists(os.path.join(args.lib_dir, CORNERS_SKY130[0][1]))
     active_corners = CORNERS_SKY130 if is_sky130 else CORNERS_GF180
+    cache_dir = os.environ.get("IRONGPU_CACHE_DIR", "/tmp")
+    os.makedirs(cache_dir, exist_ok=True)
     cache_key = hashlib.md5((os.path.abspath(args.lib_dir) + ":" + ("sky130" if is_sky130 else "gf180")).encode()).hexdigest()[:12]
-    cache_path = f"/tmp/irongpu_libcache_{cache_key}.pkl"
+    cache_path = os.path.join(cache_dir, f"irongpu_libcache_{cache_key}.pkl")
     corner_libs = None
     if os.path.exists(cache_path):
         try:

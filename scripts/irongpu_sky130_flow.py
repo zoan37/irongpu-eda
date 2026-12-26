@@ -49,6 +49,9 @@ def main():
                     help="Min um separation for laser-sensitive FF pairs (0 to disable)")
     ap.add_argument("--clk-ns", type=float, default=40.0, help="Target clock period in ns")
     ap.add_argument("--max-slew", type=float, default=1.5, help="Target max slew in ns")
+    ap.add_argument("--max-fanout", type=int, default=16, help="Steiner buffer max fanout threshold")
+    ap.add_argument("--max-wire-um", type=float, default=650.0, help="Steiner buffer max wirelength threshold (um)")
+    ap.add_argument("--cache-dir", default="/tmp/irongpu_cache", help="Persistent host cache dir for parsed Liberty corners")
     ap.add_argument("--skip-place", action="store_true", help="Start directly from already-placed ODB")
     ap.add_argument("--skip-cts", action="store_true", help="Skip CTS (if ODB is already post-CTS)")
     ap.add_argument("--skip-buffer", action="store_true", help="Skip Steiner buffer insertion")
@@ -61,6 +64,8 @@ def main():
 
     work_dir = os.path.abspath(args.work_dir)
     os.makedirs(work_dir, exist_ok=True)
+    cache_dir = os.path.abspath(args.cache_dir)
+    os.makedirs(cache_dir, exist_ok=True)
     in_odb = os.path.abspath(args.in_odb)
     in_dir = os.path.dirname(in_odb)
     pdk_root = os.path.abspath(args.pdk_root)
@@ -70,11 +75,12 @@ def main():
             return ["openroad"] + or_args
         return [
             "podman", "run", "--rm",
-            "-e", "PDK_ROOT=/pdk", "-e", "PDK=sky130B",
+            "-e", "PDK_ROOT=/pdk", "-e", "PDK=sky130B", "-e", "IRONGPU_CACHE_DIR=/irongpu_cache",
             "-v", f"{repo_root}:/eda:ro",
             "-v", f"{work_dir}:/out",
             "-v", f"{in_dir}:/inp:ro",
             "-v", f"{pdk_root}:/pdk:ro",
+            "-v", f"{cache_dir}:/irongpu_cache",
             args.container,
             "openroad",
         ] + or_args
@@ -93,30 +99,18 @@ def main():
             return "/pdk" + hp[len(pdk_root):]
         raise ValueError(f"Path outside mounted dirs: {hp}")
 
-    def run_dpl(odb_in_h, odb_out_h, label):
-        tcl_h = os.path.join(work_dir, f"dpl_{label}.tcl")
-        with open(tcl_h, "w") as tf:
-            tf.write(
-                f"read_db {to_or_path(odb_in_h)}\n"
-                f"set_placement_padding -global -left 1 -right 1\n"
-                f"detailed_placement -max_displacement 500\n"
-                f"write_db {to_or_path(odb_out_h)}\n"
-                f"exit\n"
-            )
-        return run_cmd(openroad_cmd(["-no_init", "-exit", to_or_path(tcl_h)]), f"DPL-{label}")
-
     timings = []
     t_all = time.monotonic()
     cur_odb = in_odb
+    dpl_flags = [] if args.skip_dpl else ["--legalize", "--pad", "1", "--max-disp", "500"]
 
     # ------------------------------------------------------------------
-    # Stage 1: GPU Global Placement (+ Lean-4-Proved Laser Dispersion!)
+    # Stage 1: GPU Global Placement (+ Lean-4-Proved Laser Dispersion + Fused DPL!)
     # ------------------------------------------------------------------
     if not args.skip_place:
         pl_in = os.path.join(work_dir, "design.igpl")
         pl_out = os.path.join(work_dir, "design.igpos")
-        pl_odb = os.path.join(work_dir, "01_placed.odb")
-        dpl_odb = os.path.join(work_dir, "01_dpl.odb")
+        pl_odb = os.path.join(work_dir, "01_placed_dpl.odb")
         dt = run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_openroad_place.py"),
                           to_or_path(cur_odb), to_or_path(pl_in)]),
@@ -129,24 +123,19 @@ def main():
         dt += dt_gpu
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/import_place_to_odb.py"),
-                          to_or_path(cur_odb), to_or_path(pl_out), to_or_path(pl_odb)]),
-            "1c. Import Place -> ODB",
+                          to_or_path(cur_odb), to_or_path(pl_out), to_or_path(pl_odb)] + dpl_flags),
+            "1c. Import Place + Fused DPL",
         )
-        if not args.skip_dpl:
-            dt += run_dpl(pl_odb, dpl_odb, "place")
-            cur_odb = dpl_odb
-        else:
-            cur_odb = pl_odb
+        cur_odb = pl_odb
         timings.append(("1. GPU Place (+Laser-Disperse + DPL)", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 2: GPU Zero-Skew Quad-DME Clock Tree Synthesis
+    # Stage 2: GPU Zero-Skew Quad-DME Clock Tree Synthesis (+ Fused DPL)
     # ------------------------------------------------------------------
     if not args.skip_cts:
         cts_in = os.path.join(work_dir, "design.igcts")
         cts_out = os.path.join(work_dir, "design.igcto")
-        cts_odb = os.path.join(work_dir, "02_cts.odb")
-        cts_dpl = os.path.join(work_dir, "02_cts_dpl.odb")
+        cts_odb = os.path.join(work_dir, "02_cts_dpl.odb")
         dt = run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_cts_odb.py"),
                           to_or_path(cur_odb), to_or_path(cts_in)]),
@@ -156,41 +145,36 @@ def main():
         dt += dt_gpu
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/apply_cts_to_odb.py"),
-                          to_or_path(cur_odb), to_or_path(cts_in + ".json"), to_or_path(cts_out), to_or_path(cts_odb)]),
-            "2c. Apply CTS -> ODB",
+                          to_or_path(cur_odb), to_or_path(cts_in + ".json"), to_or_path(cts_out),
+                          to_or_path(cts_odb)] + dpl_flags),
+            "2c. Apply CTS + Fused DPL",
         )
-        if not args.skip_dpl:
-            dt += run_dpl(cts_odb, cts_dpl, "cts")
-            cur_odb = cts_dpl
-        else:
-            cur_odb = cts_odb
+        cur_odb = cts_odb
         timings.append(("2. GPU Zero-Skew Quad-DME CTS", dt_gpu, dt))
 
     # ------------------------------------------------------------------
-    # Stage 3: GPU Physical Steiner Buffer Tree & Repeaters
+    # Stage 3: GPU Physical Steiner Buffer Tree & Repeaters (+ Fused DPL)
     # ------------------------------------------------------------------
     if not args.skip_buffer:
         bf_in = os.path.join(work_dir, "design.igbf")
         bf_out = os.path.join(work_dir, "design.igbo")
-        bf_odb = os.path.join(work_dir, "03_buf.odb")
-        bf_dpl = os.path.join(work_dir, "03_buf_dpl.odb")
+        bf_odb = os.path.join(work_dir, "03_buf_dpl.odb")
         dt = run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/extract_buffer_odb.py"),
-                          to_or_path(cur_odb), to_or_path(bf_in), "--max-fanout", "16", "--max-wire-um", "350.0"]),
+                          to_or_path(cur_odb), to_or_path(bf_in),
+                          "--max-fanout", str(args.max_fanout),
+                          "--max-wire-um", f"{args.max_wire_um:.1f}"]),
             "3a. Extract Buffer",
         )
         dt_gpu = run_cmd([f"{build_dir}/irongpu_buffer", bf_in, bf_out, str(args.gpu_id)], "3b. IronGPU-Buffer")
         dt += dt_gpu
         dt += run_cmd(
             openroad_cmd(["-python", "-exit", to_or_path(f"{ext_dir}/apply_buffer_to_odb.py"),
-                          to_or_path(cur_odb), to_or_path(bf_in + ".json"), to_or_path(bf_out), to_or_path(bf_odb)]),
-            "3c. Apply Buffer -> ODB",
+                          to_or_path(cur_odb), to_or_path(bf_in + ".json"), to_or_path(bf_out),
+                          to_or_path(bf_odb)] + dpl_flags),
+            "3c. Apply Buffer + Fused DPL",
         )
-        if not args.skip_dpl:
-            dt += run_dpl(bf_odb, bf_dpl, "buf")
-            cur_odb = bf_dpl
-        else:
-            cur_odb = bf_odb
+        cur_odb = bf_odb
         timings.append(("3. GPU Steiner Buffer Insertion", dt_gpu, dt))
 
     # ------------------------------------------------------------------
